@@ -939,23 +939,23 @@ mod tests {
         #[test]
         fn world_space_sphere_non_uniform_scale() {
             let bounds = make_bounds(1.0);
-            // Scale 3x on X, 1x on Y, 1x on Z
+            // Scale 3x on X, 1x on Y, 1x on Z. The farthest corner is (3, 1, 1).
             let transform = Mat4::from_scale(Vec3::new(3.0, 1.0, 1.0));
             let (center, radius) = Renderer::world_space_sphere(&bounds, transform);
             assert!((center - Vec3::ZERO).length() < 1e-4);
-            // Radius uses max scale (3.0) * local extents length (sqrt(3))
-            assert!((radius - 3.0 * 3.0_f32.sqrt()).abs() < 1e-4);
+            assert!((radius - 11.0_f32.sqrt()).abs() < 1e-4);
+            assert_sphere_contains_aabb(&bounds, transform);
         }
 
         #[test]
         fn world_space_sphere_negative_scale() {
             let bounds = make_bounds(1.0);
-            // Negative scale on X should not reduce radius
+            // Negative scale must not shrink the bound. Farthest corner is (2, 1, 1).
             let transform = Mat4::from_scale(Vec3::new(-2.0, 1.0, 1.0));
             let (center, radius) = Renderer::world_space_sphere(&bounds, transform);
             assert!((center - Vec3::ZERO).length() < 1e-4);
-            // Radius uses absolute scale (2.0) * sqrt(3)
-            assert!((radius - 2.0 * 3.0_f32.sqrt()).abs() < 1e-4);
+            assert!((radius - 6.0_f32.sqrt()).abs() < 1e-4);
+            assert_sphere_contains_aabb(&bounds, transform);
         }
 
         #[test]
@@ -1003,6 +1003,78 @@ mod tests {
             assert!((center - Vec3::ZERO).length() < 1e-4);
             // Rotation should not change radius (it's a sphere bound)
             assert!((radius - 3.0_f32.sqrt()).abs() < 1e-4);
+        }
+
+        /// Radius produced by the previous max-basis-scale approximation. Kept
+        /// only to prove that it underestimates the shear case below.
+        fn legacy_max_basis_radius(bounds: &MeshBounds, transform: Mat4) -> f32 {
+            let min = Vec3::from_array(bounds.min);
+            let max = Vec3::from_array(bounds.max);
+            let extents = (max - min) * 0.5;
+            let max_scale = transform
+                .x_axis
+                .xyz()
+                .length()
+                .max(transform.y_axis.xyz().length())
+                .max(transform.z_axis.xyz().length());
+            extents.length() * max_scale
+        }
+
+        /// Every transformed AABB corner must lie inside the produced sphere.
+        fn assert_sphere_contains_aabb(bounds: &MeshBounds, transform: Mat4) {
+            let min = Vec3::from_array(bounds.min);
+            let max = Vec3::from_array(bounds.max);
+            let (center, radius) = Renderer::world_space_sphere(bounds, transform);
+            for sx in [min.x, max.x] {
+                for sy in [min.y, max.y] {
+                    for sz in [min.z, max.z] {
+                        let corner = transform.transform_point3(Vec3::new(sx, sy, sz));
+                        assert!(
+                            (corner - center).length() <= radius + 1e-4,
+                            "corner {corner:?} is outside sphere center {center:?} radius {radius}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn shear_from_scaled_parent_and_rotated_child_is_conservative() {
+            let bounds = MeshBounds {
+                min: [-1.0, -0.5, -0.25],
+                max: [1.0, 0.5, 0.25],
+            };
+            let parent = Mat4::from_scale(Vec3::new(4.0, 1.0, 1.0));
+            let child = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_4);
+            let world = parent * child;
+
+            assert_sphere_contains_aabb(&bounds, world);
+
+            let (_, radius) = Renderer::world_space_sphere(&bounds, world);
+            let legacy = legacy_max_basis_radius(&bounds, world);
+            assert!(
+                legacy + 1e-4 < radius,
+                "legacy max-basis radius {legacy} must underestimate the conservative radius {radius}"
+            );
+        }
+
+        #[test]
+        fn rotation_with_non_uniform_scale_contains_all_corners() {
+            let bounds = make_bounds(1.0);
+            let transform = Mat4::from_scale(Vec3::new(3.0, 0.5, 2.0))
+                * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4);
+            assert_sphere_contains_aabb(&bounds, transform);
+        }
+
+        #[test]
+        fn nested_translation_and_rotation_contains_all_corners() {
+            let bounds = make_bounds(1.0);
+            let parent = Mat4::from_translation(Vec3::new(2.0, -3.0, 4.0))
+                * Mat4::from_rotation_y(0.4)
+                * Mat4::from_scale(Vec3::new(1.5, 0.75, 2.0));
+            let child =
+                Mat4::from_translation(Vec3::new(-1.0, 0.5, 0.25)) * Mat4::from_rotation_x(0.7);
+            assert_sphere_contains_aabb(&bounds, parent * child);
         }
     }
 
@@ -3624,12 +3696,15 @@ impl Renderer {
     }
 
     /// Compute a conservative world-space sphere bound for a mesh's local AABB
-    /// transformed by `GlobalTransform`.
+    /// transformed by an arbitrary world matrix.
     ///
-    /// Handles translation, rotation, uniform and non-uniform scale, and
-    /// negative scale. The radius is never underestimated: for non-uniform
-    /// scaling we use the maximum axis scale so the sphere always encloses
-    /// the transformed box.
+    /// The radius is the maximum distance from the transformed AABB center to
+    /// any transformed corner. Because the transformed box is a convex
+    /// parallelepiped, its farthest point from the center is always a vertex,
+    /// so this never underestimates the bound — including when the matrix
+    /// contains shear from a non-uniform parent combined with a rotated child.
+    /// The previous max-basis-scale approximation (`|extents| * max axis length`)
+    /// is not conservative under shear.
     fn world_space_sphere(bounds: &MeshBounds, transform: Mat4) -> (Vec3, f32) {
         let min = Vec3::from_array(bounds.min);
         let max = Vec3::from_array(bounds.max);
@@ -3638,15 +3713,18 @@ impl Renderer {
 
         let center_world = transform.transform_point3(center_local);
 
-        // Decompose scale magnitude per axis (absolute values to handle negative
-        // scale). For non-uniform scale, the sphere radius uses the largest axis
-        // scale so the sphere conservatively encloses the transformed box.
-        let scale_x = transform.x_axis.xyz().length();
-        let scale_y = transform.y_axis.xyz().length();
-        let scale_z = transform.z_axis.xyz().length();
-        let max_scale = scale_x.max(scale_y).max(scale_z);
+        // The linear part maps a local offset `e` to `A*e` (A = upper 3x3).
+        // Opposite corners are symmetric about the center, so four sign
+        // combinations cover all eight corners.
+        let axis_x = transform.x_axis.xyz() * extents_local.x;
+        let axis_y = transform.y_axis.xyz() * extents_local.y;
+        let axis_z = transform.z_axis.xyz() * extents_local.z;
+        let radius = [1.0_f32, -1.0]
+            .into_iter()
+            .flat_map(|sy| [1.0_f32, -1.0].map(move |sz| axis_x + axis_y * sy + axis_z * sz))
+            .map(|offset| offset.length())
+            .fold(0.0_f32, f32::max);
 
-        let radius = extents_local.length() * max_scale;
         (center_world, radius)
     }
 
