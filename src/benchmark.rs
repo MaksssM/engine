@@ -107,7 +107,10 @@ impl BenchmarkResult {
             };
         }
         let mean = |values: &[f64]| values.iter().sum::<f64>() / frames as f64;
-        let frame_times: Vec<f64> = samples.iter().map(|s| s.frame_time_ms).collect();
+        let mut frame_times: Vec<f64> = samples.iter().map(|s| s.frame_time_ms).collect();
+        // Samples arrive in measurement order. calculate_percentile requires
+        // ascending input; sorting the local copy does not mutate snapshots.
+        frame_times.sort_by(f64::total_cmp);
         let cpu: Vec<f64> = samples.iter().map(|s| s.cpu_frame_time_ms).collect();
         let gpu_values: Vec<f64> = samples.iter().filter_map(|s| s.gpu_frame_time_ms).collect();
         let average_gpu_ms = if gpu_values.is_empty() {
@@ -224,6 +227,37 @@ mod tests {
         let r = BenchmarkResult::from_snapshots(BenchmarkScenario::Empty, 0, &[]);
         assert_eq!(r.frames, 0);
         assert_eq!(r.average_gpu_ms, None);
+    }
+
+    #[test]
+    fn unsorted_frame_times_produce_sorted_percentiles() {
+        let times = [40.0, 10.0, 30.0, 20.0];
+        let samples: Vec<FrameSnapshot> = times
+            .into_iter()
+            .enumerate()
+            .map(|(index, frame_time_ms)| FrameSnapshot {
+                index: index as u64,
+                time_seconds: index as f64,
+                mode: ExecutionMode::Benchmark,
+                fps: 1000.0 / frame_time_ms,
+                frame_time_ms,
+                cpu_frame_time_ms: frame_time_ms,
+                gpu_frame_time_ms: None,
+                cpu_stages_ms: [0.0; crate::performance::CpuStage::ALL.len()],
+                gpu_passes: Default::default(),
+                draw_calls: 0,
+                passes: 0,
+                visible_objects: 0,
+                triangles: 0,
+                vertices: 0,
+            })
+            .collect();
+
+        let result = BenchmarkResult::from_snapshots(BenchmarkScenario::Small, 0, &samples);
+        assert!((result.p50_frame_ms - 25.0).abs() < 1e-9);
+        assert!((result.p95_frame_ms - 38.5).abs() < 1e-9);
+        assert!((result.p99_frame_ms - 39.7).abs() < 1e-9);
+        assert_eq!(samples[0].frame_time_ms, 40.0);
     }
 
     #[test]
