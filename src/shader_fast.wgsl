@@ -200,7 +200,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) is_front: bool) -> @locat
     let projected = input.shadow_pos.xyz / input.shadow_pos.w;
     let s_uv = projected.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
     var shadow_visibility = 1.0;
-    if (all(s_uv >= vec2<f32>(0.0)) && all(s_uv <= vec2<f32>(1.0))) {
+    // light.params.w is a shadow-valid flag: when no valid shadow map has been
+    // generated (shadow pass disabled), keep full direct-light visibility and
+    // never sample the depth comparison texture.
+    if (light.params.w > 0.5 && all(s_uv >= vec2<f32>(0.0)) && all(s_uv <= vec2<f32>(1.0))) {
         let texel = 1.0 / 2048.0;
         shadow_visibility = 0.25 * (
             textureSampleCompare(shadow_map, shadow_sampler, s_uv + vec2<f32>(-texel, -texel), projected.z - 0.002) +
