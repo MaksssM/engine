@@ -199,11 +199,55 @@ pub struct RenderableInstance {
     pub global_transform: glam::Mat4,
 }
 
+/// Default light used when a scene contains no directional light: white radiance
+/// with an explicit default intensity and a fixed direction.
+const FALLBACK_LIGHT: ([f32; 3], Vec3, f32) = ([1.0, 1.0, 1.0], Vec3::new(-4.0, -8.0, -4.0), 1.0);
+
+/// Builds the `LightUniform` for the selected directional light.
+///
+/// This is the single production path used by both the editor viewport render
+/// pass and the main surface render pass, so lighting state can never diverge
+/// between them. The light's intensity is folded into the RGB radiance values
+/// (`params.xyz`) consumed by the PBR equation; `params.w` is the shadow-valid
+/// flag (0.0 while the shadow pass is disabled, so shaders keep full direct
+/// visibility instead of sampling an uninitialized shadow map).
+fn build_light_uniform(light: Option<([f32; 3], Vec3, f32)>) -> LightUniform {
+    let (color, raw_direction, intensity) = light.unwrap_or(FALLBACK_LIGHT);
+    // Normalize, guarding against zero-length / non-finite inputs by falling
+    // back to the normalized fallback direction. This keeps the look-at eye and
+    // target from coinciding.
+    let mut direction = raw_direction;
+    if !direction.is_finite() || direction.length_squared() < 1e-12 {
+        direction = FALLBACK_LIGHT.1;
+    }
+    let direction = direction.normalize();
+    // Pick an up vector that is not parallel to the view direction so the
+    // look-at basis stays well-defined (prefer +Y, fall back to +X near poles).
+    let up = if direction.abs().y > 0.999 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let light_view = Mat4::look_at_rh(-direction * 10.0, Vec3::ZERO, up);
+    let light_projection = Mat4::orthographic_rh(-8.0, 8.0, -8.0, 8.0, 0.1, 40.0);
+    LightUniform {
+        view_proj: (light_projection * light_view).to_cols_array_2d(),
+        params: [
+            color[0] * intensity,
+            color[1] * intensity,
+            color[2] * intensity,
+            0.0,
+        ],
+        direction: direction.extend(0.0).into(),
+    }
+}
+
 #[derive(Default)]
 pub struct RenderSnapshot {
     pub renderables: Vec<RenderableInstance>,
     pub camera: Option<(Camera3D, GlobalTransform)>,
-    pub directional_light: Option<([f32; 3], Vec3)>,
+    /// Selected directional light: (color, direction, intensity).
+    pub directional_light: Option<([f32; 3], Vec3, f32)>,
 }
 
 pub fn collect_render_snapshot(world: &mut World) -> RenderSnapshot {
@@ -232,6 +276,7 @@ pub fn collect_render_snapshot(world: &mut World) -> RenderSnapshot {
                     .0
                     .transform_vector3(Vec3::NEG_Z)
                     .normalize_or_zero(),
+                light.intensity,
             )),
             _ => None,
         });
@@ -958,6 +1003,172 @@ mod tests {
             assert!((center - Vec3::ZERO).length() < 1e-4);
             // Rotation should not change radius (it's a sphere bound)
             assert!((radius - 3.0_f32.sqrt()).abs() < 1e-4);
+        }
+    }
+
+    /// Regression (viewport dark fix): with the shadow pass disabled, the light
+    /// uniform must carry `params.w == 0.0` so shaders take the full-visibility
+    /// path instead of sampling an uninitialized shadow map. The same production
+    /// helper `build_light_uniform` is used by both render paths, so both produce
+    /// identical shadow-disabled state.
+    #[test]
+    fn light_uniform_shadow_disabled_state_is_consistent() {
+        // Scene light present (shadow not flagged in snapshot, params.w = 0.0).
+        let with_light = build_light_uniform(Some((
+            [1.0, 0.9, 0.8],
+            Vec3::new(-1.0, -2.0, -1.0).normalize(),
+            1.0,
+        )));
+        assert_eq!(
+            with_light.params[3], 0.0,
+            "shadow must be flagged invalid (0.0)"
+        );
+        assert!((with_light.params[0] - 1.0).abs() < 1e-6);
+        assert!((with_light.params[1] - 0.9).abs() < 1e-6);
+
+        // Fallback light (no Light component in the scene).
+        let fallback = build_light_uniform(None);
+        assert_eq!(fallback.params[3], 0.0);
+        assert!((fallback.params[0] - 1.0).abs() < 1e-6);
+        let fallback_dir = Vec3::new(
+            fallback.direction[0],
+            fallback.direction[1],
+            fallback.direction[2],
+        );
+        assert!((fallback_dir.length() - 1.0).abs() < 1e-5);
+        let expected_dir = Vec3::new(-4.0, -8.0, -4.0).normalize();
+        assert!((fallback.direction[0] - expected_dir.x).abs() < 1e-5);
+        assert!((fallback.direction[1] - expected_dir.y).abs() < 1e-5);
+        assert!((fallback.direction[2] - expected_dir.z).abs() < 1e-5);
+    }
+
+    /// Light intensity must propagate from `Light.intensity` through
+    /// `collect_render_snapshot` into the light uniform's RGB radiance
+    /// (`params.xyz`). Doubling `Light.intensity` must double the produced
+    /// radiance, and the fallback light uses an explicit default intensity of 1.0.
+    #[test]
+    fn light_intensity_propagates_to_light_uniform() {
+        let base_color = [1.0, 0.5, 0.25];
+
+        let low = build_light_uniform(Some((base_color, Vec3::NEG_Z.normalize(), 1.0)));
+        let high = build_light_uniform(Some((base_color, Vec3::NEG_Z.normalize(), 2.0)));
+
+        // Doubling intensity doubles radiance in each channel.
+        assert!((low.params[0] - base_color[0]).abs() < 1e-6);
+        assert!((low.params[1] - base_color[1]).abs() < 1e-6);
+        assert!((low.params[2] - base_color[2]).abs() < 1e-6);
+        assert!((high.params[0] - base_color[0] * 2.0).abs() < 1e-6);
+        assert!((high.params[1] - base_color[1] * 2.0).abs() < 1e-6);
+        assert!((high.params[2] - base_color[2] * 2.0).abs() < 1e-6);
+
+        // Fallback light: explicit default intensity 1.0 (white radiance).
+        let fallback = build_light_uniform(None);
+        assert!((fallback.params[0] - 1.0).abs() < 1e-6);
+        assert!((fallback.params[1] - 1.0).abs() < 1e-6);
+        assert!((fallback.params[2] - 1.0).abs() < 1e-6);
+        assert_eq!(fallback.params[3], 0.0);
+    }
+
+    fn assert_finite_view_proj(light: LightUniform, label: &str) {
+        for v in light.view_proj.iter().flat_map(|row| row.iter()) {
+            assert!(v.is_finite(), "{label}: view_proj must be finite, got {v}");
+        }
+        assert_eq!(light.params[3], 0.0, "{label}: shadow flag must stay 0.0");
+    }
+
+    /// A zero-length direction must fall back to a valid normalized direction
+    /// and still produce a finite view-projection matrix.
+    #[test]
+    fn zero_direction_uses_valid_fallback_direction() {
+        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::ZERO, 1.0)));
+        assert_finite_view_proj(light, "zero direction");
+
+        let dir = Vec3::new(light.direction[0], light.direction[1], light.direction[2]);
+        let expected = FALLBACK_LIGHT.1.normalize();
+        assert!((dir - expected).length() < 1e-5);
+        assert!((dir.length() - 1.0).abs() < 1e-5);
+    }
+
+    /// A direction parallel to +Y must not collapse the look-at basis.
+    #[test]
+    fn positive_y_direction_produces_finite_view_proj() {
+        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::Y, 1.0)));
+        assert_finite_view_proj(light, "+Y direction");
+    }
+
+    /// A direction parallel to -Y must not collapse the look-at basis.
+    #[test]
+    fn negative_y_direction_produces_finite_view_proj() {
+        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::NEG_Y, 1.0)));
+        assert_finite_view_proj(light, "-Y direction");
+    }
+
+    /// Normal non-degenerate directions preserve their normalized direction.
+    #[test]
+    fn non_degenerate_direction_is_preserved_normalized() {
+        let raw = Vec3::new(-1.0, -2.0, -1.0);
+        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], raw, 1.0)));
+        assert_finite_view_proj(light, "normal direction");
+
+        let got = Vec3::new(light.direction[0], light.direction[1], light.direction[2]);
+        let expected = raw.normalize();
+        assert!((got - expected).length() < 1e-5);
+        assert!((got.length() - 1.0).abs() < 1e-5);
+    }
+
+    /// A non-finite direction must fall back to a valid normalized direction
+    /// and still produce a finite view-projection matrix.
+    #[test]
+    fn non_finite_direction_uses_valid_fallback() {
+        let light =
+            build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::new(f32::NAN, 0.0, 0.0), 1.0)));
+        assert_finite_view_proj(light, "NaN direction");
+
+        let dir = Vec3::new(light.direction[0], light.direction[1], light.direction[2]);
+        let expected = FALLBACK_LIGHT.1.normalize();
+        assert!((dir - expected).length() < 1e-5);
+    }
+
+    /// Regression: intensity from the actual ECS `Light` component must survive
+    /// `collect_render_snapshot()` and affect the RGB radiance built for rendering.
+    #[test]
+    fn ecs_light_intensity_reaches_built_light_uniform() {
+        let mut world = World::default();
+        world.spawn((
+            Light {
+                kind: LightKind::Directional,
+                color: [0.75, 0.5, 0.25],
+                intensity: 2.5,
+                ..Light::default()
+            },
+            GlobalTransform(Mat4::IDENTITY),
+        ));
+
+        let snapshot = collect_render_snapshot(&mut world);
+        let light = build_light_uniform(snapshot.directional_light);
+
+        assert!((light.params[0] - 1.875).abs() < 1e-6);
+        assert!((light.params[1] - 1.25).abs() < 1e-6);
+        assert!((light.params[2] - 0.625).abs() < 1e-6);
+        assert_eq!(light.params[3], 0.0);
+    }
+
+    /// Regression (viewport dark fix): all three PBR shader variants must gate
+    /// shadow sampling on the shadow-valid flag so a disabled shadow pass never
+    /// reads the uninitialized comparison texture.
+    #[test]
+    fn pbr_shaders_gate_shadow_sampling_on_valid_flag() {
+        for src in [
+            include_str!("shader_quality.wgsl"),
+            include_str!("shader_standard.wgsl"),
+            include_str!("shader_fast.wgsl"),
+        ] {
+            assert!(
+                src.contains("light.params.w > 0.5"),
+                "shader must gate textureSampleCompare on the shadow-valid flag"
+            );
+            // The sample call must remain present (shadow infrastructure intact).
+            assert!(src.contains("textureSampleCompare"));
         }
     }
 }
@@ -3463,16 +3674,9 @@ impl Renderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
         let _ = delta_seconds;
-        let (light_color, light_direction) = snapshot
-            .directional_light
-            .unwrap_or(([1.0, 1.0, 1.0], Vec3::new(-4.0, -8.0, -4.0).normalize()));
-        let light_view = Mat4::look_at_rh(-light_direction * 10.0, Vec3::ZERO, Vec3::Y);
-        let light_projection = Mat4::orthographic_rh(-8.0, 8.0, -8.0, 8.0, 0.1, 40.0);
-        let light = LightUniform {
-            view_proj: (light_projection * light_view).to_cols_array_2d(),
-            params: [light_color[0], light_color[1], light_color[2], 0.0],
-            direction: light_direction.extend(0.0).into(),
-        };
+        // Build the light uniform through the production helper so the editor
+        // viewport path and the main surface path share identical lighting state.
+        let light = build_light_uniform(snapshot.directional_light);
         self.queue
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
 
@@ -4072,14 +4276,7 @@ impl Renderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam));
 
-        let light_direction = Vec3::new(-1.0, -2.0, -1.0).normalize();
-        let light_view = Mat4::look_at_rh(-light_direction * 10.0, Vec3::ZERO, Vec3::Y);
-        let light_projection = Mat4::orthographic_rh(-8.0, 8.0, -8.0, 8.0, 0.1, 40.0);
-        let light = LightUniform {
-            view_proj: (light_projection * light_view).to_cols_array_2d(),
-            params: [1.0, 1.0, 1.0, 0.0],
-            direction: light_direction.extend(0.0).into(),
-        };
+        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::new(-1.0, -2.0, -1.0), 1.0)));
         self.queue
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
 
@@ -4285,16 +4482,9 @@ impl Renderer {
         // Extract frustum for culling.
         let frustum = Frustum::from_view_proj(&view_proj);
 
-        let (light_color, light_direction) = snapshot
-            .directional_light
-            .unwrap_or(([1.0, 1.0, 1.0], Vec3::new(-4.0, -8.0, -4.0).normalize()));
-        let light_view = Mat4::look_at_rh(-light_direction * 10.0, Vec3::ZERO, Vec3::Y);
-        let light_projection = Mat4::orthographic_rh(-8.0, 8.0, -8.0, 8.0, 0.1, 40.0);
-        let light = LightUniform {
-            view_proj: (light_projection * light_view).to_cols_array_2d(),
-            params: [light_color[0], light_color[1], light_color[2], 0.0],
-            direction: light_direction.extend(0.0).into(),
-        };
+        // Build the light uniform through the production helper so the editor
+        // viewport path and the main surface path share identical lighting state.
+        let light = build_light_uniform(snapshot.directional_light);
         self.queue
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
 

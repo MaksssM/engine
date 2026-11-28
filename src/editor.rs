@@ -6,7 +6,7 @@ use std::{
 };
 
 use bevy_ecs::{entity::Entity, world::World};
-use egui::{Color32, Context, Key, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, Context, Key, Margin, RichText, Sense, Stroke, Vec2};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use winit::{event::WindowEvent, window::Window};
@@ -6111,6 +6111,17 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
         tab.title().into()
     }
 
+    /// The Viewport tab renders edge-to-edge: remove the default tab-body inner
+    /// margin (4px on every side) that would otherwise inset the viewport image
+    /// inside the dock panel. Other tabs keep the global style.
+    fn tab_style_override(
+        &self,
+        tab: &Self::Tab,
+        global_style: &egui_dock::TabStyle,
+    ) -> Option<egui_dock::TabStyle> {
+        viewport_tab_style_override(tab, global_style)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
             EditorTab::Viewport => self
@@ -6179,6 +6190,22 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
     }
 }
 
+/// Style override for the Viewport tab: the rendered image must fill the dock
+/// panel edge-to-edge, so the default 4px tab-body inner margin is removed.
+/// Non-viewport tabs return `None` and keep the global dock style untouched.
+fn viewport_tab_style_override(
+    tab: &EditorTab,
+    global_style: &egui_dock::TabStyle,
+) -> Option<egui_dock::TabStyle> {
+    if matches!(tab, EditorTab::Viewport) {
+        let mut style = global_style.clone();
+        style.tab_body.inner_margin = Margin::ZERO;
+        Some(style)
+    } else {
+        None
+    }
+}
+
 fn content_kind(path: &Path) -> &'static str {
     if path.is_dir() {
         return "Folder";
@@ -6207,5 +6234,36 @@ fn content_icon(path: &Path) -> &'static str {
         "Model" => Icons::MODEL,
         "Script" => Icons::SCRIPT,
         _ => Icons::FILE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (viewport inset fix): the Viewport tab body must have zero
+    /// inner margin so the rendered image reaches the dock panel edges.
+    #[test]
+    fn viewport_tab_style_override_zeroes_inner_margin() {
+        let global = egui_dock::TabStyle::default();
+        let overridden = viewport_tab_style_override(&EditorTab::Viewport, &global)
+            .expect("Viewport must have a style override");
+        assert_eq!(overridden.tab_body.inner_margin, Margin::ZERO);
+        // The global style must not be mutated.
+        assert_ne!(global.tab_body.inner_margin, Margin::ZERO);
+    }
+
+    /// Non-viewport tabs keep the global style (no override).
+    #[test]
+    fn non_viewport_tabs_keep_global_style() {
+        let global = egui_dock::TabStyle::default();
+        for tab in [
+            EditorTab::WorldOutliner,
+            EditorTab::Details,
+            EditorTab::ContentBrowser,
+            EditorTab::OutputLog,
+        ] {
+            assert!(viewport_tab_style_override(&tab, &global).is_none());
+        }
     }
 }
