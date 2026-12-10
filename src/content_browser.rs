@@ -17,6 +17,12 @@ use crate::{
 pub fn draw_content_browser(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
     let _ = fs::create_dir_all(&editor.content_root);
 
+    // Keyboard context for the global shortcut block: while the pointer
+    // is over this panel, Delete/Ctrl+D belong to the asset selection.
+    // `draw_ui` resets this flag before the dock draw each frame and the
+    // global block reads the previous frame's value.
+    editor.content_browser_hovered = ui.rect_contains_pointer(ui.max_rect());
+
     // Toolbar: view toggle + import
     ui.horizontal(|ui| {
         ui.heading("CONTENT BROWSER");
@@ -170,24 +176,29 @@ pub fn draw_content_browser(editor: &mut Editor, ui: &mut egui::Ui, world: &mut 
     });
     ui.separator();
 
-    // Keyboard shortcuts for the selected asset (F2 rename, Delete delete, Ctrl+D duplicate)
-    if let Some(selected) = editor.content_selected.clone() {
-        if ui.input(|i| i.key_pressed(egui::Key::F2)) {
-            editor.rename_content(&selected);
+    // Keyboard shortcuts for the selected asset (F2 rename, Delete delete, Ctrl+D duplicate).
+    // Active only while the pointer is over this panel and no text field
+    // owns the keyboard; the global editor shortcuts defer to this
+    // context (see `content_browser_hovered` in `draw_ui`).
+    if editor.content_browser_hovered && !ui.ctx().wants_keyboard_input() {
+        if let Some(selected) = editor.content_selected.clone() {
+            if ui.input(|i| i.key_pressed(egui::Key::F2)) {
+                editor.rename_content(&selected);
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                editor.prompt_delete_resource(selected.clone());
+            }
+            if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::D)) {
+                editor.duplicate_content(&selected);
+            }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
-            editor.prompt_delete_resource(selected.clone());
-        }
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::D)) {
-            editor.duplicate_content(&selected);
-        }
-    }
 
-    // F2 on current folder (when no asset selected)
-    if editor.content_selected.is_none() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
-        if editor.content_dir != editor.content_root {
-            let dir = editor.content_dir.clone();
-            editor.rename_content(&dir);
+        // F2 on current folder (when no asset selected)
+        if editor.content_selected.is_none() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
+            if editor.content_dir != editor.content_root {
+                let dir = editor.content_dir.clone();
+                editor.rename_content(&dir);
+            }
         }
     }
 
@@ -283,6 +294,48 @@ fn draw_tree_node(
     }
 }
 
+/// Clickable and draggable asset item used by both the list and grid views.
+///
+/// `Ui::dnd_drag_source` must not wrap these items: it registers a second,
+/// drag-only interaction over the same rect after the contents, and egui's
+/// hit test then discards the click widget underneath it (a drag-only
+/// widget on top suppresses clicks below it), so `clicked()` and
+/// `double_clicked()` on the contents would never fire. Registering a
+/// single `Sense::click_and_drag()` interaction over the contents rect
+/// gives clicks, double clicks, context menus and drag-and-drop one
+/// shared widget identity instead.
+///
+/// While the item is being dragged, the contents are repainted on the
+/// tooltip layer following the pointer (same pattern as egui's own
+/// `dnd_drag_source`). That response has no click sense, so releasing a
+/// drag can never turn into a click or double click.
+fn asset_item(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    payload: PathBuf,
+    add_contents: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    if ctx.is_being_dragged(id) {
+        egui::DragAndDrop::set_payload(&ctx, payload);
+        let layer_id = egui::LayerId::new(egui::Order::Tooltip, id);
+        let inner = ui.scope_builder(egui::UiBuilder::new().layer_id(layer_id), add_contents);
+        let response = inner.response;
+        if let Some(pointer_pos) = ctx.pointer_interact_pos() {
+            let delta = pointer_pos - response.rect.center();
+            ctx.transform_layer_shapes(layer_id, egui::emath::TSTransform::from_translation(delta));
+        }
+        return response;
+    }
+
+    let inner = ui.scope(add_contents);
+    let rect = inner.response.rect;
+    let response = ui.interact(rect, id, egui::Sense::click_and_drag());
+    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
+    response.dnd_set_drag_payload(payload);
+    response
+}
+
 fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
     ui.label(
         RichText::new("Assets")
@@ -365,28 +418,24 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                         continue;
                     }
 
-                    // Use dnd_drag_source for drag & drop support
                     let item_id = egui::Id::new(format!("content_item_{}", path.display()));
-                    let drag_result = ui.dnd_drag_source(item_id, path.clone(), |ui| {
+                    let item_response = asset_item(ui, item_id, path.clone(), |ui| {
                         let selected = editor.content_selected.as_ref() == Some(&path);
-                        let response = ui.selectable_label(
+                        ui.selectable_label(
                             selected,
                             format!("{}  {}   · {}", icon, name, kind.label()),
-                        );
-                        if response.clicked() {
-                            editor.content_selected = Some(path.clone());
-                            if is_dir {
-                                editor.navigate_content(path.clone());
-                            }
-                        }
-                        if response.double_clicked() {
-                            editor.open_asset(world, &path);
-                        }
-                        response
+                        )
                     });
-                    drag_result
-                        .inner
-                        .context_menu(|ui| editor.content_context_menu(ui, &path));
+                    if item_response.clicked() {
+                        editor.content_selected = Some(path.clone());
+                        if is_dir {
+                            editor.navigate_content(path.clone());
+                        }
+                    }
+                    if item_response.double_clicked() {
+                        editor.open_asset(world, &path);
+                    }
+                    item_response.context_menu(|ui| editor.content_context_menu(ui, &path));
                 }
             } else {
                 let columns = ((ui.available_width() / 92.0).floor() as usize).max(1);
@@ -419,8 +468,7 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                             }
                             let item_id =
                                 egui::Id::new(format!("content_grid_item_{}", path.display()));
-                            let path_clone = path.clone();
-                            let drag_result = ui.dnd_drag_source(item_id, path_clone, |ui| {
+                            let item_response = asset_item(ui, item_id, path.clone(), |ui| {
                                 let selected = editor.content_selected.as_ref() == Some(path);
                                 let fill = if selected {
                                     Color32::from_rgb(52, 76, 102)
@@ -450,20 +498,18 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                                             );
                                         });
                                     });
-                                if frame_response.response.clicked() {
-                                    editor.content_selected = Some(path.clone());
-                                    if path.is_dir() {
-                                        editor.navigate_content(path.clone());
-                                    }
-                                }
-                                if frame_response.response.double_clicked() {
-                                    editor.open_asset(world, path);
-                                }
                                 frame_response.response
                             });
-                            drag_result
-                                .inner
-                                .context_menu(|ui| editor.content_context_menu(ui, path));
+                            if item_response.clicked() {
+                                editor.content_selected = Some(path.clone());
+                                if path.is_dir() {
+                                    editor.navigate_content(path.clone());
+                                }
+                            }
+                            if item_response.double_clicked() {
+                                editor.open_asset(world, path);
+                            }
+                            item_response.context_menu(|ui| editor.content_context_menu(ui, path));
                             if (index + 1) % columns == 0 {
                                 ui.end_row();
                             }
@@ -513,5 +559,258 @@ pub fn content_icon(path: &std::path::Path) -> &'static str {
         AssetKind::Shader => Icons::SHADER,
         AssetKind::Audio => Icons::AUDIO,
         AssetKind::Unsupported => Icons::FILE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    /// Observations collected while driving `asset_item` through synthetic
+    /// egui frames. The production handlers (selection / open / context
+    /// menu) only consume the returned `Response`, so exercising those
+    /// response flags here covers the interaction contract without needing
+    /// a window, a `World`, or an `Editor`.
+    #[derive(Default)]
+    struct Obs {
+        rect_center: Option<egui::Pos2>,
+        zone_center: Option<egui::Pos2>,
+        clicked: usize,
+        double_clicked: usize,
+        secondary_clicked: usize,
+        hovered: usize,
+        menu_opened: bool,
+        payload_seen: bool,
+        dropped: Option<PathBuf>,
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        obs: &Rc<RefCell<Obs>>,
+        grid: bool,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let obs = obs.clone();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = if grid {
+                    asset_item(
+                        ui,
+                        egui::Id::new("test_grid_item"),
+                        PathBuf::from("assets/scenes/file.ron"),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(39, 41, 46))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(68.0);
+                                    ui.set_min_height(70.0);
+                                    ui.label("file.ron");
+                                })
+                                .response
+                        },
+                    )
+                } else {
+                    asset_item(
+                        ui,
+                        egui::Id::new("test_list_item"),
+                        PathBuf::from("assets/scenes/file.ron"),
+                        |ui| ui.selectable_label(false, "file.ron"),
+                    )
+                };
+                response.context_menu(|ui| {
+                    ui.label("menu");
+                });
+                let mut obs = obs.borrow_mut();
+                if obs.rect_center.is_none() {
+                    obs.rect_center = Some(response.rect.center());
+                }
+                if response.clicked() {
+                    obs.clicked += 1;
+                }
+                if response.double_clicked() {
+                    obs.double_clicked += 1;
+                }
+                if response.secondary_clicked() {
+                    obs.secondary_clicked += 1;
+                }
+                if response.hovered() {
+                    obs.hovered += 1;
+                }
+                if response.context_menu_opened() {
+                    obs.menu_opened = true;
+                }
+                if egui::DragAndDrop::has_payload_of_type::<PathBuf>(ctx) {
+                    obs.payload_seen = true;
+                }
+                let (zone, dropped) = ui.dnd_drop_zone::<PathBuf, _>(egui::Frame::NONE, |ui| {
+                    ui.set_min_size(egui::vec2(220.0, 60.0));
+                });
+                if obs.zone_center.is_none() {
+                    obs.zone_center = Some(zone.response.rect.center());
+                }
+                if let Some(path) = dropped {
+                    obs.dropped = Some(path.as_ref().clone());
+                }
+            });
+        });
+    }
+
+    fn moved(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(pos)
+    }
+
+    fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn exercise_clicks(grid: bool) {
+        let ctx = egui::Context::default();
+        let obs = Rc::new(RefCell::new(Obs::default()));
+        run_frame(&ctx, 0.00, vec![], &obs, grid);
+        let c = obs.borrow().rect_center.expect("item rect recorded");
+
+        run_frame(&ctx, 0.05, vec![moved(c)], &obs, grid);
+        assert!(obs.borrow().hovered > 0, "item should be hovered");
+
+        // Single click selects.
+        run_frame(
+            &ctx,
+            0.10,
+            vec![button(c, egui::PointerButton::Primary, true)],
+            &obs,
+            grid,
+        );
+        run_frame(
+            &ctx,
+            0.15,
+            vec![button(c, egui::PointerButton::Primary, false)],
+            &obs,
+            grid,
+        );
+        assert_eq!(obs.borrow().clicked, 1, "single click must register");
+        assert_eq!(obs.borrow().double_clicked, 0);
+
+        // Second click within egui's double-click delay opens.
+        run_frame(
+            &ctx,
+            0.20,
+            vec![button(c, egui::PointerButton::Primary, true)],
+            &obs,
+            grid,
+        );
+        run_frame(
+            &ctx,
+            0.25,
+            vec![button(c, egui::PointerButton::Primary, false)],
+            &obs,
+            grid,
+        );
+        assert_eq!(obs.borrow().double_clicked, 1, "double click must register");
+
+        // Secondary click registers and opens the context menu.
+        run_frame(
+            &ctx,
+            0.30,
+            vec![button(c, egui::PointerButton::Secondary, true)],
+            &obs,
+            grid,
+        );
+        run_frame(
+            &ctx,
+            0.35,
+            vec![button(c, egui::PointerButton::Secondary, false)],
+            &obs,
+            grid,
+        );
+        run_frame(&ctx, 0.40, vec![], &obs, grid);
+        assert_eq!(obs.borrow().secondary_clicked, 1);
+        assert!(obs.borrow().menu_opened, "context menu should open");
+    }
+
+    fn exercise_drag_and_drop(grid: bool) {
+        let ctx = egui::Context::default();
+        let obs = Rc::new(RefCell::new(Obs::default()));
+        run_frame(&ctx, 0.00, vec![], &obs, grid);
+        let (c, z) = {
+            let obs = obs.borrow();
+            (
+                obs.rect_center.expect("item rect recorded"),
+                obs.zone_center.expect("drop zone rect recorded"),
+            )
+        };
+
+        run_frame(&ctx, 0.05, vec![moved(c)], &obs, grid);
+        run_frame(
+            &ctx,
+            0.10,
+            vec![button(c, egui::PointerButton::Primary, true)],
+            &obs,
+            grid,
+        );
+        // Move far past egui's drag threshold, into the drop zone: the
+        // PathBuf payload must be published.
+        run_frame(&ctx, 0.15, vec![moved(z)], &obs, grid);
+        assert!(
+            obs.borrow().payload_seen,
+            "drag must publish the PathBuf payload"
+        );
+        assert_eq!(obs.borrow().clicked, 0, "starting a drag must not click");
+
+        // Release over the drop zone: payload delivered, and the release
+        // must not turn into a click or double click on the source item.
+        run_frame(
+            &ctx,
+            0.20,
+            vec![button(z, egui::PointerButton::Primary, false)],
+            &obs,
+            grid,
+        );
+        assert_eq!(
+            obs.borrow().dropped,
+            Some(PathBuf::from("assets/scenes/file.ron")),
+            "drop zone must receive the payload"
+        );
+        assert_eq!(
+            obs.borrow().clicked,
+            0,
+            "drop release must not click the item"
+        );
+        assert_eq!(obs.borrow().double_clicked, 0);
+    }
+
+    #[test]
+    fn list_item_click_double_click_and_context_menu() {
+        exercise_clicks(false);
+    }
+
+    #[test]
+    fn grid_item_click_double_click_and_context_menu() {
+        exercise_clicks(true);
+    }
+
+    #[test]
+    fn list_item_drag_and_drop() {
+        exercise_drag_and_drop(false);
+    }
+
+    #[test]
+    fn grid_item_drag_and_drop() {
+        exercise_drag_and_drop(true);
     }
 }

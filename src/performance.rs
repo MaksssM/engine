@@ -465,6 +465,11 @@ pub struct PerformanceMonitor {
     /// When true, `end_frame` still computes stats but does not append samples,
     /// so the graph freezes until resumed.
     pub paused: bool,
+    /// Whether the Performance Monitor panel is drawn. When false the
+    /// histogram-derived statistics are not recomputed every frame; callers set
+    /// this from the UI so a hidden panel costs nothing. Defaults to true for
+    /// headless users (benchmarks, tests) that have no panel at all.
+    pub panel_visible: bool,
     /// Current execution mode (Editor, Playing, Paused, Benchmark).
     pub mode: ExecutionMode,
     /// Monotonically increasing frame counter.
@@ -561,6 +566,7 @@ impl PerformanceMonitor {
             gpu_timestamp_supported: false,
             target_fps: 60.0,
             paused: false,
+            panel_visible: true,
             mode: ExecutionMode::Editor,
             frame_index: 0,
             current_cpu_stages: [0.0; CpuStage::ALL.len()],
@@ -589,6 +595,11 @@ impl PerformanceMonitor {
 
     pub fn detailed(&self) -> bool {
         self.detailed
+    }
+
+    /// Tell the monitor whether its panel is currently drawn.
+    pub fn set_panel_visible(&mut self, visible: bool) {
+        self.panel_visible = visible;
     }
 
     pub fn set_detailed(&mut self, detailed: bool) {
@@ -731,6 +742,39 @@ impl PerformanceMonitor {
         self.record(Metric::DeltaTimeMs, frame_ms);
         self.record(Metric::Fps, fps);
 
+        // The histogram (three allocations, a sort and five percentiles over the
+        // whole history) feeds only the Performance Monitor panels, so it is
+        // skipped on frames where that panel is not drawn. The last computed
+        // values stay available until the panel is opened again.
+        if self.panel_visible {
+            self.recompute_frame_statistics(cpu_ms, frame_ms, fps);
+        }
+
+        let snapshot = FrameSnapshot {
+            index: self.frame_index,
+            time_seconds: self.last_sample_time,
+            mode: self.mode,
+            fps,
+            frame_time_ms: frame_ms,
+            cpu_frame_time_ms: cpu_ms,
+            gpu_frame_time_ms: self.last_gpu_frame_ms,
+            cpu_stages_ms: self.current_cpu_stages,
+            gpu_passes: self.current_gpu_passes,
+            draw_calls: self.renderer_stats.draw_calls,
+            passes: self.renderer_stats.passes,
+            visible_objects: self.renderer_stats.visible_entities,
+            triangles: self.renderer_stats.triangles,
+            vertices: self.renderer_stats.vertices,
+        };
+        if self.snapshots.len() >= self.snapshot_capacity {
+            self.snapshots.pop_front();
+        }
+        self.snapshots.push_back(snapshot);
+    }
+
+    /// Recompute the histogram-derived frame statistics (min/max, percentiles,
+    /// low-FPS) from the retained frame-time history.
+    fn recompute_frame_statistics(&mut self, cpu_ms: f64, frame_ms: f64, fps: f64) {
         let times = self.frame_time_history.raw_values().collect::<Vec<_>>();
         let mut sorted_times = times
             .iter()
@@ -775,27 +819,6 @@ impl PerformanceMonitor {
                 .unwrap_or(0.0),
             fixed_updates_count: self.fixed_updates_count,
         };
-
-        let snapshot = FrameSnapshot {
-            index: self.frame_index,
-            time_seconds: self.last_sample_time,
-            mode: self.mode,
-            fps,
-            frame_time_ms: frame_ms,
-            cpu_frame_time_ms: cpu_ms,
-            gpu_frame_time_ms: self.last_gpu_frame_ms,
-            cpu_stages_ms: self.current_cpu_stages,
-            gpu_passes: self.current_gpu_passes,
-            draw_calls: self.renderer_stats.draw_calls,
-            passes: self.renderer_stats.passes,
-            visible_objects: self.renderer_stats.visible_entities,
-            triangles: self.renderer_stats.triangles,
-            vertices: self.renderer_stats.vertices,
-        };
-        if self.snapshots.len() >= self.snapshot_capacity {
-            self.snapshots.pop_front();
-        }
-        self.snapshots.push_back(snapshot);
     }
 
     pub fn record(&mut self, metric: Metric, milliseconds: f64) {
@@ -1130,6 +1153,23 @@ mod tests {
         assert!((frame.frame_time_ms - 1000.0 / 30.0).abs() < 0.001);
         assert!(frame.avg_frame_time_ms > frame.frame_time_ms / 2.0);
         assert!(frame.max_fps > frame.min_fps);
+    }
+
+    #[test]
+    fn hidden_panel_skips_histogram_and_resumes_when_visible() {
+        let mut monitor = PerformanceMonitor::new(16);
+        monitor.set_panel_visible(false);
+        monitor.end_frame(1.0 / 60.0);
+        // History and snapshots keep flowing, only the histogram is skipped.
+        assert_eq!(monitor.history_len(), 1);
+        assert_eq!(monitor.snapshots().len(), 1);
+        assert_eq!(monitor.frame().frame_index, 0);
+
+        monitor.set_panel_visible(true);
+        monitor.end_frame(1.0 / 30.0);
+        let frame = monitor.frame();
+        assert_eq!(frame.frame_index, 2);
+        assert!((frame.fps - 30.0).abs() < 0.001);
     }
 
     #[test]

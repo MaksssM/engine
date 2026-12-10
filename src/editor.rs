@@ -28,8 +28,11 @@ use crate::{
         ConfirmDialog, DialogResult, NotificationManager, PendingAction, TooltipExt,
         apply_feedback_styles,
     },
+    gltf_importer::MeshBounds,
     icons::{IconSize, Icons},
     performance::PerformanceMonitor,
+    quality::ShadowQuality,
+    renderer::Renderable,
     scene::{Scene, SceneEntity},
     transform::{GlobalTransform, Parent, Transform},
 };
@@ -40,6 +43,224 @@ pub struct ViewportTextureState {
     pub texture_id: egui::TextureId,
     pub width: u32,
     pub height: u32,
+}
+
+/// Clamp every tessellated clip rect to the surface target, expressed in points.
+///
+/// egui lays the UI out from `Window::inner_size()`, but the render target is the
+/// acquired surface texture. The two normally agree; a frame that runs between a
+/// window resize and the swap chain reconfigure can leave the clip rects (and
+/// therefore the scissors) larger than the target, which wgpu rejects as a
+/// validation error. Clamping keeps such a frame inside the target instead of
+/// aborting the process. Returns `true` when at least one clip rect was reduced.
+fn clamp_clip_rects_to_target(
+    jobs: &mut [egui::ClippedPrimitive],
+    target_size: [u32; 2],
+    pixels_per_point: f32,
+) -> bool {
+    let pixels_per_point = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let bounds = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(
+            target_size[0] as f32 / pixels_per_point,
+            target_size[1] as f32 / pixels_per_point,
+        ),
+    );
+    let mut clamped = false;
+    for job in jobs.iter_mut() {
+        let clip_rect = job.clip_rect.intersect(bounds);
+        if clip_rect != job.clip_rect {
+            job.clip_rect = clip_rect;
+            clamped = true;
+        }
+    }
+    clamped
+}
+
+/// Undo/redo decision for Ctrl+Z / Ctrl+Y chords. Ctrl+Shift+Z is redo:
+/// the shift check must come first, otherwise the plain Ctrl+Z branch
+/// shadows it and redo becomes unreachable. Exactly one action (or
+/// none) is returned per chord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryShortcut {
+    Undo,
+    Redo,
+}
+
+fn history_shortcut(
+    z_pressed: bool,
+    y_pressed: bool,
+    ctrl: bool,
+    shift: bool,
+) -> Option<HistoryShortcut> {
+    if !ctrl {
+        return None;
+    }
+    if z_pressed && shift {
+        Some(HistoryShortcut::Redo)
+    } else if y_pressed {
+        Some(HistoryShortcut::Redo)
+    } else if z_pressed {
+        Some(HistoryShortcut::Undo)
+    } else {
+        None
+    }
+}
+
+/// Whether Delete/Ctrl+D belong to the Content Browser asset selection
+/// rather than the entity selection: the pointer must be over the
+/// Content Browser panel and an asset must be selected. Text focus is
+/// checked by callers separately (it suppresses both sides).
+fn content_browser_owns_asset_keys(hovered: bool, asset_selected: bool) -> bool {
+    hovered && asset_selected
+}
+
+/// What Escape should do, in priority order: an active text edit owns
+/// Escape first (handled by the text widget itself and suppressed here
+/// by the keyboard-captured gate), then an active gizmo drag cancels,
+/// otherwise the selection clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeAction {
+    CancelGizmo,
+    Deselect,
+}
+
+fn escape_action(gizmo_active: bool) -> EscapeAction {
+    if gizmo_active {
+        EscapeAction::CancelGizmo
+    } else {
+        EscapeAction::Deselect
+    }
+}
+
+/// Restore an entity's local transform to the value captured when its
+/// gizmo drag started. Used by Escape-cancel: the live-drag writes are
+/// rolled back and no history command is created for the gesture.
+fn restore_gizmo_start_transform(world: &mut World, entity: Entity, start: Transform) {
+    if let Some(mut t) = world.get_mut::<Transform>(entity) {
+        *t = start;
+    }
+}
+
+/// Held fly-navigation keys, sampled while RMB is held over the viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlyInput {
+    forward: bool,
+    back: bool,
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+}
+
+/// Whether keyboard camera navigation should consume WASD/QE this
+/// frame: Editor mode (or no mode resource yet, which defaults to
+/// editor behaviour), pointer over the viewport, no text field
+/// capturing the keyboard, no gizmo drag in progress, and — key
+/// context rule — an **empty entity selection**. With a selection the
+/// same keys belong to the editor tools instead (see
+/// `tool_shortcut_active`). RMB is not required: holding it only adds
+/// wheel-speed control on top (see `draw_viewport`).
+fn keyboard_navigation_active(
+    mode: Option<crate::core::resources::EngineMode>,
+    hovered: bool,
+    text_captured: bool,
+    gizmo_active: bool,
+    selection_empty: bool,
+) -> bool {
+    matches!(
+        mode,
+        None | Some(crate::core::resources::EngineMode::Editor)
+    ) && hovered
+        && !text_captured
+        && !gizmo_active
+        && selection_empty
+}
+
+/// Whether Q/W/E/R tool shortcuts are live: a selection exists (the
+/// same keys navigate the camera while nothing is selected), no gizmo
+/// drag is in progress, and RMB is not held for fly/rotate navigation.
+/// Exactly one of `keyboard_navigation_active` (camera) and this gate
+/// (tools) can claim WASD/QE/R per frame, so a key never moves the
+/// camera and switches the tool at the same time.
+fn tool_shortcut_active(selection_empty: bool, gizmo_active: bool, rmb_held: bool) -> bool {
+    !selection_empty && !gizmo_active && !rmb_held
+}
+
+/// Selection emptiness across the primary and multi-selection stores.
+fn selection_is_empty(
+    selected: Option<Entity>,
+    entities: &std::collections::BTreeSet<Entity>,
+) -> bool {
+    selected.is_none() && entities.is_empty()
+}
+
+/// Fly speed in world units per second: proportional to the orbit
+/// distance (so it feels consistent at any zoom), with a temporary
+/// boost multiplier, clamped to a sane range.
+fn fly_speed(orbit_distance: f32, factor: f32, boost: bool) -> f32 {
+    let base = (orbit_distance * 0.75).clamp(0.5, 250.0);
+    let boosted = if boost { base * 4.0 } else { base };
+    (boosted * factor).clamp(0.1, 1000.0)
+}
+
+/// Wheel adjustment of the persistent fly-speed multiplier while RMB is
+/// held (scroll up = faster), clamped to a reasonable range.
+fn fly_speed_factor_after_wheel(factor: f32, scroll_delta_y: f32) -> f32 {
+    (factor * (scroll_delta_y * 0.001).exp()).clamp(0.05, 20.0)
+}
+
+/// One frame of fly movement: keys summed in the camera basis
+/// (`forward`/`right` from the controller, `up` is world Y for Q/E),
+/// diagonals normalized so strafing is not faster than straight
+/// motion, and dt clamped so a stalled frame cannot teleport the
+/// camera. Non-finite inputs yield no movement.
+fn fly_camera_delta(
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    input: FlyInput,
+    speed: f32,
+    dt: f32,
+) -> Vec3 {
+    if !speed.is_finite() || !dt.is_finite() {
+        return Vec3::ZERO;
+    }
+    let mut dir = Vec3::ZERO;
+    if input.forward {
+        dir += forward;
+    }
+    if input.back {
+        dir -= forward;
+    }
+    if input.right {
+        dir += right;
+    }
+    if input.left {
+        dir -= right;
+    }
+    if input.up {
+        dir += up;
+    }
+    if input.down {
+        dir -= up;
+    }
+    if dir == Vec3::ZERO {
+        return Vec3::ZERO;
+    }
+    dir.normalize() * speed * dt.clamp(0.0, 0.1)
+}
+
+/// Whether the viewport pass may reuse the snapshot collected at frame start.
+///
+/// The snapshot is stale when the UI mutated the world after it was collected,
+/// or when `sync_world_renderables` inserted new renderables.
+fn should_reuse_frame_snapshot(world_modified_this_frame: bool, synced_renderables: usize) -> bool {
+    !world_modified_this_frame && synced_renderables == 0
 }
 
 /// Snap a vector component-wise to the given step. A step of `0` disables snapping.
@@ -187,6 +408,12 @@ struct LayoutSettings {
     outliner_width: f32,
     details_width: f32,
     log_height: f32,
+    /// Selected quality preset. Absent in older layout files.
+    graphics_preset: Option<crate::quality::QualityPreset>,
+    /// Present only when the user picked an MSAA count different from the preset.
+    graphics_msaa: Option<u32>,
+    /// Present only when the user picked a shadow quality different from the preset.
+    graphics_shadows: Option<String>,
 }
 
 impl Default for LayoutSettings {
@@ -209,6 +436,9 @@ impl Default for LayoutSettings {
             outliner_width: 245.0,
             details_width: 285.0,
             log_height: 145.0,
+            graphics_preset: Some(crate::quality::QualityPreset::Medium),
+            graphics_msaa: None,
+            graphics_shadows: None,
         }
     }
 }
@@ -230,6 +460,10 @@ pub struct Editor {
     pub active_tool: usize,
     pub status: String,
     dirty: bool,
+    /// Set when the editor UI mutated the world during this frame's UI pass.
+    /// The viewport then re-extracts its snapshot instead of reusing the one
+    /// taken before the UI ran.
+    world_modified_this_frame: bool,
     /// Undo/Redo history for scene operations.
     pub history: HistoryManager,
     pub filter: String,
@@ -247,6 +481,9 @@ pub struct Editor {
     pub view_mode: ViewMode,
     pub orbit_target: Vec3,
     pub orbit_distance: f32,
+    /// Fly-navigation speed multiplier, adjusted by the mouse wheel
+    /// while RMB is held and preserved across fly sessions.
+    pub fly_speed_factor: f32,
     pub last_view_mode: ViewMode,
     /// Track previous engine mode to detect play mode transitions
     pub last_engine_mode: crate::core::resources::EngineMode,
@@ -260,6 +497,14 @@ pub struct Editor {
     pub graphics_msaa: u32,
     pub graphics_vsync: bool,
     pub graphics_shadows: String,
+    pub graphics_preset: Option<crate::quality::QualityPreset>,
+    pub shadow_pass_draw_calls: u32,
+    pub shadow_caster_count: u32,
+    pub shadow_sampling_enabled: bool,
+    /// Last requested MSAA from the applied effective settings.
+    pub renderer_last_requested_msaa: u32,
+    /// Last effective MSAA actually used by the renderer.
+    pub renderer_last_effective_msaa: u32,
     pub camera_fov: f32,
     pub mouse_sensitivity: f32,
     pub perf_selected_tab: usize,
@@ -293,6 +538,18 @@ pub struct Editor {
     pub gizmo_snap_rotation: f32,
     pub gizmo_snap_scale: f32,
     pub gizmo_local_space: bool,
+    /// Whether the pointer was over the Content Browser panel during
+    /// the last dock draw. Refreshed every frame (reset before the dock
+    /// draw in `draw_ui`, set by `draw_content_browser`), so the global
+    /// shortcut block reads the previous frame's value and can defer
+    /// Delete/Ctrl+D to the asset selection.
+    pub content_browser_hovered: bool,
+    /// Scene loaded/saved by the editor during the current frame,
+    /// waiting for `App` to register it with the `SceneManager`
+    /// (key, scene description with spawn-accurate UIDs, live entities).
+    pub pending_scene_sync: Option<(String, Scene, Vec<Entity>)>,
+    /// `SceneManager` key of the currently loaded/saved scene, if any.
+    pub manager_scene_key: Option<String>,
     /// Transform captured at gizmo drag start, so the whole gesture commits as
     /// a single undoable command.
     pub gizmo_drag_start_transform: Option<Transform>,
@@ -308,9 +565,14 @@ pub struct Editor {
     // Viewport scene texture (rendered offscreen, then blitted into panel).
     viewport_texture_id: Option<egui::TextureId>,
     viewport_texture_size: (u32, u32),
+    /// Renderer viewport generation the registered egui texture belongs to.
+    viewport_texture_generation: u64,
     /// Set by `draw_viewport` so the offscreen scene pass can be skipped when
     /// the viewport panel is not visible (e.g. Asset Editing workspace).
     viewport_panel_drawn: bool,
+    /// Set by `draw_performance_monitor` on frames where the panel is actually
+    /// drawn, so its statistics are not collected while it is hidden.
+    performance_panel_drawn: bool,
     /// Entity under the cursor, used for the hover highlight.
     pub hovered_entity: Option<Entity>,
 }
@@ -353,6 +615,7 @@ impl Editor {
             active_tool: layout.active_tool,
             status: "Ready".into(),
             dirty: false,
+            world_modified_this_frame: false,
             filter: String::new(),
             content_root: PathBuf::from("assets"),
             content_dir: PathBuf::from("assets"),
@@ -368,15 +631,39 @@ impl Editor {
             view_mode: layout.view_mode,
             orbit_target: Vec3::ZERO,
             orbit_distance: 8.0,
+            fly_speed_factor: 1.0,
             last_view_mode: layout.view_mode,
             dock_state,
             current_workspace: layout.workspace_preset,
             script_buffer: DEFAULT_SCRIPT_CONTROLLER.to_string(),
             script_file: "player_controller.rs".into(),
             script_status: "Ready".into(),
-            graphics_msaa: 4,
+            graphics_msaa: layout.graphics_msaa.unwrap_or_else(|| {
+                layout
+                    .graphics_preset
+                    .unwrap_or(crate::quality::QualityPreset::Medium)
+                    .settings()
+                    .msaa_samples
+            }),
             graphics_vsync: true,
-            graphics_shadows: "High".into(),
+            graphics_shadows: layout.graphics_shadows.unwrap_or_else(|| {
+                shadow_quality_label(
+                    layout
+                        .graphics_preset
+                        .unwrap_or(crate::quality::QualityPreset::Medium)
+                        .settings()
+                        .shadow_quality,
+                )
+                .into()
+            }),
+            graphics_preset: layout
+                .graphics_preset
+                .or(Some(crate::quality::QualityPreset::Medium)),
+            shadow_pass_draw_calls: 0,
+            shadow_caster_count: 0,
+            shadow_sampling_enabled: false,
+            renderer_last_requested_msaa: 0,
+            renderer_last_effective_msaa: 0,
             camera_fov: 75.0,
             mouse_sensitivity: 1.0,
             perf_selected_tab: 0,
@@ -406,9 +693,14 @@ impl Editor {
             gizmo_snap_rotation: 0.0,
             gizmo_snap_scale: 0.0,
             gizmo_local_space: false,
+            content_browser_hovered: false,
+            pending_scene_sync: None,
+            manager_scene_key: None,
             viewport_texture_id: None,
             viewport_texture_size: (0, 0),
+            viewport_texture_generation: 0,
             viewport_panel_drawn: false,
+            performance_panel_drawn: false,
             hovered_entity: None,
             gizmo_drag_start_transform: None,
             gizmo_drag_start_world: None,
@@ -428,6 +720,23 @@ impl Editor {
     /// shortcuts and fly-camera movement from firing while the user types.
     pub fn wants_keyboard_input(&self) -> bool {
         self.context.wants_keyboard_input()
+    }
+
+    /// Record a scene change made by the editor UI.
+    ///
+    /// The scene becomes unsaved, and the frame-start render snapshot is marked
+    /// stale: the offscreen viewport pass must re-extract transforms instead of
+    /// reusing the snapshot taken before the UI ran.
+    /// Mark the frame-start render snapshot as stale without marking the scene
+    /// dirty. Used when a UI action replaces the world (New Scene / Load Scene)
+    /// but must not create an unsaved-changes state.
+    fn mark_world_modified(&mut self) {
+        self.world_modified_this_frame = true;
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.mark_world_modified();
     }
     pub fn apply_view_camera(&mut self, world: &mut World) {
         if self.view_mode != self.last_view_mode {
@@ -495,22 +804,73 @@ impl Editor {
         }
     }
 
-    /// Pick the entity under a screen-space cursor using a real ray cast.
+    /// Pick volume for entities without renderable geometry (lights,
+    /// empties): a unit cube in local space, shaped by the entity's full
+    /// global transform like real mesh bounds.
+    const PICK_FALLBACK_BOUNDS: MeshBounds = MeshBounds {
+        min: [-0.5; 3],
+        max: [0.5; 3],
+    };
+
+    /// Ray vs. local-AABB pick test for one entity.
     ///
-    /// Each entity's AABB (derived from its Transform scale) is intersected with
-    /// the camera ray. The closest hit in depth order is returned.
+    /// The world ray is transformed into bounds-local space by the
+    /// inverse global transform: origin as a point, direction as a free
+    /// vector, deliberately **not** renormalized. With a normalized
+    /// world direction this preserves the ray parameter `t` under the
+    /// affine transform, so hits from different entities stay directly
+    /// comparable. Invalid bounds, singular/non-invertible transforms,
+    /// and non-finite local rays yield `None`.
+    fn pick_aabb_hit(
+        bounds: &MeshBounds,
+        global: Mat4,
+        origin: Vec3,
+        direction: Vec3,
+    ) -> Option<f32> {
+        if !bounds.is_valid() {
+            return None;
+        }
+        let determinant = global.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let inverse = global.inverse();
+        let local_origin = inverse.transform_point3(origin);
+        let local_direction = inverse.transform_vector3(direction);
+        if !local_origin.is_finite() || !local_direction.is_finite() {
+            return None;
+        }
+        let aabb = Aabb {
+            min: Vec3::from(bounds.min),
+            max: Vec3::from(bounds.max),
+        };
+        crate::viewport::ray_aabb(local_origin, local_direction, aabb)
+    }
+
+    /// Pick the entity under a screen-space cursor using each mesh's
+    /// real local AABB (`MeshBounds` from its `Renderable` mesh asset)
+    /// transformed by the entity's full `GlobalTransform`. Handles
+    /// rotation, non-uniform and negative scale, hierarchy shear, and
+    /// meshes whose bounds are offset from the origin. The closest hit
+    /// along the world-space ray wins. Entities without a renderable
+    /// mesh keep a unit-cube pick volume; entities whose mesh is
+    /// missing or whose bounds are invalid are skipped.
     fn pick_entity(
         &self,
         world: &mut World,
+        renderer: &crate::renderer::Renderer,
         camera: &crate::viewport::ViewportCamera,
         rect: crate::viewport::ViewportRect,
         screen: egui::Pos2,
     ) -> Option<Entity> {
         let screen = glam::Vec2::new(screen.x, screen.y);
         let (origin, direction) = crate::viewport::screen_ray(camera, rect, screen);
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
         let mut best: Option<(f32, Entity)> = None;
 
-        for (entity, transform, global, parent, controller, visible, locked) in world
+        for (entity, transform, global, parent, controller, visible, locked, renderable) in world
             .query::<(
                 Entity,
                 &Transform,
@@ -519,34 +879,32 @@ impl Editor {
                 Option<&CameraController>,
                 Option<&Visible>,
                 Option<&Locked>,
+                Option<&Renderable>,
             )>()
             .iter(world)
         {
-            // The editor camera sits at the ray origin; picking its AABB would
+            // The editor camera sits at the ray origin; picking it would
             // always win. Hidden and locked actors are not selectable either.
             if controller.is_some() || visible.is_some_and(|v| !v.0) || locked.is_some_and(|l| l.0)
             {
                 continue;
             }
-            // Children are rendered at their global transform; use the same
-            // position for the pick volume so clicks match the image.
-            let world_transform = if parent.is_some() {
-                global
-                    .map(|g| {
-                        let (scale, rotation, translation) = g.0.to_scale_rotation_translation();
-                        Transform {
-                            translation,
-                            rotation,
-                            scale,
-                        }
-                    })
-                    .unwrap_or(*transform)
+            // Children are rendered at their global transform; pick with
+            // the same full matrix so clicks match the image, including
+            // hierarchy shear that a TRS decomposition would lose.
+            let global = if parent.is_some() {
+                global.map(|g| g.0).unwrap_or_else(|| transform.matrix())
             } else {
-                *transform
+                transform.matrix()
             };
-            let scale = world_transform.scale.abs().max(Vec3::splat(0.1));
-            let aabb = Aabb::from_center_half(world_transform.translation, scale * 0.5);
-            if let Some(t) = crate::viewport::ray_aabb(origin, direction, aabb) {
+            let bounds = match renderable {
+                Some(renderable) => match renderer.mesh_assets.get(renderable.mesh) {
+                    Some(mesh) => mesh.bounds,
+                    None => continue,
+                },
+                None => Self::PICK_FALLBACK_BOUNDS,
+            };
+            if let Some(t) = Self::pick_aabb_hit(&bounds, global, origin, direction) {
                 if best.is_none_or(|(closest, _)| t < closest) {
                     best = Some((t, entity));
                 }
@@ -659,14 +1017,25 @@ impl Editor {
         &mut self,
         renderer: &mut crate::renderer::Renderer,
         world: &mut World,
+        frame_snapshot: &crate::renderer::RenderSnapshot,
     ) -> Option<ViewportTextureState> {
         // Make imported MeshFilter/MeshRenderer entities visible to the
         // snapshot collector before the viewport pass runs.
-        renderer.sync_world_renderables(world);
-        // The editor may have moved objects after this frame's regular
-        // transform pass, so refresh global transforms before extracting.
-        crate::transform::propagate_transforms(world);
-        let snapshot = crate::renderer::collect_render_snapshot(world);
+        let synced = renderer.sync_world_renderables(world);
+        // Re-extracting costs a full transform propagation plus a world scan, so
+        // it only happens when the world may differ from the snapshot taken at
+        // frame start: the UI pass (gizmo drag, panel edits, undo) changed it,
+        // or the renderable sync inserted something.
+        let reuse_frame_snapshot =
+            should_reuse_frame_snapshot(self.world_modified_this_frame, synced);
+        let refreshed;
+        let snapshot = if reuse_frame_snapshot {
+            frame_snapshot
+        } else {
+            crate::transform::propagate_transforms(world);
+            refreshed = crate::renderer::collect_render_snapshot(world);
+            &refreshed
+        };
         let camera = self.viewport_camera(world);
 
         // Size the offscreen target from the previous frame's panel rect; the
@@ -677,18 +1046,30 @@ impl Editor {
             (640, 360)
         };
 
-        let view = renderer.render_scene_to_viewport(&snapshot, width, height, &camera)?;
+        let view = renderer.render_scene_to_viewport(
+            snapshot,
+            width,
+            height,
+            &camera,
+            !reuse_frame_snapshot,
+        )?;
 
         let egui_renderer = self.renderer.as_mut()?;
+        let generation = renderer.viewport_target_generation;
         let texture_id = match self.viewport_texture_id {
+            // egui builds a sampler and a bind group for the texture on every
+            // update, so re-register only when the renderer actually replaced
+            // the underlying texture (size, MSAA or a new renderer). Otherwise
+            // the stored view still points at the same texture.
+            Some(id) if self.viewport_texture_generation == generation => id,
             Some(id) => {
-                // Re-register the (possibly resized) view under the same id.
                 egui_renderer.update_egui_texture_from_wgpu_texture(
                     &renderer.device,
                     &view,
                     wgpu::FilterMode::Linear,
                     id,
                 );
+                self.viewport_texture_generation = generation;
                 id
             }
             None => {
@@ -698,6 +1079,7 @@ impl Editor {
                     wgpu::FilterMode::Linear,
                 );
                 self.viewport_texture_id = Some(id);
+                self.viewport_texture_generation = generation;
                 id
             }
         };
@@ -779,6 +1161,7 @@ impl Editor {
         perf: &mut crate::performance::PerformanceMonitor,
         _history: (),
         fps: f32,
+        render_snapshot: &crate::renderer::RenderSnapshot,
     ) {
         // The viewport image is drawn during `draw_ui`, but the scene pass runs
         // after it so it uses the camera and panel size produced by this
@@ -795,15 +1178,16 @@ impl Editor {
         self.process_pending_reimport(renderer);
 
         self.viewport_panel_drawn = false;
+        self.performance_panel_drawn = false;
         let input = self.platform.as_mut().unwrap().take_egui_input(window);
         let context = self.context.clone();
         let output = context.run(input, |ctx| {
-            self.draw_ui(ctx, world, perf, fps, viewport_state)
+            self.draw_ui(ctx, world, perf, fps, viewport_state, &*renderer)
         });
         // Re-render at the size and camera the viewport panel reported this
         // frame. `draw_ui` only needs the stable texture id.
         if self.viewport_panel_drawn {
-            let _ = self.prepare_viewport_texture(renderer, world);
+            let _ = self.prepare_viewport_texture(renderer, world, render_snapshot);
         }
         let device = &renderer.device;
         let queue = &renderer.queue;
@@ -812,10 +1196,23 @@ impl Editor {
             .unwrap()
             .handle_platform_output(window, output.platform_output);
         let pixels = self.context.pixels_per_point();
-        let jobs = self.context.tessellate(output.shapes, pixels);
-        let size = window.inner_size();
+        let mut jobs = self.context.tessellate(output.shapes, pixels);
+        // The acquired texture, not the window, is this frame's real render
+        // target. Use it for the screen descriptor and keep every clip rect
+        // inside it: the window can already report the new size while the swap
+        // chain still returns the previous one (maximising the window is the
+        // common trigger), and an oversized scissor is a wgpu validation error.
+        let target = frame.texture.size();
+        let target_size = [target.width.max(1), target.height.max(1)];
+        if clamp_clip_rects_to_target(&mut jobs, target_size, pixels) {
+            tracing::warn!(
+                target_width = target_size[0],
+                target_height = target_size[1],
+                "egui clip rects exceeded the surface target and were clamped"
+            );
+        }
         let descriptor = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [size.width, size.height],
+            size_in_pixels: target_size,
             pixels_per_point: pixels,
         };
         let renderer = self.renderer.as_mut().unwrap();
@@ -865,29 +1262,46 @@ impl Editor {
         perf: &mut crate::performance::PerformanceMonitor,
         fps: f32,
         viewport_state: Option<ViewportTextureState>,
+        renderer: &crate::renderer::Renderer,
     ) {
+        // Reset before the UI can mutate the world; the viewport pass reads it.
+        self.world_modified_this_frame = false;
+
         // Handle Undo/Redo keyboard shortcuts. When a text widget has focus,
         // egui owns these keys (text undo), so the scene history must not
         // react to them as well.
         let keyboard_captured = ctx.wants_keyboard_input();
-        let undo_shortcut = !keyboard_captured
-            && ctx.input(|i| i.key_pressed(Key::Z) && (i.modifiers.ctrl || i.modifiers.mac_cmd));
-        let redo_shortcut = !keyboard_captured
-            && ctx.input(|i| {
-                (i.key_pressed(Key::Y) || (i.key_pressed(Key::Z) && i.modifiers.shift))
-                    && (i.modifiers.ctrl || i.modifiers.mac_cmd)
-            });
+        let history_action = if keyboard_captured {
+            None
+        } else {
+            ctx.input(|i| {
+                history_shortcut(
+                    i.key_pressed(Key::Z),
+                    i.key_pressed(Key::Y),
+                    i.modifiers.ctrl || i.modifiers.mac_cmd,
+                    i.modifiers.shift,
+                )
+            })
+        };
 
-        if undo_shortcut {
-            if let Some(name) = self.history.undo(world) {
-                self.notifications
-                    .info(format!("Undo: {}", name), "History");
+        match history_action {
+            Some(HistoryShortcut::Undo) => {
+                if let Some(name) = self.history.undo(world) {
+                    // History edits bypass `mark_dirty`, so flag the frame here: the
+                    // viewport must re-extract instead of reusing this frame's snapshot.
+                    self.world_modified_this_frame = true;
+                    self.notifications
+                        .info(format!("Undo: {}", name), "History");
+                }
             }
-        } else if redo_shortcut {
-            if let Some(name) = self.history.redo(world) {
-                self.notifications
-                    .info(format!("Redo: {}", name), "History");
+            Some(HistoryShortcut::Redo) => {
+                if let Some(name) = self.history.redo(world) {
+                    self.world_modified_this_frame = true;
+                    self.notifications
+                        .info(format!("Redo: {}", name), "History");
+                }
             }
+            None => {}
         }
 
         // Detect play mode transitions and clear history
@@ -936,7 +1350,7 @@ impl Editor {
                     let cmd =
                         crate::commands::SpawnModelHierarchyCommand::new(model_name.clone(), nodes);
                     self.history.push(Box::new(cmd), world);
-                    self.dirty = true;
+                    self.mark_dirty();
                     self.log_info(&format!(
                         "Instantiated model '{model_name}' ({count} entities)"
                     ));
@@ -1002,10 +1416,17 @@ impl Editor {
                                 .size(12.0)
                                 .color(Color32::from_rgb(80, 200, 100)),
                         )
-                        .engine_tooltip("Play", "Start simulation mode", Some("F5"))
+                        .engine_tooltip("Play", "Start simulation mode", None)
                         .clicked()
                     {
-                        self.notifications.info("Simulation", "Play mode activated");
+                        let was_editor = world
+                            .get_resource::<crate::core::resources::EngineMode>()
+                            .copied()
+                            == Some(crate::core::resources::EngineMode::Editor);
+                        crate::core::lifecycle::GameLoop::set_playing(world, true);
+                        if was_editor {
+                            self.notifications.info("Simulation", "Play mode activated");
+                        }
                     }
                     if ui
                         .button(
@@ -1013,10 +1434,22 @@ impl Editor {
                                 .size(12.0)
                                 .color(Color32::from_rgb(200, 80, 80)),
                         )
-                        .engine_tooltip("Stop", "Stop simulation", Some("Shift+F5"))
+                        .engine_tooltip("Stop", "Stop simulation", None)
                         .clicked()
                     {
-                        self.notifications.info("Simulation", "Simulation stopped");
+                        let was_playing = matches!(
+                            world
+                                .get_resource::<crate::core::resources::EngineMode>()
+                                .copied(),
+                            Some(
+                                crate::core::resources::EngineMode::Playing
+                                    | crate::core::resources::EngineMode::Paused
+                            )
+                        );
+                        crate::core::lifecycle::GameLoop::set_playing(world, false);
+                        if was_playing {
+                            self.notifications.info("Simulation", "Simulation stopped");
+                        }
                     }
                     ui.separator();
                     // Menu buttons with icons
@@ -1147,7 +1580,7 @@ impl Editor {
                                         .clicked()
                                     {
                                         if let Some(name) = self.history.undo(world) {
-                                            self.dirty = true;
+                                            self.mark_dirty();
                                             self.log_info(&format!("Undo: {}", name));
                                         }
                                         ui.close();
@@ -1180,7 +1613,7 @@ impl Editor {
                                         .clicked()
                                     {
                                         if let Some(name) = self.history.redo(world) {
-                                            self.dirty = true;
+                                            self.mark_dirty();
                                             self.log_info(&format!("Redo: {}", name));
                                         }
                                         ui.close();
@@ -1557,7 +1990,7 @@ impl Editor {
                         .clicked()
                     {
                         if let Some(name) = self.history.undo(world) {
-                            self.dirty = true;
+                            self.mark_dirty();
                             self.log_info(&format!("Undo: {}", name));
                         }
                     }
@@ -1595,7 +2028,7 @@ impl Editor {
                         .clicked()
                     {
                         if let Some(name) = self.history.redo(world) {
-                            self.dirty = true;
+                            self.mark_dirty();
                             self.log_info(&format!("Redo: {}", name));
                         }
                     }
@@ -1902,8 +2335,21 @@ impl Editor {
             });
 
         // Shortcuts
+        let cb_owns_asset_keys = content_browser_owns_asset_keys(
+            self.content_browser_hovered,
+            self.content_selected.is_some(),
+        );
+        let gizmo_active = self.gizmo_interaction.is_some();
+        let selection_empty = selection_is_empty(self.selected, &self.selected_entities);
         if !keyboard_captured {
             ctx.input(|i| {
+                // While RMB is held over the viewport, WASDQE belong to
+                // fly navigation (handled in `draw_viewport`), not to
+                // tool switching or Focus. With an empty selection the
+                // tool keys stay inactive even without RMB: WASDQE
+                // navigate the editor camera instead.
+                let rmb_held = i.pointer.button_down(egui::PointerButton::Secondary);
+                let tools_active = tool_shortcut_active(selection_empty, gizmo_active, rmb_held);
                 if i.modifiers.ctrl {
                     if i.key_pressed(Key::Num1) {
                         actions.push(DockAction::Open(EditorTab::Viewport));
@@ -1935,27 +2381,29 @@ impl Editor {
                     if i.key_pressed(Key::A) {
                         self.select_all(world);
                     }
-                    if i.key_pressed(Key::D) {
+                    if i.key_pressed(Key::D) && !cb_owns_asset_keys {
                         self.duplicate_selected(world);
                     }
                 }
                 if !i.modifiers.ctrl && !i.modifiers.alt && self.confirm_dialog.is_none() {
-                    if i.key_pressed(Key::Q) {
+                    // Tool switches and Focus must not fire mid-gesture:
+                    // the drag keeps the tool captured at its start.
+                    if i.key_pressed(Key::Q) && tools_active {
                         self.active_tool = 0;
                     }
-                    if i.key_pressed(Key::W) {
+                    if i.key_pressed(Key::W) && tools_active {
                         self.active_tool = 1;
                     }
-                    if i.key_pressed(Key::E) {
+                    if i.key_pressed(Key::E) && tools_active {
                         self.active_tool = 2;
                     }
-                    if i.key_pressed(Key::R) {
+                    if i.key_pressed(Key::R) && tools_active {
                         self.active_tool = 3;
                     }
-                    if i.key_pressed(Key::Delete) {
+                    if i.key_pressed(Key::Delete) && !cb_owns_asset_keys {
                         self.prompt_delete_selected(world);
                     }
-                    if i.key_pressed(Key::F) {
+                    if i.key_pressed(Key::F) && tools_active {
                         if let Some(e) = self.selected {
                             if let Some(t) = Self::world_transform_of(world, e) {
                                 self.orbit_target = t.translation;
@@ -1964,12 +2412,33 @@ impl Editor {
                         }
                     }
                     if i.key_pressed(Key::Escape) {
-                        self.selected = None;
-                        self.selected_entities.clear();
+                        match escape_action(gizmo_active) {
+                            EscapeAction::CancelGizmo => {
+                                if let Some((entity, _, _, _)) = self.gizmo_interaction {
+                                    if let Some(start) = self.gizmo_drag_start_transform {
+                                        restore_gizmo_start_transform(world, entity, start);
+                                        self.mark_dirty();
+                                    }
+                                }
+                                self.gizmo_interaction = None;
+                                self.gizmo_drag_start = None;
+                                self.gizmo_drag_start_transform = None;
+                                self.gizmo_drag_start_world = None;
+                                self.gizmo_drag_parent_inverse = None;
+                            }
+                            EscapeAction::Deselect => {
+                                self.selected = None;
+                                self.selected_entities.clear();
+                            }
+                        }
                     }
                 }
             });
         }
+
+        // Content Browser hover is refreshed during the dock draw below;
+        // the shortcut block above reads the previous frame's value.
+        self.content_browser_hovered = false;
 
         // Render main DockArea with dark editor style
         {
@@ -1979,6 +2448,7 @@ impl Editor {
                 perf,
                 actions: &mut actions,
                 viewport_state,
+                renderer,
             };
             DockArea::new(&mut dock_state)
                 .style(editor_dock_style(ctx))
@@ -2034,7 +2504,7 @@ impl Editor {
 
                                 self.selected = None;
                                 self.selected_entities.clear();
-                                self.dirty = true;
+                                self.mark_dirty();
                                 self.status = format!("Deleted {} actor(s)", target_count);
                                 self.notifications.warning(
                                     "Actor Deleted",
@@ -2175,7 +2645,7 @@ impl Editor {
             self.selected_entities.insert(e);
         }
         self.selected = new_entities.first().copied();
-        self.dirty = true;
+        self.mark_dirty();
         self.status = format!("Duplicated {} entities", new_entities.len());
         self.notifications.info(
             "Actor Duplicated",
@@ -2188,95 +2658,120 @@ impl Editor {
         ui: &mut egui::Ui,
         world: &mut World,
         viewport_state: Option<ViewportTextureState>,
+        renderer: &crate::renderer::Renderer,
     ) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} {}",
-                    match self.view_mode {
-                        ViewMode::Perspective => Icons::VIEW,
-                        ViewMode::Top => Icons::TOP,
-                        ViewMode::Front => Icons::FRONT,
-                        ViewMode::Side => Icons::SIDE,
-                        ViewMode::Orthographic => Icons::ORTHO,
-                    },
-                    match self.view_mode {
-                        ViewMode::Perspective => "PERSPECTIVE",
-                        ViewMode::Top => "TOP",
-                        ViewMode::Front => "FRONT",
-                        ViewMode::Side => "SIDE",
-                        ViewMode::Orthographic => "ORTHOGRAPHIC",
-                    }
-                ))
-                .strong()
-                .size(11.0),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(if self.wireframe {
-                    format!("{} WIREFRAME", Icons::WIREFRAME)
-                } else {
-                    format!("{} LIT", Icons::LIT)
-                })
-                .size(11.0),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "{} {}",
-                    Icons::TOOL,
-                    match self.active_tool {
-                        1 => "Move",
-                        2 => "Rotate",
-                        3 => "Scale",
-                        _ => "Select",
-                    }
-                ))
-                .size(11.0),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(
-                        RichText::new(format!("{} Reset Camera", Icons::RESET))
-                            .size(11.0)
-                            .color(Color32::WHITE),
-                    )
-                    .engine_tooltip(
-                        "Reset Camera",
-                        "Reset camera to default position",
-                        Some("R"),
-                    )
-                    .clicked()
-                {
-                    self.orbit_target = Vec3::ZERO;
-                    self.orbit_distance = 8.0;
-                    self.update_camera(world);
-                }
-                if let Some(e) = self.selected {
+        // The viewport image must start on the pixel immediately below this
+        // toolbar. `ui.available_size()` is *not* suitable here: the layout
+        // cursor is advanced by the toolbar height *plus* `item_spacing.y`, so
+        // allocating `available_size()` leaves an unpainted strip of the tab
+        // body between the toolbar and the image. The image rect is therefore
+        // derived from the toolbar row rect and the tab body rect explicitly.
+        // The global style uses item_spacing.y = 5. A top-down horizontal row
+        // consumes that gap after the toolbar even when the image rect is
+        // placed explicitly, leaving an unpainted strip. Zero only the vertical
+        // spacing for this panel; do not shift the image by a magic offset.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let toolbar = ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::BOTTOM),
+            |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        match self.view_mode {
+                            ViewMode::Perspective => Icons::VIEW,
+                            ViewMode::Top => Icons::TOP,
+                            ViewMode::Front => Icons::FRONT,
+                            ViewMode::Side => Icons::SIDE,
+                            ViewMode::Orthographic => Icons::ORTHO,
+                        },
+                        match self.view_mode {
+                            ViewMode::Perspective => "PERSPECTIVE",
+                            ViewMode::Top => "TOP",
+                            ViewMode::Front => "FRONT",
+                            ViewMode::Side => "SIDE",
+                            ViewMode::Orthographic => "ORTHOGRAPHIC",
+                        }
+                    ))
+                    .strong()
+                    .size(11.0),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(if self.wireframe {
+                        format!("{} WIREFRAME", Icons::WIREFRAME)
+                    } else {
+                        format!("{} LIT", Icons::LIT)
+                    })
+                    .size(11.0),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        Icons::TOOL,
+                        match self.active_tool {
+                            1 => "Move",
+                            2 => "Rotate",
+                            3 => "Scale",
+                            _ => "Select",
+                        }
+                    ))
+                    .size(11.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button(
-                            RichText::new(format!("{} Focus (F)", Icons::FOCUS))
+                            RichText::new(format!("{} Reset Camera", Icons::RESET))
                                 .size(11.0)
                                 .color(Color32::WHITE),
                         )
-                        .engine_tooltip(
-                            "Focus Actor",
-                            "Focus camera on the selected actor",
-                            Some("F"),
-                        )
+                        .engine_tooltip("Reset Camera", "Reset camera to default position", None)
                         .clicked()
                     {
-                        if let Some(t) = Self::world_transform_of(world, e) {
-                            self.orbit_target = t.translation;
-                            self.update_camera(world);
+                        self.orbit_target = Vec3::ZERO;
+                        self.orbit_distance = 8.0;
+                        self.update_camera(world);
+                    }
+                    if let Some(e) = self.selected {
+                        if ui
+                            .button(
+                                RichText::new(format!("{} Focus (F)", Icons::FOCUS))
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .engine_tooltip(
+                                "Focus Actor",
+                                "Focus camera on the selected actor",
+                                Some("F"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(t) = Self::world_transform_of(world, e) {
+                                self.orbit_target = t.translation;
+                                self.update_camera(world);
+                            }
                         }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
 
-        let (rect, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        // Derive the image rect from real geometry instead of
+        // `ui.available_size()`: `Ui::allocate_exact_size` internally calls
+        // `Placer::next_space`, and for a top-down layout
+        // `Layout::advance_after_rects` leaves the cursor at
+        // `widget_rect.max.y + item_spacing.y`, so the image would begin one
+        // `item_spacing.y` (5.0 pt) below the toolbar and expose an unpainted
+        // strip of the tab body. `Ui::allocate_rect` places the rect at the
+        // exact coordinates it is given (the cursor is advanced only *after*),
+        // so the image starts on the toolbar's bottom edge with no offset.
+        let body = ui.max_rect();
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(body.left(), toolbar.response.rect.bottom()),
+            body.right_bottom(),
+        );
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         self.viewport_panel_drawn = true;
 
         // Update the offscreen viewport texture dimensions for subsequent frames.
@@ -2293,12 +2788,35 @@ impl Editor {
             height: rect.height(),
         };
 
-        if response.hovered() {
+        let hovered = response.hovered();
+        if hovered {
+            // Context-sensitive keyboard navigation: with an empty
+            // selection WASD/QE move the editor camera (RMB not
+            // required); with a selection they belong to the tools and
+            // navigation stays off. Wheel adjusts fly speed only while
+            // RMB is held, otherwise it keeps its orbit-zoom meaning.
+            let rmb_held = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
+            let selection_empty = selection_is_empty(self.selected, &self.selected_entities);
+            let nav_active = keyboard_navigation_active(
+                world
+                    .get_resource::<crate::core::resources::EngineMode>()
+                    .copied(),
+                hovered,
+                ui.ctx().wants_keyboard_input(),
+                self.gizmo_interaction.is_some(),
+                selection_empty,
+            );
+            let fly_active = nav_active && rmb_held;
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll != 0.0 {
-                self.orbit_distance =
-                    (self.orbit_distance * (-scroll * 0.001).exp()).clamp(0.25, 500.0);
-                self.update_camera(world);
+                if fly_active {
+                    self.fly_speed_factor =
+                        fly_speed_factor_after_wheel(self.fly_speed_factor, scroll);
+                } else {
+                    self.orbit_distance =
+                        (self.orbit_distance * (-scroll * 0.001).exp()).clamp(0.25, 500.0);
+                    self.update_camera(world);
+                }
             }
             // `drag_delta()` is cumulative for the whole gesture; applying it
             // every frame accelerates the camera. `pointer.delta()` is per-frame.
@@ -2334,6 +2852,35 @@ impl Editor {
                     self.update_camera(world);
                 }
             }
+            if nav_active {
+                let basis = world
+                    .query::<&CameraController>()
+                    .iter(world)
+                    .next()
+                    .map(|c| (c.forward(), c.right()));
+                if let Some((forward, right)) = basis {
+                    let (input, boost, dt) = ui.input(|i| {
+                        (
+                            FlyInput {
+                                forward: i.key_down(egui::Key::W),
+                                back: i.key_down(egui::Key::S),
+                                left: i.key_down(egui::Key::A),
+                                right: i.key_down(egui::Key::D),
+                                up: i.key_down(egui::Key::E),
+                                down: i.key_down(egui::Key::Q),
+                            },
+                            i.modifiers.shift,
+                            i.stable_dt,
+                        )
+                    });
+                    let speed = fly_speed(self.orbit_distance, self.fly_speed_factor, boost);
+                    let delta = fly_camera_delta(forward, right, Vec3::Y, input, speed, dt);
+                    if delta != Vec3::ZERO {
+                        self.orbit_target += delta;
+                        self.update_camera(world);
+                    }
+                }
+            }
         }
 
         // Click picking uses the same camera/projection as the rendered image.
@@ -2341,7 +2888,7 @@ impl Editor {
             let camera = self.viewport_camera(world);
             let hit = response
                 .interact_pointer_pos()
-                .and_then(|pos| self.pick_entity(world, &camera, viewport_rect, pos));
+                .and_then(|pos| self.pick_entity(world, renderer, &camera, viewport_rect, pos));
             if let Some(e) = hit {
                 self.set_selected_entity(Some(e), false);
             } else if ui.input(|i| !i.modifiers.ctrl && !i.modifiers.shift) {
@@ -2358,7 +2905,7 @@ impl Editor {
         self.hovered_entity = if response.hovered() {
             response.hover_pos().and_then(|pos| {
                 let camera = self.viewport_camera(world);
-                self.pick_entity(world, &camera, viewport_rect, pos)
+                self.pick_entity(world, renderer, &camera, viewport_rect, pos)
             })
         } else {
             None
@@ -2509,7 +3056,7 @@ impl Editor {
 
                 if let Some(mut t) = world.get_mut::<Transform>(entity) {
                     *t = new_local;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
         }
@@ -2675,6 +3222,7 @@ impl Editor {
             egui::Stroke::new(1.0_f32, Color32::from_gray(58)),
             egui::StrokeKind::Inside,
         );
+
         if self.grid && viewport_state.is_none() {
             let center = rect.center();
             for i in 0..24 {
@@ -2962,6 +3510,7 @@ impl Editor {
                 }
                 let count = scene.entities.len();
                 let mut spawned_entities = Vec::with_capacity(count);
+                let mut spawned_uids = Vec::with_capacity(count);
 
                 for item in &scene.entities {
                     let mut t = Transform::from_translation(Vec3::from_array(item.translation));
@@ -2995,6 +3544,7 @@ impl Editor {
 
                     let entity = entity_cmds.id();
                     spawned_entities.push(entity);
+                    spawned_uids.push(uid);
 
                     if let Some(mut registry) =
                         world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
@@ -3016,6 +3566,9 @@ impl Editor {
                     }
                 }
 
+                // The scene replaced the world, so re-extract even when the new
+                // scene has no renderables and sync reports nothing inserted.
+                self.mark_world_modified();
                 self.dirty = false;
                 self.status = "Loaded".into();
                 self.log
@@ -3027,6 +3580,23 @@ impl Editor {
                         path.file_name().unwrap_or_default().to_string_lossy()
                     ),
                 );
+                // Register the loaded scene with the SceneManager (via
+                // App, which owns it) so Play snapshots/restores exactly
+                // this scene instead of the startup scene. The stashed
+                // scene's UIDs are patched to the ones actually spawned
+                // (missing UIDs got fresh ones above).
+                let key = path.to_string_lossy().into_owned();
+                let mut registered_scene = scene.clone();
+                for (entity, uid) in registered_scene
+                    .entities
+                    .iter_mut()
+                    .zip(spawned_uids.iter())
+                {
+                    entity.uid = Some(*uid);
+                }
+                self.manager_scene_key = Some(key.clone());
+                self.pending_scene_sync = Some((key, registered_scene, spawned_entities.clone()));
+
                 // Clear undo/redo history on scene load
                 self.history.clear();
             }
@@ -3372,45 +3942,50 @@ impl Editor {
             .unwrap_or("")
             .to_lowercase();
 
-        let mesh_opt = if ext == "gltf" || ext == "glb" {
+        let mesh_result = if ext == "gltf" || ext == "glb" {
             ObjMesh::parse_gltf(path)
         } else if let Ok(content) = std::fs::read_to_string(path) {
             ObjMesh::parse(&content)
         } else {
-            None
+            Err(format!("failed to read {}", path.display()))
         };
 
-        if let Some(mesh) = mesh_opt {
-            // Show zoom control
-            ui.horizontal(|ui| {
-                ui.label("Zoom:");
-                ui.add(
-                    egui::DragValue::new(&mut editor.mesh_zoom)
-                        .speed(0.1)
-                        .range(0.1..=50.0)
-                        .suffix("x"),
-                );
-                if ui.button("Reset").clicked() {
-                    editor.mesh_zoom = 1.0;
-                    editor.preview_yaw = 0.0;
-                    editor.preview_pitch = 0.0;
-                }
-                ui.separator();
-                ui.label(format!(
-                    "Vertices: {}  Triangles: {}",
-                    mesh.vertices.len(),
-                    mesh.indices.len() / 3
-                ));
-            });
-            ui.add_space(4.0);
-            editor.preview_mesh_viewport(ui, &mesh);
-        } else {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Failed to parse 3D model (supported: glTF, GLB, OBJ)")
+        match mesh_result {
+            Ok(mesh) => {
+                // Show zoom control
+                ui.horizontal(|ui| {
+                    ui.label("Zoom:");
+                    ui.add(
+                        egui::DragValue::new(&mut editor.mesh_zoom)
+                            .speed(0.1)
+                            .range(0.1..=50.0)
+                            .suffix("x"),
+                    );
+                    if ui.button("Reset").clicked() {
+                        editor.mesh_zoom = 1.0;
+                        editor.preview_yaw = 0.0;
+                        editor.preview_pitch = 0.0;
+                    }
+                    ui.separator();
+                    ui.label(format!(
+                        "Vertices: {}  Triangles: {}",
+                        mesh.vertices.len(),
+                        mesh.indices.len() / 3
+                    ));
+                });
+                ui.add_space(4.0);
+                editor.preview_mesh_viewport(ui, &mesh);
+            }
+            Err(error) => {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Failed to parse 3D model: {error} (supported: glTF, GLB, OBJ)"
+                        ))
                         .color(Color32::from_rgb(220, 100, 100)),
-                );
-            });
+                    );
+                });
+            }
         }
     }
 
@@ -3641,27 +4216,36 @@ impl Editor {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Geometry").strong());
                 if let Ok(content) = std::fs::read_to_string(path) {
-                    if let Some(mesh) = ObjMesh::parse(&content) {
-                        let triangle_count = mesh.indices.len() / 3;
-                        let (min_p, max_p) = mesh.bounds();
-                        let size = [
-                            max_p[0] - min_p[0],
-                            max_p[1] - min_p[1],
-                            max_p[2] - min_p[2],
-                        ];
-                        egui::Grid::new("model_geometry")
-                            .num_columns(2)
-                            .spacing([8.0, 4.0])
-                            .show(ui, |ui| {
-                                Self::property_row(ui, "Vertices", mesh.vertices.len().to_string());
-                                Self::property_row(ui, "Triangles", triangle_count.to_string());
-                                Self::property_row(
-                                    ui,
-                                    "Bounds",
-                                    format!("{:.2} x {:.2} x {:.2}", size[0], size[1], size[2]),
-                                );
-                                ui.end_row();
-                            });
+                    match ObjMesh::parse(&content) {
+                        Ok(mesh) => {
+                            let triangle_count = mesh.indices.len() / 3;
+                            let (min_p, max_p) = mesh.bounds();
+                            let size = [
+                                max_p[0] - min_p[0],
+                                max_p[1] - min_p[1],
+                                max_p[2] - min_p[2],
+                            ];
+                            egui::Grid::new("model_geometry")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    Self::property_row(
+                                        ui,
+                                        "Vertices",
+                                        mesh.vertices.len().to_string(),
+                                    );
+                                    Self::property_row(ui, "Triangles", triangle_count.to_string());
+                                    Self::property_row(
+                                        ui,
+                                        "Bounds",
+                                        format!("{:.2} x {:.2} x {:.2}", size[0], size[1], size[2]),
+                                    );
+                                    ui.end_row();
+                                });
+                        }
+                        Err(error) => {
+                            ui.label(format!("Invalid mesh: {error}"));
+                        }
                     }
                 }
             }
@@ -3835,27 +4419,62 @@ impl Editor {
         });
     }
 
+    /// Map the editor's shadow-quality label onto the renderer setting.
+    /// An explicit level selects the matching resolution through
+    /// `RenderOverrides`; a level matching the preset stays override-free.
+    pub fn applied_shadow_quality(&self) -> ShadowQuality {
+        shadow_quality_from_label(&self.graphics_shadows)
+    }
+
+    /// Manual graphics controls layered on the selected preset.
+    ///
+    /// A value is an override only when it differs from the preset. Matching
+    /// values stay `None`, so selecting a preset is not immediately undone by
+    /// the controls that were just filled from that preset.
+    pub fn render_overrides(&self) -> crate::quality::RenderOverrides {
+        let preset = self
+            .graphics_preset
+            .unwrap_or(crate::quality::QualityPreset::Medium)
+            .settings();
+        let msaa = crate::quality::normalize_msaa_request(self.graphics_msaa);
+        let shadow = self.applied_shadow_quality();
+        crate::quality::RenderOverrides {
+            msaa_samples: (msaa != preset.msaa_samples).then_some(msaa),
+            shadow_quality: (shadow != preset.shadow_quality).then_some(shadow),
+        }
+    }
+
     fn draw_graphics_settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("GRAPHICS & DISPLAY");
         ui.separator();
 
         ui.label(RichText::new("Quality Presets").strong());
         ui.horizontal(|ui| {
-            for (name, msaa, shadow, fov) in [
-                ("Low", 1, "Low", 70.0),
-                ("Medium", 2, "Medium", 75.0),
-                ("High", 4, "High", 75.0),
-                ("Ultra", 4, "Ultra", 80.0),
-            ] {
+            for preset in crate::quality::QualityPreset::ALL {
+                let active = self.graphics_preset.map(|p| p == preset).unwrap_or(false);
+                let name = preset.name();
                 if ui.button(name).clicked() {
-                    self.graphics_msaa = msaa;
-                    self.graphics_shadows = shadow.into();
-                    self.camera_fov = fov;
-                    self.status = format!("Applied {name} graphics preset");
+                    let settings = preset.settings();
+                    self.graphics_msaa = settings.msaa_samples;
+                    self.graphics_shadows = shadow_quality_label(settings.shadow_quality).into();
+                    self.graphics_preset = Some(preset);
+                    self.camera_fov = match preset {
+                        crate::quality::QualityPreset::Low => 70.0,
+                        crate::quality::QualityPreset::Medium => 75.0,
+                        crate::quality::QualityPreset::High => 75.0,
+                        crate::quality::QualityPreset::Ultra => 80.0,
+                    };
+                    self.status = format!("Applied {name} quality preset");
                     self.log.push((
                         "INFO".into(),
-                        format!("Applied {name} quality preset (MSAA: {msaa}x, Shadows: {shadow})"),
+                        format!(
+                            "Applied {name} quality preset (MSAA: {}x, Shadows: {}, Shadow map: {})",
+                            settings.msaa_samples, self.graphics_shadows, settings.shadow_map_resolution
+                        ),
                     ));
+                }
+                if active {
+                    ui.label(RichText::new(format!("[{name}]")).color(Color32::from_rgb(80, 220, 120)));
                 }
             }
         });
@@ -3883,7 +4502,7 @@ impl Editor {
 
         ui.horizontal(|ui| {
             ui.label("Shadow Quality:");
-            for quality in ["Low", "Medium", "High", "Ultra"] {
+            for quality in ["Disabled", "Low", "Medium", "High", "Ultra"] {
                 if ui
                     .selectable_label(self.graphics_shadows == quality, quality)
                     .clicked()
@@ -3895,6 +4514,36 @@ impl Editor {
 
         ui.checkbox(&mut self.graphics_vsync, "Vertical Sync (V-Sync)");
         ui.checkbox(&mut self.wireframe, "Wireframe Rendering Mode");
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Shadow Diagnostics").strong());
+        ui.label(format!("Shadow Quality Setting: {}", self.graphics_shadows));
+        ui.label(format!("Shadow Casters: {}", self.shadow_caster_count));
+        ui.label(format!(
+            "Shadow Pass Draw Calls: {}",
+            self.shadow_pass_draw_calls
+        ));
+        ui.label(format!(
+            "Shadow Sampling Active: {}",
+            self.shadow_sampling_enabled
+        ));
+        ui.label(format!("Wireframe Active: {}", self.wireframe));
+
+        // MSAA diagnostics: show requested vs effective from the last applied
+        // effective settings (copied from renderer each frame).
+        let effective_msaa = self.renderer_last_effective_msaa;
+        let requested_msaa = self.renderer_last_requested_msaa;
+        if requested_msaa != 0 && requested_msaa != effective_msaa {
+            ui.label(
+                RichText::new(format!(
+                    "MSAA: Requested {}x / Effective {}x",
+                    requested_msaa, effective_msaa
+                ))
+                .color(Color32::from_rgb(220, 180, 80)),
+            );
+        } else if effective_msaa != 0 {
+            ui.label(format!("MSAA: {}x", effective_msaa));
+        }
 
         ui.add_space(8.0);
         ui.label(RichText::new("Viewport Overlays").strong());
@@ -4187,7 +4836,7 @@ impl Editor {
                         ))
                         .id();
                     self.set_selected_entity(Some(e), false);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             });
         });
@@ -4275,7 +4924,7 @@ impl Editor {
                             if let Some(cmd) = RenameEntityCommand::new(world, target, new_name) {
                                 self.history.push(Box::new(cmd), world);
                             }
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                         self.rename_entity = None;
                     }
@@ -4354,7 +5003,7 @@ impl Editor {
                     } else {
                         world.entity_mut(entity).insert(Visible(!visible));
                     }
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 let lock_icon = if locked {
                     Icons::LOCKED
@@ -4383,7 +5032,7 @@ impl Editor {
                     } else {
                         world.entity_mut(entity).insert(Locked(!locked));
                     }
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
                 response.context_menu(|ui| {
                     if ui.button(format!("{} Rename", Icons::RENAME)).clicked() {
@@ -4398,7 +5047,7 @@ impl Editor {
                         if let Some(parent) = self.selected {
                             if parent != entity {
                                 world.entity_mut(entity).insert(Parent(parent));
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                         ui.close();
@@ -4408,7 +5057,7 @@ impl Editor {
                         .clicked()
                     {
                         world.entity_mut(entity).remove::<Parent>();
-                        self.dirty = true;
+                        self.mark_dirty();
                         ui.close();
                     }
                     if ui.button(format!("{} Delete", Icons::DELETE)).clicked() {
@@ -4509,7 +5158,7 @@ impl Editor {
                             (world.get_mut::<Transform>(entity), self.copied_transform)
                         {
                             *t = src;
-                            self.dirty = true;
+                            self.mark_dirty();
                             self.log.push(("INFO".into(), "Transform pasted".into()));
                         }
                     }
@@ -4528,7 +5177,7 @@ impl Editor {
                     {
                         if let Some(mut t) = world.get_mut::<Transform>(entity) {
                             *t = Transform::default();
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     }
                 });
@@ -4560,7 +5209,7 @@ impl Editor {
                             .clicked()
                         {
                             t.translation = Vec3::ZERO;
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     });
                     ui.horizontal(|ui| {
@@ -4588,7 +5237,7 @@ impl Editor {
                     });
                 }
                 if translation_changed {
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
 
                 // Rotation editing. DragValues show degrees; convert back to
@@ -4615,7 +5264,7 @@ impl Editor {
                     {
                         if let Some(mut t) = world.get_mut::<Transform>(entity) {
                             t.rotation = glam::Quat::IDENTITY;
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     }
                 });
@@ -4659,7 +5308,7 @@ impl Editor {
                                 ry.to_radians(),
                                 rz.to_radians(),
                             );
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     }
                 }
@@ -4684,7 +5333,7 @@ impl Editor {
                     {
                         if let Some(mut t) = world.get_mut::<Transform>(entity) {
                             t.scale = Vec3::ONE;
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     }
                 });
@@ -4728,7 +5377,7 @@ impl Editor {
                         (world.get_mut::<Transform>(entity), scale_value)
                     {
                         t.scale = scale;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
 
@@ -4769,7 +5418,7 @@ impl Editor {
                                     AddableComponent::Parent(parent.0),
                                 ) {
                                     self.history.push(Box::new(cmd), world);
-                                    self.dirty = true;
+                                    self.mark_dirty();
                                 }
                             }
                         }
@@ -4786,7 +5435,7 @@ impl Editor {
                                 AddableComponent::FolderGroup("".into()),
                             ) {
                                 self.history.push(Box::new(cmd), world);
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                     });
@@ -4802,7 +5451,7 @@ impl Editor {
                                 AddableComponent::Visible(true),
                             ) {
                                 self.history.push(Box::new(cmd), world);
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                     });
@@ -4818,7 +5467,7 @@ impl Editor {
                                 AddableComponent::Locked(false),
                             ) {
                                 self.history.push(Box::new(cmd), world);
-                                self.dirty = true;
+                                self.mark_dirty();
                             }
                         }
                     });
@@ -4836,21 +5485,21 @@ impl Editor {
                             AddableComponent::FolderGroup("Folder".into()),
                         );
                         self.history.push(Box::new(cmd), world);
-                        self.dirty = true;
+                        self.mark_dirty();
                         ui.close();
                     }
                     if !has_visible && ui.button(format!("{} Visible", Icons::VISIBLE)).clicked() {
                         use crate::commands::{AddComponentCommand, AddableComponent};
                         let cmd = AddComponentCommand::new(entity, AddableComponent::Visible(true));
                         self.history.push(Box::new(cmd), world);
-                        self.dirty = true;
+                        self.mark_dirty();
                         ui.close();
                     }
                     if !has_locked && ui.button(format!("{} Locked", Icons::LOCKED)).clicked() {
                         use crate::commands::{AddComponentCommand, AddableComponent};
                         let cmd = AddComponentCommand::new(entity, AddableComponent::Locked(false));
                         self.history.push(Box::new(cmd), world);
-                        self.dirty = true;
+                        self.mark_dirty();
                         ui.close();
                     }
                     ui.label("Custom scripts/components ready for expansion");
@@ -4899,7 +5548,7 @@ impl Editor {
 
         self.history.push(cmd_box, world);
 
-        self.dirty = true;
+        self.mark_dirty();
         self.notifications
             .success("Actor Spawned", "Added 'New Actor' at scene origin");
     }
@@ -4953,6 +5602,9 @@ impl Editor {
         self.selected = None;
         self.selected_entities.clear();
         self.dirty = false;
+        // Replacing the world is not an unsaved change, but the viewport must
+        // not reuse the snapshot that still contains the old entities.
+        self.mark_world_modified();
         self.status = "New scene created".into();
         self.log.push(("INFO".into(), "Created empty scene".into()));
         self.notifications
@@ -5037,16 +5689,25 @@ impl Editor {
         }
         self.selected = None;
         self.selected_entities.clear();
-        self.dirty = true;
+        self.mark_dirty();
         self.log.push(("INFO".into(), "Deleted actor(s)".into()));
     }
-    fn save_scene(&mut self, world: &mut World) {
+    pub(crate) fn take_pending_scene_sync(&mut self) -> Option<(String, Scene, Vec<Entity>)> {
+        self.pending_scene_sync.take()
+    }
+
+    /// Serialize every named transform entity currently in the world
+    /// into a `Scene`, returning the description and the live entity
+    /// ids in the same order. Used by `save_scene` and by `App` to
+    /// snapshot the live editor world when entering play mode.
+    pub(crate) fn serialize_live_scene(world: &mut World) -> (Scene, Vec<Entity>) {
         let mut scene = Scene::new();
         let entities_list: Vec<(Entity, Name, Transform)> = world
             .query::<(Entity, &Name, &Transform)>()
             .iter(world)
             .map(|(e, n, t)| (e, n.clone(), *t))
             .collect();
+        let entity_ids: Vec<Entity> = entities_list.iter().map(|(e, _, _)| *e).collect();
 
         let entity_to_index: std::collections::HashMap<Entity, usize> = entities_list
             .iter()
@@ -5090,6 +5751,11 @@ impl Editor {
                 },
             });
         }
+        (scene, entity_ids)
+    }
+
+    fn save_scene(&mut self, world: &mut World) {
+        let (scene, entity_ids) = Self::serialize_live_scene(world);
         if let Some(parent) = self.scene_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -5115,6 +5781,14 @@ impl Editor {
                             .to_string_lossy()
                     ),
                 );
+                // Keep the SceneManager's stored copy in sync with the
+                // saved file so Play snapshots the saved state.
+                let key = self
+                    .manager_scene_key
+                    .clone()
+                    .unwrap_or_else(|| self.scene_path.to_string_lossy().into_owned());
+                self.manager_scene_key = Some(key.clone());
+                self.pending_scene_sync = Some((key, scene, entity_ids));
             }
             Err(e) => {
                 self.status = format!("Save failed: {e}");
@@ -5128,6 +5802,12 @@ impl Editor {
     }
     fn save_layout(&self) {
         let state = LayoutSettings {
+            graphics_preset: self.graphics_preset,
+            graphics_msaa: self.render_overrides().msaa_samples,
+            graphics_shadows: self
+                .render_overrides()
+                .shadow_quality
+                .map(|quality| shadow_quality_label(quality).to_string()),
             workspace_preset: self.current_workspace,
             dock_state: self.dock_state.clone(),
             show_viewport: true,
@@ -5150,12 +5830,18 @@ impl Editor {
             let _ = std::fs::write("editor-layout.ron", s);
         }
     }
+    /// True when the Performance Monitor panel was drawn on the last UI pass.
+    pub fn performance_panel_drawn(&self) -> bool {
+        self.performance_panel_drawn
+    }
+
     fn draw_performance_monitor(
         &mut self,
         ui: &mut egui::Ui,
         world: &World,
         perf: &mut crate::performance::PerformanceMonitor,
     ) {
+        self.performance_panel_drawn = true;
         // Read EngineMode from the world
         let mode = world
             .get_resource::<crate::core::resources::EngineMode>()
@@ -5952,7 +6638,7 @@ impl Editor {
                 .clicked()
             {
                 if let Some(name) = self.history.undo(world) {
-                    self.dirty = true;
+                    self.mark_dirty();
                     self.log_info(&format!("Undo: {}", name));
                 }
             }
@@ -5984,7 +6670,7 @@ impl Editor {
                 .clicked()
             {
                 if let Some(name) = self.history.redo(world) {
-                    self.dirty = true;
+                    self.mark_dirty();
                     self.log_info(&format!("Redo: {}", name));
                 }
             }
@@ -6102,6 +6788,8 @@ pub struct EditorTabViewer<'a> {
     pub perf: &'a mut crate::performance::PerformanceMonitor,
     pub actions: &'a mut Vec<DockAction>,
     pub viewport_state: Option<ViewportTextureState>,
+    /// Shared renderer access for viewport picking (mesh bounds lookup).
+    pub renderer: &'a crate::renderer::Renderer,
 }
 
 impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
@@ -6124,9 +6812,10 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
-            EditorTab::Viewport => self
-                .editor
-                .draw_viewport(ui, self.world, self.viewport_state),
+            EditorTab::Viewport => {
+                self.editor
+                    .draw_viewport(ui, self.world, self.viewport_state, self.renderer)
+            }
             EditorTab::WorldOutliner => self.editor.draw_world_outliner(ui, self.world),
             EditorTab::Details => self.editor.draw_details(ui, self.world),
             EditorTab::ContentBrowser => self.editor.draw_content_browser(ui, self.world),
@@ -6180,10 +6869,6 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
         }
     }
 
-    fn clear_background(&self, tab: &Self::Tab) -> bool {
-        !matches!(tab, EditorTab::Viewport)
-    }
-
     fn closeable(&mut self, _tab: &mut Self::Tab) -> bool {
         // All tabs can be closed except user might want to re-open via Window menu
         true
@@ -6193,6 +6878,28 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
 /// Style override for the Viewport tab: the rendered image must fill the dock
 /// panel edge-to-edge, so the default 4px tab-body inner margin is removed.
 /// Non-viewport tabs return `None` and keep the global dock style untouched.
+fn shadow_quality_label(quality: ShadowQuality) -> &'static str {
+    match quality {
+        ShadowQuality::Disabled => "Disabled",
+        ShadowQuality::Low => "Low",
+        ShadowQuality::Medium => "Medium",
+        ShadowQuality::High => "High",
+        ShadowQuality::Ultra => "Ultra",
+    }
+}
+
+/// Graphics Settings labels are UI-only until mapped onto `ShadowQuality`.
+fn shadow_quality_from_label(label: &str) -> ShadowQuality {
+    match label {
+        "Off" | "Disabled" => ShadowQuality::Disabled,
+        "Low" => ShadowQuality::Low,
+        "Medium" => ShadowQuality::Medium,
+        "High" => ShadowQuality::High,
+        "Ultra" => ShadowQuality::Ultra,
+        _ => ShadowQuality::Medium,
+    }
+}
+
 fn viewport_tab_style_override(
     tab: &EditorTab,
     global_style: &egui_dock::TabStyle,
@@ -6253,6 +6960,87 @@ mod tests {
         assert_ne!(global.tab_body.inner_margin, Margin::ZERO);
     }
 
+    /// Graphics Settings labels must reach the renderer's shadow-quality enum.
+    #[test]
+    fn graphics_shadow_labels_map_to_renderer_quality() {
+        assert_eq!(shadow_quality_from_label("Off"), ShadowQuality::Disabled);
+        assert_eq!(
+            shadow_quality_from_label("Disabled"),
+            ShadowQuality::Disabled
+        );
+        assert_eq!(shadow_quality_from_label("Low"), ShadowQuality::Low);
+        assert_eq!(shadow_quality_from_label("Medium"), ShadowQuality::Medium);
+        assert_eq!(shadow_quality_from_label("High"), ShadowQuality::High);
+        assert_eq!(shadow_quality_from_label("Ultra"), ShadowQuality::Ultra);
+    }
+
+    #[test]
+    fn layout_round_trip_restores_preset_and_manual_override() {
+        let saved = LayoutSettings {
+            graphics_preset: Some(crate::quality::QualityPreset::Ultra),
+            graphics_msaa: Some(1),
+            graphics_shadows: Some("Ultra".into()),
+            ..LayoutSettings::default()
+        };
+        let encoded = ron::to_string(&saved).expect("layout settings serialize");
+        let restored: LayoutSettings =
+            ron::from_str(&encoded).expect("layout settings deserialize");
+        assert_eq!(
+            restored.graphics_preset,
+            Some(crate::quality::QualityPreset::Ultra)
+        );
+        assert_eq!(restored.graphics_msaa, Some(1));
+        assert_eq!(restored.graphics_shadows, Some("Ultra".into()));
+    }
+
+    #[test]
+    fn old_layout_without_graphics_fields_keeps_medium() {
+        let legacy = r#"(workspace_preset:LevelEditing,dock_state:None,show_outliner:true,show_details:true,show_content:true,show_log:true,grid:true,wireframe:false,show_gizmos:true,show_collision:false,active_tool:0,view_mode:Perspective,content_width:220.0,outliner_width:245.0,details_width:285.0,log_height:145.0)"#;
+        let restored: LayoutSettings = ron::from_str(legacy).expect("old layout still loads");
+        assert_eq!(
+            restored.graphics_preset,
+            Some(crate::quality::QualityPreset::Medium)
+        );
+        assert_eq!(restored.graphics_msaa, None);
+        assert_eq!(restored.graphics_shadows, None);
+    }
+
+    /// Regression (maximise crash): a UI laid out for a wider window than the
+    /// acquired surface target must be clamped, otherwise wgpu rejects the egui
+    /// scissor with "Scissor Rect ... is not contained in the render target".
+    #[test]
+    fn clip_rects_larger_than_the_target_are_clamped() {
+        let job = |max_x: f32, max_y: f32| egui::ClippedPrimitive {
+            clip_rect: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(max_x, max_y)),
+            primitive: egui::epaint::Primitive::Mesh(egui::Mesh::default()),
+        };
+        let mut jobs = vec![job(1920.0, 30.0), job(100.0, 20.0)];
+        assert!(clamp_clip_rects_to_target(&mut jobs, [800, 600], 1.0));
+        assert_eq!(jobs[0].clip_rect.max, egui::pos2(800.0, 30.0));
+        // A clip rect already inside the target is left untouched.
+        assert_eq!(jobs[1].clip_rect.max, egui::pos2(100.0, 20.0));
+        // Second pass has nothing left to clamp.
+        assert!(!clamp_clip_rects_to_target(&mut jobs, [800, 600], 1.0));
+    }
+
+    #[test]
+    fn clip_clamp_uses_logical_points() {
+        let mut jobs = vec![egui::ClippedPrimitive {
+            clip_rect: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1920.0, 30.0)),
+            primitive: egui::epaint::Primitive::Mesh(egui::Mesh::default()),
+        }];
+        // 1600 physical pixels at a 2x scale factor are 800 logical points.
+        assert!(clamp_clip_rects_to_target(&mut jobs, [1600, 1200], 2.0));
+        assert_eq!(jobs[0].clip_rect.max, egui::pos2(800.0, 30.0));
+    }
+
+    #[test]
+    fn frame_snapshot_is_reused_only_when_world_is_clean() {
+        assert!(should_reuse_frame_snapshot(false, 0));
+        assert!(!should_reuse_frame_snapshot(true, 0));
+        assert!(!should_reuse_frame_snapshot(false, 1));
+    }
+
     /// Non-viewport tabs keep the global style (no override).
     #[test]
     fn non_viewport_tabs_keep_global_style() {
@@ -6265,5 +7053,507 @@ mod tests {
         ] {
             assert!(viewport_tab_style_override(&tab, &global).is_none());
         }
+    }
+
+    fn unit_bounds() -> MeshBounds {
+        MeshBounds {
+            min: [-1.0; 3],
+            max: [1.0; 3],
+        }
+    }
+
+    fn assert_pick_t(got: Option<f32>, expected: f32) {
+        let t = got.expect("ray must hit the bounds");
+        assert!(
+            (t - expected).abs() < 1e-4,
+            "expected t={expected}, got {t}"
+        );
+    }
+
+    #[test]
+    fn pick_aabb_hit_basic_cases() {
+        let unit = unit_bounds();
+        let identity = Mat4::IDENTITY;
+        // Straight hit on the builtin-cube style bounds.
+        assert_pick_t(
+            Editor::pick_aabb_hit(&unit, identity, Vec3::new(-5.0, 0.5, 0.0), Vec3::X),
+            4.0,
+        );
+        // Bounds offset from the origin are honoured.
+        let offset = MeshBounds {
+            min: [10.0, -1.0, -1.0],
+            max: [12.0, 1.0, 1.0],
+        };
+        assert_pick_t(
+            Editor::pick_aabb_hit(&offset, identity, Vec3::ZERO, Vec3::X),
+            10.0,
+        );
+        // Elongated box: ray along its long axis hits, parallel ray above misses.
+        let elongated = MeshBounds {
+            min: [-5.0, -0.1, -0.1],
+            max: [5.0, 0.1, 0.1],
+        };
+        assert_pick_t(
+            Editor::pick_aabb_hit(&elongated, identity, Vec3::new(0.0, 2.0, 0.0), -Vec3::Y),
+            1.9,
+        );
+        assert_eq!(
+            Editor::pick_aabb_hit(&elongated, identity, Vec3::new(0.0, 2.0, 0.0), Vec3::X),
+            None
+        );
+        // Lateral miss and ray pointing away from the box.
+        assert_eq!(
+            Editor::pick_aabb_hit(&unit, identity, Vec3::new(-5.0, 2.0, 0.0), Vec3::X),
+            None
+        );
+        assert_eq!(
+            Editor::pick_aabb_hit(&unit, identity, Vec3::new(5.0, 0.0, 0.0), Vec3::X),
+            None
+        );
+        // Origin inside the box: hit distance is zero.
+        assert_pick_t(
+            Editor::pick_aabb_hit(&unit, identity, Vec3::ZERO, Vec3::X),
+            0.0,
+        );
+    }
+
+    #[test]
+    fn pick_aabb_hit_transforms() {
+        let unit = unit_bounds();
+        // Rotation 45 degrees about Y: entry at the rotated corner.
+        let rotated = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        assert_pick_t(
+            Editor::pick_aabb_hit(&unit, rotated, Vec3::new(0.0, 0.0, -5.0), Vec3::Z),
+            5.0 - std::f32::consts::SQRT_2,
+        );
+        // Uniform and non-uniform scale.
+        let scaled = Mat4::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::IDENTITY,
+            Vec3::new(10.0, 0.0, 0.0),
+        );
+        assert_pick_t(
+            Editor::pick_aabb_hit(&unit, scaled, Vec3::ZERO, Vec3::X),
+            8.0,
+        );
+        let non_uniform = Mat4::from_scale(Vec3::new(3.0, 0.5, 2.0));
+        assert_pick_t(
+            Editor::pick_aabb_hit(&unit, non_uniform, Vec3::new(-10.0, 0.0, 0.0), Vec3::X),
+            7.0,
+        );
+        // Negative scale mirrors the box; the hit stays correct.
+        let negative = Mat4::from_scale_rotation_translation(
+            Vec3::new(-2.0, 1.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::new(10.0, 0.0, 0.0),
+        );
+        assert_pick_t(
+            Editor::pick_aabb_hit(&unit, negative, Vec3::ZERO, Vec3::X),
+            8.0,
+        );
+        // Hierarchy shear: non-uniform parent times rotated child. The
+        // leftmost sheared corner lands exactly on the ray axis at
+        // x = -2*sqrt(2), so entry is at t = 10 - 2*sqrt(2).
+        let parent = Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0));
+        let child = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        assert_pick_t(
+            Editor::pick_aabb_hit(&unit, parent * child, Vec3::new(-10.0, 0.0, 0.0), Vec3::X),
+            10.0 - 2.0 * std::f32::consts::SQRT_2,
+        );
+    }
+
+    #[test]
+    fn pick_aabb_hit_rejects_invalid_inputs() {
+        let unit = unit_bounds();
+        assert_eq!(
+            Editor::pick_aabb_hit(&MeshBounds::EMPTY, Mat4::IDENTITY, Vec3::ZERO, Vec3::X),
+            None
+        );
+        assert_eq!(
+            Editor::pick_aabb_hit(
+                &MeshBounds {
+                    min: [1.0, 0.0, 0.0],
+                    max: [0.0, 1.0, 1.0],
+                },
+                Mat4::IDENTITY,
+                Vec3::ZERO,
+                Vec3::X,
+            ),
+            None
+        );
+        assert_eq!(
+            Editor::pick_aabb_hit(
+                &unit,
+                Mat4::from_scale(Vec3::ZERO),
+                Vec3::new(-5.0, 0.0, 0.0),
+                Vec3::X,
+            ),
+            None,
+            "singular (zero-scale) transform must be skipped"
+        );
+        assert_eq!(
+            Editor::pick_aabb_hit(
+                &unit,
+                Mat4::IDENTITY,
+                Vec3::new(f32::NAN, 0.0, 0.0),
+                Vec3::X
+            ),
+            None
+        );
+        assert_eq!(
+            Editor::pick_aabb_hit(
+                &unit,
+                Mat4::IDENTITY,
+                Vec3::ZERO,
+                Vec3::new(f32::NAN, 0.0, 0.0)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_aabb_hit_t_is_world_ray_parameter_across_scales() {
+        // A big far box and a small near box: the returned parameters are
+        // world-space ray distances, so the smaller t wins regardless of
+        // each entity's scale.
+        let unit = unit_bounds();
+        let near = Mat4::from_scale_rotation_translation(
+            Vec3::ONE,
+            Quat::IDENTITY,
+            Vec3::new(5.0, 0.0, 0.0),
+        );
+        let far_big = Mat4::from_scale_rotation_translation(
+            Vec3::splat(10.0),
+            Quat::IDENTITY,
+            Vec3::new(20.0, 0.0, 0.0),
+        );
+        let t_near = Editor::pick_aabb_hit(&unit, near, Vec3::ZERO, Vec3::X).expect("near hit");
+        let t_far = Editor::pick_aabb_hit(&unit, far_big, Vec3::ZERO, Vec3::X).expect("far hit");
+        assert!((t_near - 4.0).abs() < 1e-4, "t_near={t_near}");
+        assert!((t_far - 10.0).abs() < 1e-4, "t_far={t_far}");
+        assert!(t_near < t_far);
+    }
+
+    #[test]
+    fn history_shortcut_ctrl_shift_z_is_redo_not_undo() {
+        assert_eq!(
+            history_shortcut(true, false, true, false),
+            Some(HistoryShortcut::Undo)
+        );
+        assert_eq!(
+            history_shortcut(true, false, true, true),
+            Some(HistoryShortcut::Redo)
+        );
+        assert_eq!(
+            history_shortcut(false, true, true, false),
+            Some(HistoryShortcut::Redo)
+        );
+        assert_eq!(
+            history_shortcut(false, true, true, true),
+            Some(HistoryShortcut::Redo)
+        );
+        assert_eq!(history_shortcut(true, true, false, false), None);
+        assert_eq!(history_shortcut(false, false, true, false), None);
+    }
+
+    #[test]
+    fn content_browser_owns_asset_keys_only_with_hover_and_selection() {
+        assert!(content_browser_owns_asset_keys(true, true));
+        assert!(!content_browser_owns_asset_keys(true, false));
+        assert!(!content_browser_owns_asset_keys(false, true));
+        assert!(!content_browser_owns_asset_keys(false, false));
+    }
+
+    #[test]
+    fn escape_action_prefers_gizmo_cancel_over_deselect() {
+        assert_eq!(escape_action(true), EscapeAction::CancelGizmo);
+        assert_eq!(escape_action(false), EscapeAction::Deselect);
+    }
+
+    #[test]
+    fn restore_gizmo_start_transform_restores_local_transform() {
+        let mut world = World::new();
+        let entity = world
+            .spawn((Transform::from_translation(Vec3::new(9.0, 9.0, 9.0)),))
+            .id();
+        let start = Transform::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        restore_gizmo_start_transform(&mut world, entity, start);
+        assert_eq!(
+            world.get::<Transform>(entity).unwrap().translation,
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+        // Missing entity is a no-op, not a panic.
+        let ghost = world.spawn((Transform::default(),)).id();
+        world.despawn(ghost);
+        restore_gizmo_start_transform(&mut world, ghost, start);
+    }
+
+    #[test]
+    fn serialize_live_scene_captures_components_and_ids() {
+        let mut world = World::new();
+        let uid = crate::core::uid::Uid::new();
+        let entity = world
+            .spawn((
+                Name("hero".to_string()),
+                Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+                uid,
+                crate::core::components::MeshFilter {
+                    mesh_path: "builtin/cube".into(),
+                },
+                crate::core::components::Light::default(),
+            ))
+            .id();
+
+        let (scene, ids) = Editor::serialize_live_scene(&mut world);
+        assert_eq!(ids, vec![entity]);
+        assert_eq!(scene.entities.len(), 1);
+        let serialized = &scene.entities[0];
+        assert_eq!(serialized.name, "hero");
+        assert_eq!(serialized.translation, [1.0, 2.0, 3.0]);
+        assert_eq!(
+            serialized
+                .components
+                .mesh_filter
+                .as_ref()
+                .unwrap()
+                .mesh_path,
+            "builtin/cube"
+        );
+        assert!(serialized.components.light.is_some());
+        let live_uid = world.get::<crate::core::uid::Uid>(entity).copied().unwrap();
+        let stored_uid = serialized.uid.expect("uid serialized");
+        assert_eq!((stored_uid.hi, stored_uid.lo), (live_uid.hi, live_uid.lo));
+    }
+
+    fn fly_input(
+        forward: bool,
+        back: bool,
+        left: bool,
+        right: bool,
+        up: bool,
+        down: bool,
+    ) -> FlyInput {
+        FlyInput {
+            forward,
+            back,
+            left,
+            right,
+            up,
+            down,
+        }
+    }
+
+    #[test]
+    fn fly_camera_delta_directions() {
+        let forward = Vec3::new(0.0, 0.0, -1.0);
+        let right = Vec3::X;
+        let up = Vec3::Y;
+        // dt=0.1 is the clamp ceiling, so speed 20 moves 2 units/frame.
+        let speed = 20.0;
+        let dt = 0.1;
+        let zero = FlyInput::default();
+        assert_eq!(
+            fly_camera_delta(forward, right, up, zero, speed, dt),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            fly_camera_delta(
+                forward,
+                right,
+                up,
+                fly_input(true, false, false, false, false, false),
+                speed,
+                dt
+            ),
+            Vec3::new(0.0, 0.0, -2.0)
+        );
+        assert_eq!(
+            fly_camera_delta(
+                forward,
+                right,
+                up,
+                fly_input(false, true, false, false, false, false),
+                speed,
+                dt
+            ),
+            Vec3::new(0.0, 0.0, 2.0)
+        );
+        assert_eq!(
+            fly_camera_delta(
+                forward,
+                right,
+                up,
+                fly_input(false, false, true, false, false, false),
+                speed,
+                dt
+            ),
+            Vec3::new(-2.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            fly_camera_delta(
+                forward,
+                right,
+                up,
+                fly_input(false, false, false, true, false, false),
+                speed,
+                dt
+            ),
+            Vec3::new(2.0, 0.0, 0.0)
+        );
+        // E/Q are world-vertical (Vec3::Y passed as up by the caller).
+        assert_eq!(
+            fly_camera_delta(
+                forward,
+                right,
+                up,
+                fly_input(false, false, false, false, true, false),
+                speed,
+                dt
+            ),
+            Vec3::new(0.0, 2.0, 0.0)
+        );
+        assert_eq!(
+            fly_camera_delta(
+                forward,
+                right,
+                up,
+                fly_input(false, false, false, false, false, true),
+                speed,
+                dt
+            ),
+            Vec3::new(0.0, -2.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn fly_camera_delta_normalizes_diagonals_and_clamps_dt() {
+        let forward = Vec3::new(0.0, 0.0, -1.0);
+        let right = Vec3::X;
+        let diagonal = fly_input(true, false, false, true, false, false);
+        let delta = fly_camera_delta(forward, right, Vec3::Y, diagonal, 2.0, 0.1);
+        assert!(
+            (delta.length() - 0.2).abs() < 1e-5,
+            "diagonal must be normalized, got length {}",
+            delta.length()
+        );
+        // A huge dt (stalled frame) is clamped to 0.1s of movement.
+        let stalled = fly_camera_delta(forward, right, Vec3::Y, diagonal, 2.0, 10.0);
+        assert!(
+            (stalled.length() - 0.2).abs() < 1e-5,
+            "dt must clamp to 0.1s, got length {}",
+            stalled.length()
+        );
+        // Non-finite inputs move nothing instead of poisoning the pivot.
+        assert_eq!(
+            fly_camera_delta(forward, right, Vec3::Y, diagonal, f32::INFINITY, 1.0),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            fly_camera_delta(forward, right, Vec3::Y, diagonal, 2.0, f32::NAN),
+            Vec3::ZERO
+        );
+    }
+
+    #[test]
+    fn fly_speed_scales_with_distance_and_clamps() {
+        assert_eq!(fly_speed(8.0, 1.0, false), 6.0);
+        assert_eq!(fly_speed(8.0, 1.0, true), 24.0);
+        assert_eq!(fly_speed(0.0, 1.0, false), 0.5);
+        assert_eq!(fly_speed(10000.0, 20.0, true), 1000.0);
+        assert_eq!(fly_speed(8.0, 0.05, false), 0.3);
+    }
+
+    #[test]
+    fn fly_speed_factor_wheel_adjustment_clamps() {
+        assert!(fly_speed_factor_after_wheel(1.0, 100.0) > 1.0);
+        assert!(fly_speed_factor_after_wheel(1.0, -100.0) < 1.0);
+        assert_eq!(fly_speed_factor_after_wheel(20.0, 10000.0), 20.0);
+        assert_eq!(fly_speed_factor_after_wheel(0.05, -10000.0), 0.05);
+    }
+
+    #[test]
+    fn keyboard_navigation_active_requires_empty_selection_in_editor() {
+        use crate::core::resources::EngineMode;
+        // Editor + empty selection + hover: camera owns WASD/QE, no RMB needed.
+        assert!(keyboard_navigation_active(
+            Some(EngineMode::Editor),
+            true,
+            false,
+            false,
+            true
+        ));
+        // Missing mode resource defaults to editor behaviour.
+        assert!(keyboard_navigation_active(None, true, false, false, true));
+        // A selection routes the keys to the tools instead.
+        assert!(!keyboard_navigation_active(
+            Some(EngineMode::Editor),
+            true,
+            false,
+            false,
+            false
+        ));
+        // Playing/Paused: editor navigation is off (game camera owns input,
+        // regardless of selection).
+        assert!(!keyboard_navigation_active(
+            Some(EngineMode::Playing),
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!keyboard_navigation_active(
+            Some(EngineMode::Paused),
+            true,
+            false,
+            false,
+            true
+        ));
+        // Not hovering the viewport: no navigation.
+        assert!(!keyboard_navigation_active(
+            Some(EngineMode::Editor),
+            false,
+            false,
+            false,
+            true
+        ));
+        // Text capture and gizmo drag both disable navigation.
+        assert!(!keyboard_navigation_active(
+            Some(EngineMode::Editor),
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(!keyboard_navigation_active(
+            Some(EngineMode::Editor),
+            true,
+            false,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn tool_shortcut_active_requires_selection_without_conflicts() {
+        // Selection present, no gizmo drag, no RMB: tools own Q/W/E/R.
+        assert!(tool_shortcut_active(false, false, false));
+        // Empty selection: the keys navigate the camera instead.
+        assert!(!tool_shortcut_active(true, false, false));
+        // Gizmo drag and RMB fly both suppress tool switching.
+        assert!(!tool_shortcut_active(false, true, false));
+        assert!(!tool_shortcut_active(false, false, true));
+    }
+
+    #[test]
+    fn selection_is_empty_checks_both_stores() {
+        let mut world = World::new();
+        let one = world.spawn((Transform::default(),)).id();
+        let empty: std::collections::BTreeSet<Entity> = std::collections::BTreeSet::new();
+        assert!(selection_is_empty(None, &empty));
+        assert!(!selection_is_empty(Some(one), &empty));
+        let mut with_one = std::collections::BTreeSet::new();
+        with_one.insert(one);
+        assert!(!selection_is_empty(None, &with_one));
+        assert!(!selection_is_empty(Some(one), &with_one));
     }
 }
