@@ -219,19 +219,26 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) is_front: bool) -> @locat
         let texel = 1.0 / dims;
         let radius = light.shadow_filter.y;
         let compare_depth = projected.z - 0.002;
-        let side = i32(round(sqrt(light.shadow_filter.x)));
+        // Fixed-trip-count loops (max 5x5) with an explicit sampling
+        // level: textureSampleCompare uses implicit derivatives, and FXC
+        // (Windows/D3D fallback) rejects gradient instructions inside
+        // dynamic loops it tries to unroll (X3570/X3511). The shadow map
+        // has a single mip level, so level 0 is the correct sample.
+        let side = clamp(i32(round(sqrt(light.shadow_filter.x))), 2, 5);
         let center = 0.5 * f32(side - 1);
         let step = 2.0 * radius / max(f32(side - 1), 1.0);
         var visibility_sum = 0.0;
-        for (var gy = 0; gy < side; gy = gy + 1) {
-            for (var gx = 0; gx < side; gx = gx + 1) {
-                let offset = vec2<f32>(
-                    (f32(gx) - center) * step * texel.x,
-                    (f32(gy) - center) * step * texel.y,
-                );
-                visibility_sum += textureSampleCompare(
-                    shadow_map, shadow_sampler, s_uv + offset, compare_depth,
-                );
+        for (var gy = 0; gy < 5; gy = gy + 1) {
+            for (var gx = 0; gx < 5; gx = gx + 1) {
+                if (gx < side && gy < side) {
+                    let offset = vec2<f32>(
+                        (f32(gx) - center) * step * texel.x,
+                        (f32(gy) - center) * step * texel.y,
+                    );
+                    visibility_sum += textureSampleCompareLevel(
+                        shadow_map, shadow_sampler, s_uv + offset, compare_depth,
+                    );
+                }
             }
         }
         shadow_visibility = visibility_sum / max(f32(side * side), 1.0);

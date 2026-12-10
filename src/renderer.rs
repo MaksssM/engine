@@ -3336,6 +3336,40 @@ mod visual_tests {
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     }
 
+    /// FXC regression (Windows CI): every active PBR shader variant must
+    /// create its pipeline successfully. `textureSampleCompare` inside
+    /// dynamic loops fails FXC compilation (X3570/X3511) even though
+    /// naga/DXC accept it, so the shaders use fixed-trip loops with
+    /// `textureSampleCompareLevel` instead.
+    #[test]
+    fn pbr_shaders_create_pipelines_for_all_variants() {
+        let material = PbrMaterialUniform {
+            base_color_factor: [1.0, 0.05, 0.05, 1.0],
+            emissive_and_cutoff: [0.0, 0.0, 0.0, 0.5],
+            pbr_factors: [0.0, 0.8, 0.0, 0.0],
+            flags: [0, 0, 0, 0],
+        };
+        for (name, src) in [
+            ("fast", include_str!("shader_fast.wgsl")),
+            ("standard", include_str!("shader_standard.wgsl")),
+            ("quality", include_str!("shader_quality.wgsl")),
+        ] {
+            assert!(
+                src.contains("textureSampleCompareLevel("),
+                "{name} shader must sample PCF with an explicit level (FXC-safe)"
+            );
+            assert!(
+                !src.contains("textureSampleCompare("),
+                "{name} shader must not use implicit-derivative compare sampling inside loops"
+            );
+            let rendered = render_instanced_vs_individual(src, material, false);
+            let Some(_) = rendered else {
+                eprintln!("Skipping GPU pipeline smoke test: no adapter");
+                return;
+            };
+        }
+    }
+
     #[test]
     fn visual_instanced_equivalence() {
         let shader_src = include_str!("shader_standard.wgsl");
