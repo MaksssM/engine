@@ -714,7 +714,7 @@ pub struct QualityPanel {
 
 impl QualityPanel {
     pub fn new(_screen_width: f32, _screen_height: f32) -> Self {
-        let preset_names = ["Performance", "Balanced", "Quality"];
+        let preset_names = ["Low", "Medium", "High", "Ultra"];
         let mut buttons = Vec::new();
         let button_w = 90.0;
         let button_h = 28.0;
@@ -731,14 +731,14 @@ impl QualityPanel {
             ));
         }
         Self {
-            rect: Rect::new(start_x, 10.0, 300.0, 60.0),
+            rect: Rect::new(start_x, 10.0, 340.0, 60.0),
             buttons,
             current: 0,
         }
     }
 
     pub fn preset_name(&self) -> &'static str {
-        ["Performance", "Balanced", "Quality"][self.current]
+        ["Low", "Medium", "High", "Ultra"][self.current]
     }
 
     pub fn update(&mut self, mx: f32, my: f32, mouse_down: bool) -> bool {

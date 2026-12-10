@@ -5,60 +5,70 @@ Statuses: COMPLETED / PARTIAL / SCAFFOLDING / PLANNED / NEEDS MANUAL VERIFICATIO
 ## Phases
 
 ### Phase 0 — Foundation: COMPLETED
+
 Base renderer, window, egui, ECS, transforms, scene, RON serialization.
 
 ### Phase 1 — Editor UI: COMPLETED
+
 Docking, panels, workspaces, content browser, viewport, gizmos, selection.
 
 ### Phase 2 — Performance Monitor: COMPLETED (NEEDS MANUAL VERIFICATION)
+
 CPU/GPU metrics, graphs. Audit defects fixed (8cd048b).
 
 ### Phase 3 — Undo/Redo: COMPLETED
+
 Command system with history, History panel.
 
 ### Phase 4 — Asset Pipeline: COMPLETED (PARTIAL)
+
 AssetManager, Handle, GpuResourceRegistry, glTF importer, texture upload (single mip, hardcoded sRGB).
 
-### Phase 5 — Lighting/Shadows: PARTIAL
-Directional light, shadow resources, but shadow pass disabled in render_scene(). Blocker: depth texture usage split.
+### Phase 5 — Lighting/Shadows: COMPLETED (RE-002)
+
+Directional shadow mapping fully implemented (RE-002): single Depth32Float shadow texture (RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC), dedicated shadow pass in render_scene + render_scene_to_viewport + preview, ShadowQuality-driven resolution (Low 1024 / High 2048), caster-aware receiver bounds with frustum corner unprojection, XY expansion for overlapping casters, texel snapping, depth range from receiver + caster Z, PCF sampling gated on shadow-valid flag. Shadow pass uses separate `light_uniform_bind_group` (VERTEX-only uniform) and `shadow_pipeline_layout` to avoid RESOURCE vs DEPTH_STENCIL_WRITE conflict. ECS casts_shadows/receives_shadows integration, alpha-blend caster exclusion, double-sided pipeline variants. Milestones M1–M5 done. GPU render-then-sample (textureLoad depth verification) + pipeline-layout + shadow-bounds (A/B/C/D) + shadow-write-then-read smoke tests added.
 
 ### Phase 6 — PBR: COMPLETED (Phase 6.3)
+
 PBR integrated into production renderer: UV/tangent Vertex, camera_pos, PbrMaterialUniform, 11-binding material bind group, mip textures, sampler settings, fallback textures, alpha mask/blend, double sided, transparency sorting. Shaders and tests aligned.
 
 ### Phase 6.1–6.2 — Texture Support: COMPLETED (Phase 6.3)
+
 Mip chain, sRGB/linear views, sampler settings, material bind group 11 entries, texture dependency invalidation.
 
 ### Phase 6.3 — Production Renderer Reconciliation: COMPLETED
+
 PBR integrated into production renderer. See Phase 6.3 spec for details.
 
 ### Phase 7 — Rendering Optimization: PARTIAL
+
 Frustum culling integrated (Phase 8.1). Instancing — PLANNED (Phase 8.2).
 
 ### Phase 8.1 — Frustum Culling: COMPLETED
+
 Frustum::from_view_proj, intersects_sphere. Integrated into render_scene and render_scene_to_viewport. Tests pass. Commit f97b5ae.
 
 ### Phase 8.2 — GPU Instancing: PLANNED
 
 ### Phase 9+ — Future
-- Shadow rendering restore.
+
 - Transparency sorting improvements.
 - Post-processing pipeline.
 - Scripting runtime.
 - Physics.
 - Audio.
 
-## Current status (HEAD cf3e25d + Phase 6.3 changes)
+## Current status (RE-002 directional shadows complete)
 
-- cargo test: 141 passed.
+- cargo test: 195 passed.
 - cargo build --release: OK.
 - cargo fmt --check: OK.
 - git diff --check: OK.
 
 ## Blockers
 
-1. Shadow pass disabled (depth texture usage split).
-2. Instancing not implemented.
+1. Instancing not implemented.
 
 ## Recommended next phase
 
-Phase 5 — restore shadow rendering (depth attachment + sampling). Then Phase 8.2 (instancing).
+Phase 8.2 — GPU instancing.

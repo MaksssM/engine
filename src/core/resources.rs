@@ -77,16 +77,18 @@ pub struct RendererConfiguration {
     pub post_processing: bool,
     pub msaa_samples: u32,
     pub shadow_quality: crate::quality::ShadowQuality,
+    pub shadow_map_resolution: u32,
 }
 
 impl Default for RendererConfiguration {
     fn default() -> Self {
-        let settings = crate::quality::QualityPreset::Balanced.settings();
+        let settings = crate::quality::QualityPreset::Medium.settings();
         Self {
             render_scale_percent: settings.render_scale_percent,
             post_processing: settings.post_processing,
             msaa_samples: settings.msaa_samples,
             shadow_quality: settings.shadow_quality,
+            shadow_map_resolution: settings.shadow_map_resolution,
         }
     }
 }

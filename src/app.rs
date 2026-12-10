@@ -19,7 +19,7 @@ use crate::{
     input::{MouseButton as EngineMouseButton, UiInput},
     performance::{Metric, PerformanceMonitor},
     quality::QualityPreset,
-    renderer::{Renderable, Renderer, collect_render_snapshot, collect_renderable_gpu_keys},
+    renderer::{RenderSnapshot, Renderable, Renderer, collect_renderable_gpu_keys_into},
     time::{Clock, FixedTimestep, FpsMeter},
     transform::Transform,
 };
@@ -65,6 +65,11 @@ struct EngineApp {
     game_loop: GameLoop,
     window_event_cursor: EventCursor,
     performance: PerformanceMonitor,
+    /// Reused across frames so render extraction does not allocate a fresh
+    /// renderable vector every frame.
+    render_snapshot: RenderSnapshot,
+    /// Reused by GPU cleanup for the same reason.
+    gpu_keys: Vec<(u64, u64)>,
 }
 
 impl ApplicationHandler for EngineApp {
@@ -101,6 +106,8 @@ impl ApplicationHandler for EngineApp {
                     texture_lod_bias = settings.texture_lod_bias,
                     post_processing = settings.post_processing,
                     ?settings.shadow_quality,
+                    shadow_map_resolution = settings.shadow_map_resolution,
+                    msaa_samples = settings.msaa_samples,
                     "using render quality preset"
                 );
                 match pollster::block_on(Renderer::new(Arc::clone(&window), preset)) {
@@ -111,28 +118,58 @@ impl ApplicationHandler for EngineApp {
                         let red_material = renderer.red_material();
                         let green_material = renderer.green_material();
                         let blue_material = renderer.blue_material();
+                        // Build the stored startup scene fully specified
+                        // (components, scales, materials, light) so it
+                        // matches the live ECS entities created by
+                        // spawn_active below; the play-mode snapshot /
+                        // restore cycle then round-trips the same scene.
+                        // The ECS post-processing loop below only mirrors
+                        // these values and attaches the immediate
+                        // Renderable (and the light's GlobalTransform).
                         let mut startup_scene = crate::scene::Scene::new();
-                        startup_scene.add_entity("ground", glam::Vec3::new(0.0, -1.0, 0.0), None);
+                        let startup_meshes: [([f32; 3], [f32; 3], &str); 5] = [
+                            ([0.0, -1.0, 0.0], [4.0, 0.2, 4.0], "builtin/color"),
+                            ([0.0, 0.5, 0.0], [1.0, 1.0, 1.0], "builtin/blue"),
+                            ([-2.5, 0.5, -1.0], [0.6; 3], "builtin/red"),
+                            ([2.5, 0.5, 1.0], [0.6; 3], "builtin/green"),
+                            ([0.0, 0.5, -2.5], [0.6; 3], "builtin/color"),
+                        ];
+                        for (i, (pos, scale, material_path)) in
+                            startup_meshes.into_iter().enumerate()
+                        {
+                            startup_scene.add_entity(
+                                format!("scene-{i}"),
+                                glam::Vec3::from_array(pos),
+                                None,
+                            );
+                            let entity = &mut startup_scene.entities[i];
+                            entity.scale = scale;
+                            entity.components.mesh_filter =
+                                Some(crate::core::components::MeshFilter {
+                                    mesh_path: "builtin/cube".into(),
+                                });
+                            entity.components.mesh_renderer =
+                                Some(crate::core::components::MeshRenderer {
+                                    material_path: material_path.into(),
+                                    ..Default::default()
+                                });
+                        }
+                        // Directional key light so the startup scene actually
+                        // casts shadows. Without a shadow-casting directional
+                        // light the render snapshot has `directional_light =
+                        // None`, `encode_shadow_pass` returns early, and the
+                        // shaders keep `params.w == 0` (full visibility).
+                        let light_index = startup_scene.entities.len();
                         startup_scene.add_entity(
-                            "central-cube",
-                            glam::Vec3::new(0.0, 0.5, 0.0),
+                            format!("scene-{light_index}"),
+                            glam::Vec3::new(0.0, 6.0, 4.0),
                             None,
                         );
-                        startup_scene.add_entity(
-                            "left-cube",
-                            glam::Vec3::new(-2.5, 0.5, -1.0),
-                            None,
-                        );
-                        startup_scene.add_entity(
-                            "right-cube",
-                            glam::Vec3::new(2.5, 0.5, 1.0),
-                            None,
-                        );
-                        startup_scene.add_entity(
-                            "back-cube",
-                            glam::Vec3::new(0.0, 0.5, -2.5),
-                            None,
-                        );
+                        startup_scene.entities[light_index].rotation =
+                            glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_4).to_array();
+                        startup_scene.entities[light_index].scale = [0.6; 3];
+                        startup_scene.entities[light_index].components.light =
+                            Some(crate::core::components::Light::default());
                         self.scene_manager.insert("startup", startup_scene);
                         self.scene_manager.activate("startup");
                         self.renderer = Some(renderer);
@@ -158,14 +195,28 @@ impl ApplicationHandler for EngineApp {
                                 3 => green_material,
                                 _ => cube_material,
                             };
-                            self.ecs.world.entity_mut(*entity).insert((
+                            let mut components = (
                                 crate::ecs::Name(format!("scene-{index}")),
                                 transform,
                                 Renderable {
                                     mesh: cube_mesh,
                                     material,
                                 },
-                            ));
+                            );
+                            // The last startup entity is the directional light:
+                            // point it down at the cubes so shadows are cast.
+                            if index == entities.len() - 1 {
+                                components.1.rotation =
+                                    glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_4);
+                                self.ecs.world.entity_mut(*entity).insert((
+                                    components.0,
+                                    components.1,
+                                    crate::core::components::Light::default(),
+                                    crate::transform::GlobalTransform::default(),
+                                ));
+                            } else {
+                                self.ecs.world.entity_mut(*entity).insert(components);
+                            }
                         }
                         let camera_position = glam::Vec3::new(0.0, 3.0, 6.0);
                         let camera = self.ecs.spawn((
@@ -295,7 +346,11 @@ impl EngineApp {
                 )
             });
         if requested && !self.scene_manager.is_playing() {
-            if !self.scene_manager.enter_play(&mut self.ecs.world) {
+            // Snapshot the live editor world (not the stored scene
+            // description) so Play starts from the current edited state
+            // and Stop restores exactly that state.
+            let snapshot = crate::editor::Editor::serialize_live_scene(&mut self.ecs.world).0;
+            if !self.scene_manager.enter_play(&mut self.ecs.world, snapshot) {
                 if let Some(mut mode) = self
                     .ecs
                     .world
@@ -311,6 +366,14 @@ impl EngineApp {
 
     fn update(&mut self) {
         self.performance.begin_frame();
+        // The ECS statistics and the percentile histogram feed only the
+        // Performance Monitor panels. The flag comes from the previous UI pass
+        // (the panel is drawn after this point), so it is one frame behind.
+        let perf_panel_visible = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.performance_panel_drawn());
+        self.performance.set_panel_visible(perf_panel_visible);
         let frame_time = {
             let Some(clock) = self.clock.as_mut() else {
                 return;
@@ -371,12 +434,29 @@ impl EngineApp {
             editor.apply_view_camera(&mut self.ecs.world);
         }
         let extraction_started = std::time::Instant::now();
-        let render_snapshot = collect_render_snapshot(&mut self.ecs.world);
+        // Take the snapshot out of `self` so its renderable buffer can be
+        // reused; put it back at the end of the frame.
+        let mut render_snapshot = std::mem::take(&mut self.render_snapshot);
+        render_snapshot.collect_from(&mut self.ecs.world);
         let extraction_ms = extraction_started.elapsed().as_secs_f64() * 1000.0;
         self.performance
             .record(Metric::RendererExtractionMs, extraction_ms);
         self.performance
             .record_stage(crate::performance::CpuStage::SceneExtraction, extraction_ms);
+        // The swap chain must match the window before a frame is acquired: egui
+        // lays its UI out from `window.inner_size()`, so a surface still holding
+        // the previous size produces an egui scissor that exceeds the render
+        // target. `WindowEvent::Resized` alone is not enough, because a redraw
+        // can be dispatched before that queued event is handled.
+        let window_size = self
+            .window
+            .as_ref()
+            .map(|window| window.inner_size())
+            .unwrap_or_default();
+        let surface_ready = self
+            .renderer
+            .as_mut()
+            .is_some_and(|renderer| renderer.sync_surface_size(window_size));
         let prep_started = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
             // Apply the current camera before building this frame's uniforms,
@@ -387,8 +467,8 @@ impl EngineApp {
 
             // Keep GPU resources for every living Renderable, including entities that are
             // hidden or later frustum-culled. Visibility only controls drawing.
-            let living_keys = collect_renderable_gpu_keys(&mut self.ecs.world);
-            renderer.process_gpu_cleanup(&living_keys);
+            collect_renderable_gpu_keys_into(&mut self.ecs.world, &mut self.gpu_keys);
+            renderer.process_gpu_cleanup(&self.gpu_keys);
             renderer.update(&render_snapshot, step_seconds);
         }
         if let Some(renderer) = self.renderer.as_ref() {
@@ -400,25 +480,33 @@ impl EngineApp {
                 self.performance.set_gpu_pass_timings(timings);
             }
         }
-        let entity_count = self
-            .ecs
-            .world
-            .query::<bevy_ecs::entity::Entity>()
-            .iter(&self.ecs.world)
-            .count();
-        let renderable_count = self
-            .ecs
-            .world
-            .query::<&Renderable>()
-            .iter(&self.ecs.world)
-            .count();
+        // These counts feed only the Performance panel and the once-per-second
+        // log line; do not scan the world for them every frame.
+        let counts_needed = perf_panel_visible || self.fps.will_log(frame_time);
+        let (entity_count, renderable_count) = if counts_needed {
+            let entity_count = self
+                .ecs
+                .world
+                .query::<bevy_ecs::entity::Entity>()
+                .iter(&self.ecs.world)
+                .count();
+            let renderable_count = self
+                .ecs
+                .world
+                .query::<&Renderable>()
+                .iter(&self.ecs.world)
+                .count();
+            (entity_count, renderable_count)
+        } else {
+            (0, 0)
+        };
         let fps = self.fps.fps();
         let frame_time_ms = frame_time.as_secs_f64() * 1000.0;
 
         // Process UI widgets before rendering (writes to renderer state)
         self.process_ui();
 
-        if let Some(renderer) = self.renderer.as_mut() {
+        if surface_ready && let Some(renderer) = self.renderer.as_mut() {
             let encode_started = std::time::Instant::now();
             let result = renderer.render_scene(&render_snapshot);
             let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
@@ -444,28 +532,30 @@ impl EngineApp {
             };
             self.performance.set_renderer(renderer_stats);
 
-            let systems_info = self
-                .game_loop
-                .scheduler
-                .timings()
-                .iter()
-                .map(|t| {
-                    (
-                        t.name.clone(),
-                        format!("{:?} ({:.3} ms)", t.stage, t.last_ms),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let ecs_stats =
-                crate::performance::collect_ecs_statistics(&mut self.ecs.world, &systems_info);
-            self.performance.set_ecs(ecs_stats);
-            self.performance.refresh_memory_statistics(
-                entity_count as u32,
-                (renderer.mesh_assets.len() + renderer.material_assets.len()) as u32,
-                renderer.mesh_assets.len() as u32,
-                renderer.material_assets.len() as u32,
-                None,
-            );
+            if perf_panel_visible {
+                let systems_info = self
+                    .game_loop
+                    .scheduler
+                    .timings()
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.name.clone(),
+                            format!("{:?} ({:.3} ms)", t.stage, t.last_ms),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let ecs_stats =
+                    crate::performance::collect_ecs_statistics(&mut self.ecs.world, &systems_info);
+                self.performance.set_ecs(ecs_stats);
+                self.performance.refresh_memory_statistics(
+                    entity_count as u32,
+                    (renderer.mesh_assets.len() + renderer.material_assets.len()) as u32,
+                    renderer.mesh_assets.len() as u32,
+                    renderer.material_assets.len() as u32,
+                    None,
+                );
+            }
 
             // End frame BEFORE inserting into world and drawing editor,
             // so the PerformanceMonitor in the world has the current frame's stats.
@@ -476,6 +566,32 @@ impl EngineApp {
                     if let (Some(window), Some(editor)) =
                         (self.window.as_ref(), self.editor.as_mut())
                     {
+                        // Apply Graphics Settings BEFORE draw so they affect the current
+                        // frame's render passes. The UI state is the runtime source; do
+                        // not let startup presets or old values override it.
+                        renderer.wireframe_mode = editor.wireframe;
+
+                        // Apply the selected quality preset to the renderer. This is the
+                        // single source of truth for render configuration and is applied
+                        // to every render path (main surface, editor viewport, preview).
+                        if let Some(preset) = editor.graphics_preset {
+                            let effective = preset.settings().resolve(
+                                editor.render_overrides(),
+                                renderer.device_render_limits(),
+                            );
+                            renderer.apply_effective_settings(effective);
+                        }
+
+                        editor.shadow_pass_draw_calls = renderer.shadow_pass_draw_calls;
+                        editor.shadow_caster_count = renderer.shadow_caster_count;
+                        editor.shadow_sampling_enabled = renderer.shadow_sampling_enabled;
+                        // Copy MSAA requested/effective for diagnostics.
+                        editor.renderer_last_requested_msaa = renderer
+                            .last_applied_settings
+                            .as_ref()
+                            .map(|s| s.requested_msaa_samples)
+                            .unwrap_or(0);
+                        editor.renderer_last_effective_msaa = renderer.msaa_samples;
                         editor.draw(
                             window,
                             frame,
@@ -485,10 +601,12 @@ impl EngineApp {
                             &mut self.performance,
                             (),
                             fps as f32,
+                            &render_snapshot,
                         );
-                    }
-                    if let Some(editor) = self.editor.as_mut() {
-                        renderer.wireframe_mode = editor.wireframe;
+                        if let Some((name, scene, entities)) = editor.take_pending_scene_sync() {
+                            self.scene_manager
+                                .register_loaded_scene(name, scene, entities);
+                        }
                     }
                 }
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -525,6 +643,22 @@ impl EngineApp {
                 "performance"
             );
         }
+
+        self.render_snapshot = render_snapshot;
+    }
+
+    /// WASDQE flight input drives the gameplay camera only while a play
+    /// session is active (Playing/Paused, mirroring `sync_play_mode`).
+    /// In Editor mode those keys belong to editor tools (Q/W/E/R) and
+    /// must not move the camera entity.
+    fn flight_camera_active(mode: Option<crate::core::resources::EngineMode>) -> bool {
+        matches!(
+            mode,
+            Some(
+                crate::core::resources::EngineMode::Playing
+                    | crate::core::resources::EngineMode::Paused
+            )
+        )
     }
 
     fn update_camera_controller(&mut self, delta_seconds: f32) {
@@ -534,6 +668,14 @@ impl EngineApp {
             .as_ref()
             .is_some_and(|editor| editor.wants_keyboard_input())
         {
+            return;
+        }
+        let mode = self
+            .ecs
+            .world
+            .get_resource::<crate::core::resources::EngineMode>()
+            .copied();
+        if !Self::flight_camera_active(mode) {
             return;
         }
         let Some(input) = self
@@ -734,5 +876,47 @@ impl EngineApp {
                 ui.mouse_released = self.mouse.left_released;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::resources::EngineMode;
+
+    #[test]
+    fn flight_camera_active_only_in_play_modes() {
+        assert!(!EngineApp::flight_camera_active(Some(EngineMode::Editor)));
+        assert!(EngineApp::flight_camera_active(Some(EngineMode::Playing)));
+        assert!(EngineApp::flight_camera_active(Some(EngineMode::Paused)));
+        assert!(!EngineApp::flight_camera_active(None));
+    }
+
+    #[test]
+    fn set_playing_transitions_engine_mode_and_flight_gate() {
+        use crate::core::lifecycle::GameLoop;
+
+        let mut world = bevy_ecs::world::World::new();
+        crate::core::resources::init_core_resources(&mut world);
+        let mode = |world: &bevy_ecs::world::World| world.get_resource::<EngineMode>().copied();
+
+        assert_eq!(mode(&world), Some(EngineMode::Editor));
+        assert!(!EngineApp::flight_camera_active(mode(&world)));
+
+        GameLoop::set_playing(&mut world, true);
+        assert_eq!(mode(&world), Some(EngineMode::Playing));
+        assert!(EngineApp::flight_camera_active(mode(&world)));
+
+        // Repeated Play is a no-op, not a corrupt transition.
+        GameLoop::set_playing(&mut world, true);
+        assert_eq!(mode(&world), Some(EngineMode::Playing));
+
+        GameLoop::set_playing(&mut world, false);
+        assert_eq!(mode(&world), Some(EngineMode::Editor));
+        assert!(!EngineApp::flight_camera_active(mode(&world)));
+
+        // Repeated Stop likewise.
+        GameLoop::set_playing(&mut world, false);
+        assert_eq!(mode(&world), Some(EngineMode::Editor));
     }
 }

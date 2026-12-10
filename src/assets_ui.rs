@@ -284,8 +284,11 @@ pub struct ObjMesh {
 }
 
 impl ObjMesh {
-    /// Parse OBJ text. Returns `None` if no vertices/faces were found.
-    pub fn parse(text: &str) -> Option<Self> {
+    /// Parse OBJ text. `Err` when no vertices/faces were found or when
+    /// any vertex position is non-finite (NaN or ±infinity): such a
+    /// position must never reach a GPU vertex buffer, and the caller
+    /// gets an explicit diagnostic instead of a silent fallback.
+    pub fn parse(text: &str) -> Result<Self, String> {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         for line in text.lines() {
@@ -316,15 +319,27 @@ impl ObjMesh {
                 }
             }
         }
-        if vertices.is_empty() || indices.is_empty() {
-            return None;
+        if let Some((index, _)) = vertices
+            .iter()
+            .enumerate()
+            .find(|(_, v)| !v.iter().all(|c| c.is_finite()))
+        {
+            return Err(format!(
+                "OBJ contains a non-finite vertex position at vertex {index}"
+            ));
         }
-        Some(Self { vertices, indices })
+        if vertices.is_empty() || indices.is_empty() {
+            return Err("OBJ contains no vertices/faces".to_string());
+        }
+        Ok(Self { vertices, indices })
     }
 
     /// Parse all meshes from a glTF (.gltf or .glb) file into an `ObjMesh` for 3D preview.
-    pub fn parse_gltf(path: &std::path::Path) -> Option<Self> {
-        let (document, buffers, _) = gltf::import(path).ok()?;
+    /// `Err` when the file cannot be loaded, contains no geometry, or any
+    /// vertex position is non-finite.
+    pub fn parse_gltf(path: &std::path::Path) -> Result<Self, String> {
+        let (document, buffers, _) = gltf::import(path)
+            .map_err(|e| format!("failed to load glTF {}: {e}", path.display()))?;
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
 
@@ -353,10 +368,19 @@ impl ObjMesh {
             }
         }
 
+        if let Some((index, _)) = vertices
+            .iter()
+            .enumerate()
+            .find(|(_, v)| !v.iter().all(|c| c.is_finite()))
+        {
+            return Err(format!(
+                "glTF contains a non-finite vertex position at vertex {index}"
+            ));
+        }
         if vertices.is_empty() || indices.is_empty() {
-            None
+            Err("glTF contains no vertices/faces".to_string())
         } else {
-            Some(Self { vertices, indices })
+            Ok(Self { vertices, indices })
         }
     }
 
@@ -385,7 +409,12 @@ impl ObjMesh {
 
     /// Convert into `MeshData` ready for GPU upload.
     pub fn to_mesh_data(&self, name: String) -> crate::gltf_importer::MeshData {
-        let (min, max) = self.bounds();
+        // Bounds follow the shared MeshBounds contract: finite points
+        // only, and the recognizably-empty sentinel when there are none
+        // (never a fake zero box at the origin).
+        let points: Vec<glam::Vec3> = self.vertices.iter().map(|p| glam::Vec3::from(*p)).collect();
+        let bounds = crate::gltf_importer::MeshBounds::from_finite_points(&points)
+            .unwrap_or(crate::gltf_importer::MeshBounds::EMPTY);
         let vertices = self
             .vertices
             .iter()
@@ -400,7 +429,7 @@ impl ObjMesh {
             vertices,
             indices: self.indices.clone(),
             primitive_type: crate::gltf_importer::PrimitiveType::Triangles,
-            bounds: crate::gltf_importer::MeshBounds { min, max },
+            bounds,
             name,
         }
     }
@@ -437,6 +466,25 @@ mod tests {
         let (min, max) = mesh.bounds();
         assert_eq!(min, [0.0, 0.0, 0.0]);
         assert_eq!(max, [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn obj_parse_rejects_non_finite_positions() {
+        assert!(
+            ObjMesh::parse("v 0 0 0\nv nan 0 0\nv 0 1 0\nf 1 2 3\n").is_err(),
+            "NaN vertex must be an explicit parse error, not a silent fallback"
+        );
+        assert!(ObjMesh::parse("v 0 0 0\nv inf 0 0\nv 0 1 0\nf 1 2 3\n").is_err());
+        assert!(ObjMesh::parse("v 0 0 0\nv 1e999 0 0\nv 0 1 0\nf 1 2 3\n").is_err());
+    }
+
+    #[test]
+    fn obj_parse_valid_triangle_still_works() {
+        let mesh = ObjMesh::parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").expect("valid OBJ");
+        assert_eq!(mesh.vertices.len(), 3);
+        assert_eq!(mesh.indices.len(), 3);
+        let data = mesh.to_mesh_data("tri".to_string());
+        assert!(data.bounds.is_valid());
     }
 
     #[test]

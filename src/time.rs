@@ -97,6 +97,12 @@ impl FpsMeter {
         Some(self.fps)
     }
 
+    /// Whether `record_frame(frame_time)` will emit the periodic FPS sample.
+    /// Callers use this to compute expensive diagnostics only on log frames.
+    pub fn will_log(&self, frame_time: Duration) -> bool {
+        self.elapsed + frame_time >= Duration::from_secs(1)
+    }
+
     pub fn fps(&self) -> f64 {
         self.fps
     }
@@ -133,5 +139,16 @@ mod tests {
         }
         let fps = meter.record_frame(Duration::from_millis(40)).unwrap();
         assert!(fps > 50.0 && fps < 65.0);
+    }
+
+    #[test]
+    fn fps_meter_predicts_log_frame() {
+        let mut meter = FpsMeter::new();
+        for _ in 0..60 {
+            assert!(meter.record_frame(Duration::from_millis(16)).is_none());
+        }
+        assert!(!meter.will_log(Duration::from_millis(16)));
+        assert!(meter.will_log(Duration::from_millis(40)));
+        assert!(meter.record_frame(Duration::from_millis(40)).is_some());
     }
 }

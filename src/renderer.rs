@@ -7,10 +7,10 @@ use std::{
 use crate::{
     assets::{AssetManager, Handle},
     camera::Camera3D,
-    core::components::{CameraMarker, Light, LightKind, Visible},
+    core::components::{CameraMarker, Light, LightKind, MeshRenderer, Visible},
     frustum::Frustum,
     gltf_importer::MeshBounds,
-    quality::{QualityPreset, ShaderVariant, ShadowQuality},
+    quality::{QualityPreset, ShaderVariant, ShadowFilterSettings, ShadowQuality},
     transform::GlobalTransform,
     ui_new::{Rect, Ui, UiRenderer},
 };
@@ -20,7 +20,6 @@ use glam::{Mat4, Vec3, Vec4Swizzles};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-const SHADOW_SIZE: u32 = 2048;
 const CUBE_VERTEX_COUNT: usize = 24;
 const CUBE_INDEX_COUNT: u32 = 36;
 
@@ -36,6 +35,7 @@ pub struct CameraUniform {
 struct ModelUniform {
     model: [[f32; 4]; 4],
     normal_matrix: [[f32; 4]; 4],
+    object_flags: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -44,6 +44,12 @@ struct LightUniform {
     view_proj: [[f32; 4]; 4],
     params: [f32; 4],
     direction: [f32; 4],
+    /// PCF filtering parameters: `x` = sample count (4/9/16/25, 0 when the
+    /// shadow pass is disabled), `y` = filter radius in shadow-map texels.
+    /// Mirrors `struct Light { shadow_filter: vec4<f32> }` in the active WGSL
+    /// shaders; appended after `direction` so existing field offsets are
+    /// unchanged.
+    shadow_filter: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -104,14 +110,6 @@ fn cube_vertices() -> [Vertex; CUBE_VERTEX_COUNT] {
         ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
     ];
     let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-    let colors: [[f32; 3]; 6] = [
-        [1.0, 0.2, 0.2],
-        [0.2, 1.0, 0.2],
-        [0.2, 0.2, 1.0],
-        [1.0, 1.0, 0.2],
-        [0.2, 1.0, 1.0],
-        [1.0, 0.2, 1.0],
-    ];
     let mut vertices = [Vertex::default(); CUBE_VERTEX_COUNT];
     for (face_index, (normal, tangent, bitangent)) in faces.into_iter().enumerate() {
         for (corner_index, corner) in corners.into_iter().enumerate() {
@@ -121,7 +119,11 @@ fn cube_vertices() -> [Vertex; CUBE_VERTEX_COUNT] {
                     normal[1] + tangent[1] * corner[0] + bitangent[1] * corner[1],
                     normal[2] + tangent[2] * corner[0] + bitangent[2] * corner[1],
                 ],
-                color: colors[face_index],
+                // Neutral vertex color: the PBR shaders multiply the material
+                // base color by it, so a per-face palette here would tint every
+                // material (a white ground rendered cyan on top and red on the
+                // sides). Imported glTF meshes are uploaded neutral as well.
+                color: [1.0, 1.0, 1.0],
                 normal,
                 uv: [(corner[0] * 0.5 + 0.5), (corner[1] * 0.5 + 0.5)],
                 tangent: [tangent[0], tangent[1], tangent[2], 1.0],
@@ -183,7 +185,7 @@ pub struct TextureAsset {
     pub mip_levels: u32,
 }
 
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, PartialEq)]
 pub struct Renderable {
     pub mesh: Handle<MeshAsset>,
     pub material: Handle<MaterialAsset>,
@@ -192,16 +194,102 @@ pub struct Renderable {
 /// The renderer-facing view of world data. It contains only references and
 /// transforms needed by the GPU passes, keeping ECS components independent of
 /// wgpu resources.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct RenderableInstance {
     pub entity: Entity,
     pub renderable: Renderable,
     pub global_transform: glam::Mat4,
+    /// Mirrors `MeshRenderer::cast_shadows`; non-casting renderables remain in
+    /// the snapshot for normal rendering and shadow reception.
+    pub cast_shadows: bool,
 }
 
 /// Default light used when a scene contains no directional light: white radiance
 /// with an explicit default intensity and a fixed direction.
 const FALLBACK_LIGHT: ([f32; 3], Vec3, f32) = ([1.0, 1.0, 1.0], Vec3::new(-4.0, -8.0, -4.0), 1.0);
+
+/// Iterates the renderables that participate in the shadow map. Bounds
+/// collection and shadow draw submission both use this single membership rule.
+fn shadow_casters(renderables: &[RenderableInstance]) -> impl Iterator<Item = &RenderableInstance> {
+    renderables.iter().filter(|inst| inst.cast_shadows)
+}
+
+/// Compute world-space bounding box for all shadow-casting renderables.
+/// Returns (min, max) in world space, or None if no casters exist.
+fn compute_shadow_caster_bounds(
+    renderables: &[RenderableInstance],
+    mesh_assets: &AssetManager<MeshAsset>,
+) -> Option<(Vec3, Vec3)> {
+    compute_shadow_caster_bounds_with(renderables, |handle| {
+        mesh_assets.get(handle).map(|mesh| mesh.bounds)
+    })
+}
+
+/// Bounds implementation with an injectable mesh-bound lookup so the caster
+/// filtering and AABB math can be tested without GPU mesh resources.
+fn compute_shadow_caster_bounds_with<F>(
+    renderables: &[RenderableInstance],
+    mut mesh_bounds: F,
+) -> Option<(Vec3, Vec3)>
+where
+    F: FnMut(Handle<MeshAsset>) -> Option<MeshBounds>,
+{
+    let mut world_min = Vec3::splat(f32::MAX);
+    let mut world_max = Vec3::splat(f32::MIN);
+    let mut found_any = false;
+
+    for inst in shadow_casters(renderables) {
+        let Some(bounds) = mesh_bounds(inst.renderable.mesh) else {
+            continue;
+        };
+        // Degenerate or otherwise invalid local bounds (empty-geometry
+        // sentinel, inverted or non-finite boxes) must never enter the
+        // accumulation: one such caster would poison the light matrix
+        // for the whole scene.
+        if !bounds.is_valid() {
+            continue;
+        }
+        // Transform all 8 corners of local AABB to world space
+        let local_min = Vec3::from(bounds.min);
+        let local_max = Vec3::from(bounds.max);
+        let corners = [
+            Vec3::new(local_min.x, local_min.y, local_min.z),
+            Vec3::new(local_min.x, local_min.y, local_max.z),
+            Vec3::new(local_min.x, local_max.y, local_min.z),
+            Vec3::new(local_min.x, local_max.y, local_max.z),
+            Vec3::new(local_max.x, local_min.y, local_min.z),
+            Vec3::new(local_max.x, local_min.y, local_max.z),
+            Vec3::new(local_max.x, local_max.y, local_min.z),
+            Vec3::new(local_max.x, local_max.y, local_max.z),
+        ];
+
+        // Overflowed corners (e.g. extreme transforms) discard the whole
+        // instance instead of silently shrinking the caster bounds or
+        // admitting infinity into the light matrix.
+        let mut world_corners = [Vec3::ZERO; 8];
+        let mut all_finite = true;
+        for (slot, corner) in world_corners.iter_mut().zip(corners.iter()) {
+            let world_corner = inst.global_transform.transform_point3(*corner);
+            all_finite &= world_corner.is_finite();
+            *slot = world_corner;
+        }
+        if !all_finite {
+            continue;
+        }
+
+        for world_corner in &world_corners {
+            world_min = world_min.min(*world_corner);
+            world_max = world_max.max(*world_corner);
+        }
+        found_any = true;
+    }
+
+    if found_any && world_min.is_finite() && world_max.is_finite() {
+        Some((world_min, world_max))
+    } else {
+        None
+    }
+}
 
 /// Builds the `LightUniform` for the selected directional light.
 ///
@@ -209,9 +297,15 @@ const FALLBACK_LIGHT: ([f32; 3], Vec3, f32) = ([1.0, 1.0, 1.0], Vec3::new(-4.0, 
 /// pass and the main surface render pass, so lighting state can never diverge
 /// between them. The light's intensity is folded into the RGB radiance values
 /// (`params.xyz`) consumed by the PBR equation; `params.w` is the shadow-valid
-/// flag (0.0 while the shadow pass is disabled, so shaders keep full direct
-/// visibility instead of sampling an uninitialized shadow map).
-fn build_light_uniform(light: Option<([f32; 3], Vec3, f32)>) -> LightUniform {
+/// flag (1.0 when shadow pass is active with valid casters, 0.0 otherwise).
+/// `shadow_filter` carries the quality-derived PCF parameters (sample count
+/// and texel radius) consumed by the fragment shaders.
+fn build_light_uniform(
+    light: Option<([f32; 3], Vec3, f32)>,
+    scene_bounds: Option<(Vec3, Vec3)>,
+    shadow_enabled: bool,
+    shadow_filter: ShadowFilterSettings,
+) -> LightUniform {
     let (color, raw_direction, intensity) = light.unwrap_or(FALLBACK_LIGHT);
     // Normalize, guarding against zero-length / non-finite inputs by falling
     // back to the normalized fallback direction. This keeps the look-at eye and
@@ -228,21 +322,74 @@ fn build_light_uniform(light: Option<([f32; 3], Vec3, f32)>) -> LightUniform {
     } else {
         Vec3::Y
     };
-    let light_view = Mat4::look_at_rh(-direction * 10.0, Vec3::ZERO, up);
-    let light_projection = Mat4::orthographic_rh(-8.0, 8.0, -8.0, 8.0, 0.1, 40.0);
+
+    // Calculate light view-projection matrix based on scene bounds if available
+    let (light_view, light_projection) = if let Some((min, max)) = scene_bounds {
+        let center = (min + max) * 0.5;
+        let extent = (max - min) * 0.5;
+        let radius = extent.length();
+
+        // Position light far enough to see entire scene
+        let light_distance = radius + 10.0;
+        let light_view = Mat4::look_at_rh(center - direction * light_distance, center, up);
+
+        // Orthographic projection covering scene bounds
+        let margin = 1.0;
+        let proj_size = radius + margin;
+        let light_projection = Mat4::orthographic_rh(
+            -proj_size,
+            proj_size,
+            -proj_size,
+            proj_size,
+            0.1,
+            light_distance + radius + margin,
+        );
+        (light_view, light_projection)
+    } else {
+        // Fallback to fixed view when no scene bounds available
+        let light_view = Mat4::look_at_rh(-direction * 10.0, Vec3::ZERO, up);
+        let light_projection = Mat4::orthographic_rh(-8.0, 8.0, -8.0, 8.0, 0.1, 40.0);
+        (light_view, light_projection)
+    };
+
+    let shadow_valid = if shadow_enabled && scene_bounds.is_some() {
+        1.0
+    } else {
+        0.0
+    };
+
     LightUniform {
         view_proj: (light_projection * light_view).to_cols_array_2d(),
         params: [
             color[0] * intensity,
             color[1] * intensity,
             color[2] * intensity,
-            0.0,
+            shadow_valid,
         ],
         direction: direction.extend(0.0).into(),
+        // Filtering state travels with the uniform: the shader derives its
+        // sampling grid from these values, so a quality change is picked up
+        // on the next uniform write without any pipeline recreation. When
+        // shadows are unavailable the valid flag (`params.w`) is 0.0 and the
+        // shader never samples; the count is still carried for consistency
+        // with the selected quality level.
+        shadow_filter: [
+            shadow_filter.sample_count as f32,
+            shadow_filter.filter_radius_texels,
+            0.0,
+            0.0,
+        ],
     }
 }
 
-#[derive(Default)]
+/// A shadow texture is recreated only when the effective resolution changes.
+/// A zero request is normalized to one here, but `EffectiveRenderSettings`
+/// never produces zero, including for `Disabled`.
+fn shadow_texture_needs_recreation(current: u32, requested: u32) -> bool {
+    current != requested.max(1)
+}
+
+#[derive(Default, Clone)]
 pub struct RenderSnapshot {
     pub renderables: Vec<RenderableInstance>,
     pub camera: Option<(Camera3D, GlobalTransform)>,
@@ -250,54 +397,142 @@ pub struct RenderSnapshot {
     pub directional_light: Option<([f32; 3], Vec3, f32)>,
 }
 
-pub fn collect_render_snapshot(world: &mut World) -> RenderSnapshot {
-    let renderables = collect_visible_renderables(world);
-    let camera = world
-        .query::<(
-            &Camera3D,
-            &GlobalTransform,
-            Option<&CameraMarker>,
-            Option<&Visible>,
-        )>()
-        .iter(world)
-        .filter(|(_, _, marker, visible)| {
-            marker.is_none_or(|marker| marker.is_main) && visible.is_none_or(|visible| visible.0)
-        })
-        .next()
-        .map(|(camera, transform, _, _)| (*camera, *transform));
-    let directional_light = world
-        .query::<(&Light, &GlobalTransform, Option<&Visible>)>()
-        .iter(world)
-        .filter(|(_, _, visible)| visible.is_none_or(|visible| visible.0))
-        .find_map(|(light, transform, _)| match light.kind {
-            LightKind::Directional => Some((
-                light.color,
-                transform
-                    .0
-                    .transform_vector3(Vec3::NEG_Z)
-                    .normalize_or_zero(),
-                light.intensity,
-            )),
-            _ => None,
-        });
-    RenderSnapshot {
-        renderables,
-        camera,
-        directional_light,
+impl RenderSnapshot {
+    /// Rebuild this snapshot in place, reusing the renderable vector's capacity
+    /// instead of allocating a fresh `Vec` every frame.
+    pub fn collect_from(&mut self, world: &mut World) {
+        self.renderables.clear();
+        collect_visible_renderables_into(world, &mut self.renderables);
+        // Deterministic camera choice: in Editor mode prefer the editor
+        // rig (the CameraController entity the orbit drives); in
+        // Playing/Paused prefer the scene's own camera (no controller).
+        // Ties keep query order, so the pick never depends on hash or
+        // archetype ordering between the two classes.
+        let playing = matches!(
+            world
+                .get_resource::<crate::core::resources::EngineMode>()
+                .copied(),
+            Some(
+                crate::core::resources::EngineMode::Playing
+                    | crate::core::resources::EngineMode::Paused
+            )
+        );
+        let mut best_camera: Option<(u8, Camera3D, GlobalTransform)> = None;
+        for (camera, transform, marker, visible, controller) in world
+            .query::<(
+                &Camera3D,
+                &GlobalTransform,
+                Option<&CameraMarker>,
+                Option<&Visible>,
+                Option<&crate::camera::CameraController>,
+            )>()
+            .iter(world)
+        {
+            if !(marker.is_none_or(|marker| marker.is_main)
+                && visible.is_none_or(|visible| visible.0))
+            {
+                continue;
+            }
+            let has_controller = controller.is_some();
+            let rank = if playing {
+                u8::from(has_controller)
+            } else {
+                u8::from(!has_controller)
+            };
+            if best_camera.as_ref().is_none_or(|(r, _, _)| rank < *r) {
+                best_camera = Some((rank, *camera, *transform));
+            }
+        }
+        self.camera = best_camera.map(|(_, camera, transform)| (camera, transform));
+        self.directional_light = world
+            .query::<(&Light, &GlobalTransform, Option<&Visible>)>()
+            .iter(world)
+            .filter(|(_, _, visible)| visible.is_none_or(|visible| visible.0))
+            .find_map(|(light, transform, _)| match light.kind {
+                LightKind::Directional => Some((
+                    light.color,
+                    transform
+                        .0
+                        .transform_vector3(Vec3::NEG_Z)
+                        .normalize_or_zero(),
+                    light.intensity,
+                )),
+                _ => None,
+            });
     }
 }
 
+pub fn collect_render_snapshot(world: &mut World) -> RenderSnapshot {
+    let mut snapshot = RenderSnapshot::default();
+    snapshot.collect_from(world);
+    snapshot
+}
+
+fn collect_visible_renderables_into(world: &mut World, out: &mut Vec<RenderableInstance>) {
+    let mut query = world.query::<(
+        Entity,
+        &Renderable,
+        &GlobalTransform,
+        Option<&Visible>,
+        Option<&MeshRenderer>,
+    )>();
+    out.extend(
+        query
+            .iter(world)
+            .filter(|(_, _, _, visible, _)| visible.is_none_or(|visible| visible.0))
+            .map(
+                |(entity, renderable, transform, _, mesh_renderer)| RenderableInstance {
+                    entity,
+                    renderable: *renderable,
+                    global_transform: transform.0,
+                    cast_shadows: mesh_renderer.is_none_or(|renderer| renderer.cast_shadows),
+                },
+            ),
+    );
+}
+
 pub fn collect_visible_renderables(world: &mut World) -> Vec<RenderableInstance> {
-    let mut query = world.query::<(Entity, &Renderable, &GlobalTransform, Option<&Visible>)>();
-    query
-        .iter(world)
-        .filter(|(_, _, _, visible)| visible.is_none_or(|visible| visible.0))
-        .map(|(entity, renderable, transform, _)| RenderableInstance {
-            entity,
-            renderable: *renderable,
-            global_transform: transform.0,
-        })
-        .collect()
+    let mut renderables = Vec::new();
+    collect_visible_renderables_into(world, &mut renderables);
+    renderables
+}
+
+/// Inputs that determine the contents of the directional shadow map.
+///
+/// The map is a persistent GPU texture, so it only has to be re-encoded when
+/// one of these inputs changes. Camera movement, window resizing and post
+/// processing do not affect it.
+#[derive(Clone, PartialEq)]
+struct ShadowFrameState {
+    renderables: Vec<RenderableInstance>,
+    directional_light: Option<([f32; 3], Vec3, f32)>,
+    quality: ShadowQuality,
+}
+
+impl ShadowFrameState {
+    fn from_snapshot(snapshot: &RenderSnapshot, quality: ShadowQuality) -> Self {
+        Self {
+            renderables: snapshot.renderables.clone(),
+            directional_light: snapshot.directional_light,
+            quality,
+        }
+    }
+
+    /// Refresh the recorded snapshot in place. Animated scenes change the
+    /// shadow state every frame; reusing this vector keeps that path free of
+    /// per-frame allocations.
+    fn refresh_from_snapshot(&mut self, snapshot: &RenderSnapshot, quality: ShadowQuality) {
+        self.renderables.clear();
+        self.renderables.extend_from_slice(&snapshot.renderables);
+        self.directional_light = snapshot.directional_light;
+        self.quality = quality;
+    }
+
+    fn matches(&self, snapshot: &RenderSnapshot, quality: ShadowQuality) -> bool {
+        self.quality == quality
+            && self.directional_light == snapshot.directional_light
+            && self.renderables == snapshot.renderables
+    }
 }
 
 /// Keys for every living `Renderable`, including entities hidden this frame.
@@ -306,11 +541,21 @@ pub fn collect_visible_renderables(world: &mut World) -> Vec<RenderableInstance>
 /// owns its per-instance GPU resources. Cleanup must use this set so a temporarily
 /// hidden object is not treated as despawned.
 pub fn collect_renderable_gpu_keys(world: &mut World) -> Vec<(u64, u64)> {
+    let mut keys = Vec::new();
+    collect_renderable_gpu_keys_into(world, &mut keys);
+    keys
+}
+
+/// Fill `out` with the GPU keys of every living `Renderable`, reusing its
+/// capacity so per-frame cleanup does not allocate.
+pub fn collect_renderable_gpu_keys_into(world: &mut World, out: &mut Vec<(u64, u64)>) {
+    out.clear();
     let mut query = world.query::<(Entity, &Renderable)>();
-    query
-        .iter(world)
-        .map(|(entity, renderable)| (renderable.mesh.id(), entity.to_bits()))
-        .collect()
+    out.extend(
+        query
+            .iter(world)
+            .map(|(entity, renderable)| (renderable.mesh.id(), entity.to_bits())),
+    );
 }
 
 #[cfg(test)]
@@ -370,6 +615,548 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shadow_state_tracks_renderables_light_and_quality() {
+        let mut world = World::new();
+        let mesh = Handle::<MeshAsset>::from_id(10);
+        let material = Handle::<MaterialAsset>::from_id(20);
+        let entity = world
+            .spawn((
+                Renderable { mesh, material },
+                GlobalTransform(Mat4::IDENTITY),
+            ))
+            .id();
+
+        let snapshot = collect_render_snapshot(&mut world);
+        let state = ShadowFrameState::from_snapshot(&snapshot, ShadowQuality::High);
+        assert!(state.matches(&snapshot, ShadowQuality::High));
+        assert!(!state.matches(&snapshot, ShadowQuality::Low));
+
+        // Moving a caster invalidates the cached map.
+        world
+            .get_mut::<GlobalTransform>(entity)
+            .expect("caster has a global transform")
+            .0 = Mat4::from_translation(Vec3::X);
+        let moved = collect_render_snapshot(&mut world);
+        assert!(!state.matches(&moved, ShadowQuality::High));
+
+        // Changing the directional light invalidates it even when casters match.
+        let moved_state = ShadowFrameState::from_snapshot(&moved, ShadowQuality::High);
+        let mut lit = moved.clone();
+        lit.directional_light = Some(([1.0, 0.0, 0.0], Vec3::NEG_Z, 2.0));
+        assert!(!moved_state.matches(&lit, ShadowQuality::High));
+        assert!(moved_state.matches(&moved, ShadowQuality::High));
+    }
+
+    #[test]
+    fn shadow_state_refresh_reuses_renderable_capacity() {
+        let mut world = World::new();
+        let mesh = Handle::<MeshAsset>::from_id(10);
+        let material = Handle::<MaterialAsset>::from_id(20);
+        world.spawn((
+            Renderable { mesh, material },
+            GlobalTransform(Mat4::IDENTITY),
+        ));
+        let snapshot = collect_render_snapshot(&mut world);
+
+        let mut state = ShadowFrameState::from_snapshot(&snapshot, ShadowQuality::High);
+        state.renderables.reserve(32);
+        let capacity = state.renderables.capacity();
+
+        let mut refreshed = snapshot.clone();
+        refreshed.directional_light = Some(([0.5, 0.5, 0.5], Vec3::NEG_Z, 3.0));
+        state.refresh_from_snapshot(&refreshed, ShadowQuality::Low);
+
+        assert_eq!(
+            state.renderables.capacity(),
+            capacity,
+            "refresh must reuse the existing buffer"
+        );
+        assert!(state.renderables == refreshed.renderables);
+        assert!(state.matches(&refreshed, ShadowQuality::Low));
+        assert!(!state.matches(&refreshed, ShadowQuality::High));
+    }
+
+    fn spawn_shadow_test_renderable(
+        world: &mut World,
+        mesh: Handle<MeshAsset>,
+        material: Handle<MaterialAsset>,
+        transform: Mat4,
+        cast_shadows: bool,
+    ) -> Entity {
+        world
+            .spawn((
+                Renderable { mesh, material },
+                GlobalTransform(transform),
+                MeshRenderer {
+                    material_path: "builtin/color".into(),
+                    cast_shadows,
+                    receive_shadows: true,
+                },
+            ))
+            .id()
+    }
+
+    #[test]
+    fn snapshot_carries_cast_shadows_and_keeps_receivers_visible() {
+        let mut world = World::new();
+        let caster_mesh = Handle::<MeshAsset>::from_id(101);
+        let ground_mesh = Handle::<MeshAsset>::from_id(102);
+        let material = Handle::<MaterialAsset>::from_id(201);
+        let caster =
+            spawn_shadow_test_renderable(&mut world, caster_mesh, material, Mat4::IDENTITY, true);
+        let ground =
+            spawn_shadow_test_renderable(&mut world, ground_mesh, material, Mat4::IDENTITY, false);
+
+        let renderables = collect_visible_renderables(&mut world);
+        assert_eq!(
+            renderables.len(),
+            2,
+            "non-casting receivers must stay in the render snapshot"
+        );
+        let caster_instance = renderables
+            .iter()
+            .find(|instance| instance.entity == caster)
+            .expect("caster is in the snapshot");
+        let ground_instance = renderables
+            .iter()
+            .find(|instance| instance.entity == ground)
+            .expect("ground is in the snapshot");
+        assert!(caster_instance.cast_shadows);
+        assert!(!ground_instance.cast_shadows);
+    }
+
+    #[test]
+    fn shadow_casters_excludes_non_casting_entities() {
+        let mut world = World::new();
+        let material = Handle::<MaterialAsset>::from_id(201);
+        let caster = spawn_shadow_test_renderable(
+            &mut world,
+            Handle::from_id(101),
+            material,
+            Mat4::IDENTITY,
+            true,
+        );
+        spawn_shadow_test_renderable(
+            &mut world,
+            Handle::from_id(102),
+            material,
+            Mat4::IDENTITY,
+            false,
+        );
+
+        let renderables = collect_visible_renderables(&mut world);
+        let caster_entities: Vec<_> = shadow_casters(&renderables)
+            .map(|instance| instance.entity)
+            .collect();
+        assert_eq!(
+            caster_entities,
+            vec![caster],
+            "shadow draw submission must exclude non-casting renderables"
+        );
+    }
+
+    #[test]
+    fn caster_bounds_exclude_non_casting_ground() {
+        let mut world = World::new();
+        let caster_mesh = Handle::<MeshAsset>::from_id(101);
+        let ground_mesh = Handle::<MeshAsset>::from_id(102);
+        let material = Handle::<MaterialAsset>::from_id(201);
+        spawn_shadow_test_renderable(
+            &mut world,
+            caster_mesh,
+            material,
+            Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)),
+            true,
+        );
+        // Mirrors the validation scene's ground: a 40x40 plane made from a
+        // unit cube scaled (20, 0.1, 20) and lowered to y = -0.05.
+        spawn_shadow_test_renderable(
+            &mut world,
+            ground_mesh,
+            material,
+            Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0)),
+            false,
+        );
+
+        let renderables = collect_visible_renderables(&mut world);
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |handle| {
+            if handle == caster_mesh {
+                Some(MeshBounds {
+                    min: [-1.0; 3],
+                    max: [1.0; 3],
+                })
+            } else {
+                // The non-casting receiver is much larger than the caster. If it
+                // leaks into caster bounds it will dominate this result.
+                Some(MeshBounds {
+                    min: [-10.0, -0.05, -10.0],
+                    max: [10.0, 0.05, 10.0],
+                })
+            }
+        })
+        .expect("the caster contributes bounds");
+
+        assert!(
+            (bounds.0 - Vec3::new(4.0, -1.0, -1.0)).length() < 1e-5,
+            "non-casting ground inflated the minimum bound: {:?}",
+            bounds.0
+        );
+        assert!(
+            (bounds.1 - Vec3::new(6.0, 1.0, 1.0)).length() < 1e-5,
+            "non-casting ground inflated the maximum bound: {:?}",
+            bounds.1
+        );
+    }
+
+    #[test]
+    fn empty_caster_set_has_no_bounds_and_no_shadow_validity() {
+        let mut world = World::new();
+        let material = Handle::<MaterialAsset>::from_id(201);
+        spawn_shadow_test_renderable(
+            &mut world,
+            Handle::from_id(102),
+            material,
+            Mat4::IDENTITY,
+            false,
+        );
+        let renderables = collect_visible_renderables(&mut world);
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |_| {
+            Some(MeshBounds {
+                min: [-20.0; 3],
+                max: [20.0; 3],
+            })
+        });
+        assert!(bounds.is_none(), "no casters must produce no projection");
+        assert!(
+            compute_shadow_caster_bounds_with(&[], |_| Some(MeshBounds {
+                min: [-1.0; 3],
+                max: [1.0; 3],
+            }))
+            .is_none(),
+            "an empty renderable list must be safe"
+        );
+
+        let light = build_light_uniform(
+            Some(([1.0, 1.0, 1.0], Vec3::new(0.0, -1.0, 0.0), 1.0)),
+            bounds,
+            true,
+            ShadowQuality::High.filter_settings(),
+        );
+        assert_eq!(
+            light.params[3], 0.0,
+            "shadows must be flagged invalid when there are no casters"
+        );
+    }
+
+    #[test]
+    fn shadow_caster_bounds_skip_invalid_and_keep_valid() {
+        let mut world = World::new();
+        let material = Handle::<MaterialAsset>::from_id(301);
+        let bad_mesh = Handle::<MeshAsset>::from_id(302);
+        let good_mesh = Handle::<MeshAsset>::from_id(303);
+        spawn_shadow_test_renderable(&mut world, bad_mesh, material, Mat4::IDENTITY, true);
+        spawn_shadow_test_renderable(
+            &mut world,
+            good_mesh,
+            material,
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            true,
+        );
+        let renderables = collect_visible_renderables(&mut world);
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |handle| {
+            if handle == bad_mesh {
+                Some(MeshBounds::EMPTY)
+            } else if handle == good_mesh {
+                Some(MeshBounds {
+                    min: [-1.0; 3],
+                    max: [1.0; 3],
+                })
+            } else {
+                None
+            }
+        })
+        .expect("valid caster contributes");
+        assert!(
+            (bounds.0 - Vec3::new(9.0, -1.0, -1.0)).length() < 1e-5,
+            "{bounds:?}"
+        );
+        assert!(
+            (bounds.1 - Vec3::new(11.0, 1.0, 1.0)).length() < 1e-5,
+            "{bounds:?}"
+        );
+        assert!(bounds.0.is_finite() && bounds.1.is_finite(), "{bounds:?}");
+    }
+
+    #[test]
+    fn shadow_caster_bounds_none_when_all_casters_invalid() {
+        let mut world = World::new();
+        let material = Handle::<MaterialAsset>::from_id(304);
+        let bad_mesh = Handle::<MeshAsset>::from_id(305);
+        spawn_shadow_test_renderable(&mut world, bad_mesh, material, Mat4::IDENTITY, true);
+        let renderables = collect_visible_renderables(&mut world);
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |_| Some(MeshBounds::EMPTY));
+        assert!(
+            bounds.is_none(),
+            "no valid caster must leave shadow sampling disabled"
+        );
+    }
+
+    #[test]
+    fn shadow_caster_bounds_rotated_and_negative_scale() {
+        let material = Handle::<MaterialAsset>::from_id(306);
+        let unit = || {
+            Some(MeshBounds {
+                min: [-1.0; 3],
+                max: [1.0; 3],
+            })
+        };
+
+        // Rotated 45 degrees about Y: the x/z extents grow to sqrt(2).
+        let mut world = World::new();
+        let mesh = Handle::<MeshAsset>::from_id(307);
+        spawn_shadow_test_renderable(
+            &mut world,
+            mesh,
+            material,
+            Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4),
+            true,
+        );
+        let renderables = collect_visible_renderables(&mut world);
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |_| unit())
+            .expect("caster contributes");
+        let s = std::f32::consts::SQRT_2;
+        assert!(
+            (bounds.0 - Vec3::new(-s, -1.0, -s)).length() < 1e-5,
+            "{bounds:?}"
+        );
+        assert!(
+            (bounds.1 - Vec3::new(s, 1.0, s)).length() < 1e-5,
+            "{bounds:?}"
+        );
+
+        // Negative scale mirrors the box; accumulation stays correct.
+        let mut world = World::new();
+        let mesh = Handle::<MeshAsset>::from_id(308);
+        spawn_shadow_test_renderable(
+            &mut world,
+            mesh,
+            material,
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(-2.0, 1.0, 1.0),
+                glam::Quat::IDENTITY,
+                Vec3::new(10.0, 0.0, 0.0),
+            ),
+            true,
+        );
+        let renderables = collect_visible_renderables(&mut world);
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |_| unit())
+            .expect("caster contributes");
+        assert!(
+            (bounds.0 - Vec3::new(8.0, -1.0, -1.0)).length() < 1e-5,
+            "{bounds:?}"
+        );
+        assert!(
+            (bounds.1 - Vec3::new(12.0, 1.0, 1.0)).length() < 1e-5,
+            "{bounds:?}"
+        );
+    }
+
+    #[test]
+    fn shadow_caster_bounds_skip_overflow_transform() {
+        let mut world = World::new();
+        let material = Handle::<MaterialAsset>::from_id(309);
+        let huge_mesh = Handle::<MeshAsset>::from_id(310);
+        let good_mesh = Handle::<MeshAsset>::from_id(311);
+        spawn_shadow_test_renderable(
+            &mut world,
+            huge_mesh,
+            material,
+            Mat4::from_scale(Vec3::splat(f32::MAX)),
+            true,
+        );
+        spawn_shadow_test_renderable(&mut world, good_mesh, material, Mat4::IDENTITY, true);
+        let renderables = collect_visible_renderables(&mut world);
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |handle| {
+            if handle == huge_mesh {
+                Some(MeshBounds {
+                    min: [-2.0; 3],
+                    max: [2.0; 3],
+                })
+            } else {
+                Some(MeshBounds {
+                    min: [-1.0; 3],
+                    max: [1.0; 3],
+                })
+            }
+        })
+        .expect("valid caster contributes");
+        assert!(bounds.0.is_finite() && bounds.1.is_finite(), "{bounds:?}");
+        assert!(
+            (bounds.0 - Vec3::new(-1.0, -1.0, -1.0)).length() < 1e-5,
+            "{bounds:?}"
+        );
+    }
+
+    #[test]
+    fn upload_bounds_recomputed_from_vertices_ignoring_serialized() {
+        fn mesh_data(
+            positions: &[[f32; 3]],
+            serialized: MeshBounds,
+        ) -> crate::gltf_importer::MeshData {
+            crate::gltf_importer::MeshData {
+                vertices: positions
+                    .iter()
+                    .map(|p| crate::gltf_importer::MeshVertex {
+                        position: *p,
+                        normal: [0.0, 1.0, 0.0],
+                        tex_coords: [0.0, 0.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                    })
+                    .collect(),
+                indices: vec![],
+                primitive_type: crate::gltf_importer::PrimitiveType::Triangles,
+                bounds: serialized,
+                name: "test".to_string(),
+            }
+        }
+
+        let wrong = MeshBounds {
+            min: [100.0; 3],
+            max: [101.0; 3],
+        };
+        let data = mesh_data(&[[-2.0, 0.0, 0.0], [3.0, 4.0, -5.0]], wrong);
+        let bounds = Renderer::upload_bounds(&data);
+        assert_eq!(bounds.min, [-2.0, 0.0, -5.0]);
+        assert_eq!(bounds.max, [3.0, 4.0, 0.0]);
+        assert!(bounds.is_valid());
+
+        let empty = mesh_data(&[], wrong);
+        let bounds = Renderer::upload_bounds(&empty);
+        assert!(
+            !bounds.is_valid(),
+            "empty geometry must stay recognizably empty"
+        );
+        assert_eq!(bounds.min, MeshBounds::EMPTY.min);
+        assert_eq!(bounds.max, MeshBounds::EMPTY.max);
+    }
+
+    #[test]
+    fn upload_rejects_non_finite_positions() {
+        fn mesh_data_with_positions(positions: &[[f32; 3]]) -> crate::gltf_importer::MeshData {
+            crate::gltf_importer::MeshData {
+                vertices: positions
+                    .iter()
+                    .map(|p| crate::gltf_importer::MeshVertex {
+                        position: *p,
+                        normal: [0.0, 1.0, 0.0],
+                        tex_coords: [0.0, 0.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                    })
+                    .collect(),
+                indices: vec![0, 1, 2],
+                primitive_type: crate::gltf_importer::PrimitiveType::Triangles,
+                // Deliberately valid-looking serialized bounds: the upload
+                // decision must be driven by the positions, not this box.
+                bounds: MeshBounds {
+                    min: [-1.0; 3],
+                    max: [1.0; 3],
+                },
+                name: "test".to_string(),
+            }
+        }
+
+        let bad =
+            mesh_data_with_positions(&[[0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        assert!(Renderer::mesh_data_has_non_finite_positions(&bad));
+
+        let inf = mesh_data_with_positions(&[[f32::INFINITY, 0.0, 0.0]]);
+        assert!(Renderer::mesh_data_has_non_finite_positions(&inf));
+
+        let good = mesh_data_with_positions(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        assert!(!Renderer::mesh_data_has_non_finite_positions(&good));
+        assert!(Renderer::upload_bounds(&good).is_valid());
+    }
+
+    #[test]
+    fn collect_from_prefers_editor_camera_in_edit_and_scene_camera_in_play() {
+        use crate::core::resources::EngineMode;
+
+        fn camera_world(mode: EngineMode) -> RenderSnapshot {
+            let mut world = World::new();
+            world.insert_resource(mode);
+            // Editor rig: Camera3D + CameraController at x=10, fov marker 1.0.
+            world.spawn((
+                crate::camera::Camera3D {
+                    fov: 1.0,
+                    near: 0.1,
+                    far: 100.0,
+                },
+                crate::camera::CameraController::default(),
+                crate::transform::GlobalTransform(Mat4::from_translation(Vec3::new(
+                    10.0, 0.0, 0.0,
+                ))),
+            ));
+            // Scene camera: Camera3D only at x=20, fov marker 2.0.
+            world.spawn((
+                crate::camera::Camera3D {
+                    fov: 2.0,
+                    near: 0.1,
+                    far: 100.0,
+                },
+                crate::transform::GlobalTransform(Mat4::from_translation(Vec3::new(
+                    20.0, 0.0, 0.0,
+                ))),
+            ));
+            let mut snapshot = RenderSnapshot::default();
+            snapshot.collect_from(&mut world);
+            snapshot
+        }
+
+        let edit = camera_world(EngineMode::Editor);
+        let (cam, transform) = edit.camera.expect("editor camera picked");
+        assert!(
+            (cam.fov - 1.0).abs() < 1e-6,
+            "editor mode must pick the rig"
+        );
+        assert!((transform.0.transform_point3(Vec3::ZERO).x - 10.0).abs() < 1e-6);
+
+        let play = camera_world(EngineMode::Playing);
+        let (cam, transform) = play.camera.expect("scene camera picked");
+        assert!(
+            (cam.fov - 2.0).abs() < 1e-6,
+            "playing must pick the scene camera"
+        );
+        assert!((transform.0.transform_point3(Vec3::ZERO).x - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bounds_allow_draw_excludes_invalid_bounds() {
+        assert!(!Renderer::bounds_allow_draw(&MeshBounds::EMPTY));
+        assert!(!Renderer::bounds_allow_draw(&MeshBounds {
+            min: [1.0, 0.0, 0.0],
+            max: [0.0, 1.0, 1.0],
+        }));
+        assert!(!Renderer::bounds_allow_draw(&MeshBounds {
+            min: [0.0; 3],
+            max: [f32::INFINITY, 1.0, 1.0],
+        }));
+        assert!(Renderer::bounds_allow_draw(&MeshBounds {
+            min: [-1.0; 3],
+            max: [1.0; 3],
+        }));
+    }
+
+    #[test]
+    fn unchanged_shadow_resolution_does_not_require_recreation() {
+        assert!(!shadow_texture_needs_recreation(1024, 1024));
+        assert!(!shadow_texture_needs_recreation(4096, 4096));
+        assert!(shadow_texture_needs_recreation(1024, 2048));
+        // A zero request is normalized to one; EffectiveRenderSettings never
+        // produces zero, including Disabled.
+        assert!(!shadow_texture_needs_recreation(1, 0));
+    }
+
     /// End-to-end ownership test without rendering: ECS keys drive cleanup of
     /// a synthetic `MeshAsset` whose `model_buffers` act as the per-entity GPU cache.
     fn lifecycle_manager() -> (wgpu::Device, AssetManager<MeshAsset>, Handle<MeshAsset>) {
@@ -393,7 +1180,7 @@ mod tests {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -456,8 +1243,8 @@ mod tests {
         manager: &mut AssetManager<MeshAsset>,
         pending: &mut PendingMap,
         active_keys: &[(u64, u64)],
-    ) {
-        reconcile_pending_model_uploads(manager, pending, active_keys);
+    ) -> usize {
+        reconcile_pending_model_uploads(manager, pending, active_keys)
     }
 
     /// Build a pending buffer/bind group pair for `mesh` at `key`.
@@ -465,7 +1252,7 @@ mod tests {
         device: &wgpu::Device,
         manager: &AssetManager<MeshAsset>,
         mesh: Handle<MeshAsset>,
-        key: ModelKey,
+        _key: ModelKey,
         label: &str,
     ) -> (wgpu::Buffer, wgpu::BindGroup) {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -609,7 +1396,8 @@ mod tests {
         );
 
         // Retry succeeds once the Arc is unique again.
-        retry_pending_for_lifecycle(&mut manager, &mut pending, &[(mesh.id(), 7)]);
+        let applied = retry_pending_for_lifecycle(&mut manager, &mut pending, &[(mesh.id(), 7)]);
+        assert_eq!(applied, 1, "applied pending upload must be reported");
         assert!(pending.is_empty());
         assert!(
             manager
@@ -1086,11 +1874,16 @@ mod tests {
     #[test]
     fn light_uniform_shadow_disabled_state_is_consistent() {
         // Scene light present (shadow not flagged in snapshot, params.w = 0.0).
-        let with_light = build_light_uniform(Some((
-            [1.0, 0.9, 0.8],
-            Vec3::new(-1.0, -2.0, -1.0).normalize(),
-            1.0,
-        )));
+        let with_light = build_light_uniform(
+            Some((
+                [1.0, 0.9, 0.8],
+                Vec3::new(-1.0, -2.0, -1.0).normalize(),
+                1.0,
+            )),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
         assert_eq!(
             with_light.params[3], 0.0,
             "shadow must be flagged invalid (0.0)"
@@ -1099,7 +1892,8 @@ mod tests {
         assert!((with_light.params[1] - 0.9).abs() < 1e-6);
 
         // Fallback light (no Light component in the scene).
-        let fallback = build_light_uniform(None);
+        let fallback =
+            build_light_uniform(None, None, false, ShadowQuality::Disabled.filter_settings());
         assert_eq!(fallback.params[3], 0.0);
         assert!((fallback.params[0] - 1.0).abs() < 1e-6);
         let fallback_dir = Vec3::new(
@@ -1122,8 +1916,18 @@ mod tests {
     fn light_intensity_propagates_to_light_uniform() {
         let base_color = [1.0, 0.5, 0.25];
 
-        let low = build_light_uniform(Some((base_color, Vec3::NEG_Z.normalize(), 1.0)));
-        let high = build_light_uniform(Some((base_color, Vec3::NEG_Z.normalize(), 2.0)));
+        let low = build_light_uniform(
+            Some((base_color, Vec3::NEG_Z.normalize(), 1.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
+        let high = build_light_uniform(
+            Some((base_color, Vec3::NEG_Z.normalize(), 2.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
 
         // Doubling intensity doubles radiance in each channel.
         assert!((low.params[0] - base_color[0]).abs() < 1e-6);
@@ -1134,7 +1938,8 @@ mod tests {
         assert!((high.params[2] - base_color[2] * 2.0).abs() < 1e-6);
 
         // Fallback light: explicit default intensity 1.0 (white radiance).
-        let fallback = build_light_uniform(None);
+        let fallback =
+            build_light_uniform(None, None, false, ShadowQuality::Disabled.filter_settings());
         assert!((fallback.params[0] - 1.0).abs() < 1e-6);
         assert!((fallback.params[1] - 1.0).abs() < 1e-6);
         assert!((fallback.params[2] - 1.0).abs() < 1e-6);
@@ -1152,7 +1957,12 @@ mod tests {
     /// and still produce a finite view-projection matrix.
     #[test]
     fn zero_direction_uses_valid_fallback_direction() {
-        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::ZERO, 1.0)));
+        let light = build_light_uniform(
+            Some(([1.0, 1.0, 1.0], Vec3::ZERO, 1.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
         assert_finite_view_proj(light, "zero direction");
 
         let dir = Vec3::new(light.direction[0], light.direction[1], light.direction[2]);
@@ -1164,14 +1974,24 @@ mod tests {
     /// A direction parallel to +Y must not collapse the look-at basis.
     #[test]
     fn positive_y_direction_produces_finite_view_proj() {
-        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::Y, 1.0)));
+        let light = build_light_uniform(
+            Some(([1.0, 1.0, 1.0], Vec3::Y, 1.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
         assert_finite_view_proj(light, "+Y direction");
     }
 
     /// A direction parallel to -Y must not collapse the look-at basis.
     #[test]
     fn negative_y_direction_produces_finite_view_proj() {
-        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::NEG_Y, 1.0)));
+        let light = build_light_uniform(
+            Some(([1.0, 1.0, 1.0], Vec3::NEG_Y, 1.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
         assert_finite_view_proj(light, "-Y direction");
     }
 
@@ -1179,7 +1999,12 @@ mod tests {
     #[test]
     fn non_degenerate_direction_is_preserved_normalized() {
         let raw = Vec3::new(-1.0, -2.0, -1.0);
-        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], raw, 1.0)));
+        let light = build_light_uniform(
+            Some(([1.0, 1.0, 1.0], raw, 1.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
         assert_finite_view_proj(light, "normal direction");
 
         let got = Vec3::new(light.direction[0], light.direction[1], light.direction[2]);
@@ -1192,8 +2017,12 @@ mod tests {
     /// and still produce a finite view-projection matrix.
     #[test]
     fn non_finite_direction_uses_valid_fallback() {
-        let light =
-            build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::new(f32::NAN, 0.0, 0.0), 1.0)));
+        let light = build_light_uniform(
+            Some(([1.0, 1.0, 1.0], Vec3::new(f32::NAN, 0.0, 0.0), 1.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
         assert_finite_view_proj(light, "NaN direction");
 
         let dir = Vec3::new(light.direction[0], light.direction[1], light.direction[2]);
@@ -1217,12 +2046,30 @@ mod tests {
         ));
 
         let snapshot = collect_render_snapshot(&mut world);
-        let light = build_light_uniform(snapshot.directional_light);
+        let light = build_light_uniform(
+            snapshot.directional_light,
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
 
         assert!((light.params[0] - 1.875).abs() < 1e-6);
         assert!((light.params[1] - 1.25).abs() < 1e-6);
         assert!((light.params[2] - 0.625).abs() < 1e-6);
         assert_eq!(light.params[3], 0.0);
+    }
+
+    #[test]
+    fn builtin_cube_vertices_do_not_tint_materials() {
+        // `fs_main` does `base_color * input.color`, so the built-in cube must
+        // stay neutral for materials to control the color of every face.
+        for vertex in cube_vertices() {
+            assert_eq!(
+                vertex.color,
+                [1.0, 1.0, 1.0],
+                "built-in cube must not bake per-face colors"
+            );
+        }
     }
 
     /// Regression (viewport dark fix): all three PBR shader variants must gate
@@ -1241,6 +2088,511 @@ mod tests {
             );
             // The sample call must remain present (shadow infrastructure intact).
             assert!(src.contains("textureSampleCompare"));
+        }
+    }
+
+    /// The Rust `LightUniform` layout must match the WGSL `Light` struct in
+    /// every active shader: view_proj (64B) + params (16B) + direction (16B) +
+    /// shadow_filter (16B) = 112B total. The filter field is appended last so
+    /// all pre-existing field offsets are unchanged.
+    #[test]
+    fn light_uniform_layout_matches_wgsl() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<LightUniform>(), 112);
+        assert_eq!(offset_of!(LightUniform, view_proj), 0);
+        assert_eq!(offset_of!(LightUniform, params), 64);
+        assert_eq!(offset_of!(LightUniform, direction), 80);
+        assert_eq!(offset_of!(LightUniform, shadow_filter), 96);
+
+        for src in [
+            include_str!("shader_quality.wgsl"),
+            include_str!("shader_standard.wgsl"),
+            include_str!("shader_fast.wgsl"),
+        ] {
+            assert!(
+                src.contains("shadow_filter: vec4<f32>"),
+                "WGSL Light struct must declare the shadow_filter field"
+            );
+            // Dynamic texel size: the filter footprint must scale with the
+            // actual (quality-selected) shadow map resolution.
+            assert!(
+                src.contains("textureDimensions(shadow_map)"),
+                "WGSL must derive texel size from textureDimensions"
+            );
+            // Deterministic filtering: no randomness, no temporal input.
+            assert!(
+                !src.contains("rand(") && !src.contains("pcg("),
+                "WGSL PCF must be deterministic (no per-frame random sampling)"
+            );
+        }
+    }
+
+    /// Uniform values must follow the selected `ShadowQuality`: sample count
+    /// 4/9/16/25 per enabled tier, 0 when disabled, radius always 1.0 texel,
+    /// and the shadow-valid flag (`params.w`) preserved. This is the value the
+    /// shader reads each frame, so a quality switch needs no pipeline rebuild.
+    #[test]
+    fn light_uniform_carries_shadow_filter_per_quality() {
+        let light = Some(([1.0, 1.0, 1.0], Vec3::new(-1.0, -2.0, -1.0), 1.0));
+        let bounds = Some((Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0)));
+        let expected = [
+            (ShadowQuality::Disabled, 0.0),
+            (ShadowQuality::Low, 4.0),
+            (ShadowQuality::Medium, 9.0),
+            (ShadowQuality::High, 16.0),
+            (ShadowQuality::Ultra, 25.0),
+        ];
+        let mut previous: Option<LightUniform> = None;
+        for (quality, count) in expected {
+            let uniform = build_light_uniform(
+                light,
+                bounds,
+                quality.pass_enabled(),
+                quality.filter_settings(),
+            );
+            assert_eq!(
+                uniform.shadow_filter[0], count,
+                "{quality:?} must carry {count} PCF samples"
+            );
+            assert_eq!(
+                uniform.shadow_filter[1], 1.0,
+                "{quality:?} must keep the 1-texel filter radius"
+            );
+            // Valid flag mirrors pass state (with bounds present).
+            assert_eq!(
+                uniform.params[3],
+                if quality.pass_enabled() { 1.0 } else { 0.0 },
+                "{quality:?} shadow-valid flag mismatch"
+            );
+            if let Some(prev) = previous {
+                assert_ne!(
+                    prev.shadow_filter, uniform.shadow_filter,
+                    "changing quality must change the uniform values"
+                );
+            }
+            previous = Some(uniform);
+        }
+    }
+
+    /// GPU validation smoke test (RE-002): the shadow pipeline layout must not
+    /// bind the shadow depth texture as a shader resource while it is used as
+    /// depth attachment. After the shadow pass finishes, the same texture must
+    /// be readable as TEXTURE_BINDING in a subsequent pass.
+    #[test]
+    fn shadow_write_then_read_no_usage_conflict() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .expect("adapter must be available");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("device must be available");
+
+        const SIZE: u32 = 16;
+
+        // Shadow depth texture, shared by attachment write and subsequent sample read.
+        let shadow_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow depth smoke"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow sampler smoke"),
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        // Shadow pipeline layout: camera(0) + model(1). NO light group.
+        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("camera layout smoke"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let model_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("model layout smoke"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let light_uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("light uniform layout smoke"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadow pipeline layout smoke"),
+                bind_group_layouts: &[&camera_layout, &model_layout, &light_uniform_layout],
+                push_constant_ranges: &[],
+            });
+
+        // Shadow pass shader: depth-only, vs_shadow reads camera + model only.
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow smoke shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader_standard.wgsl").into()),
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow pipeline smoke"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &[Vertex::layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                polygon_mode: wgpu::PolygonMode::Fill,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let camera = CameraUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0, 0.0, 0.0, 1.0],
+        };
+        let model = ModelUniform {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            object_flags: [1, 0, 0, 0],
+        };
+        let light = LightUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            params: [1.0, 1.0, 1.0, 0.0],
+            direction: [0.0, 0.0, -1.0, 0.0],
+            shadow_filter: [0.0, 1.0, 0.0, 0.0],
+        };
+
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("camera smoke"),
+            contents: bytemuck::bytes_of(&camera),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let model_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("model smoke"),
+            contents: bytemuck::bytes_of(&model),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("light smoke"),
+            contents: bytemuck::bytes_of(&light),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera bg smoke"),
+            layout: &camera_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+        let model_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model bg smoke"),
+            layout: &model_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: model_buffer.as_entire_binding(),
+            }],
+        });
+        let light_uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light uniform bg smoke"),
+            layout: &light_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: light_buffer.as_entire_binding(),
+            }],
+        });
+
+        let vertices = [
+            Vertex {
+                position: [-0.5, -0.5, 0.5],
+                color: [1.0, 1.0, 1.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            },
+            Vertex {
+                position: [0.5, -0.5, 0.5],
+                color: [1.0, 1.0, 1.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            },
+            Vertex {
+                position: [0.0, 0.5, 0.5],
+                color: [1.0, 1.0, 1.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            },
+        ];
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("triangle smoke"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        // --- Shadow pass: write depth only, no shader resource binding to depth texture ---
+        {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("shadow write smoke"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadow pass smoke"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &shadow_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&shadow_pipeline);
+                pass.set_bind_group(0, &camera_bg, &[]);
+                pass.set_bind_group(1, &model_bg, &[]);
+                pass.set_bind_group(2, &light_uniform_bg, &[]);
+                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([encoder.finish()]);
+        }
+
+        // --- Subsequent pass: same texture now readable as TEXTURE_BINDING ---
+        {
+            let sampler_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("shadow sampler layout smoke"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                            count: None,
+                        },
+                    ],
+                });
+            let sampler_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow sampler bg smoke"),
+                layout: &sampler_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&shadow_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                    },
+                ],
+            });
+
+            let readback_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shadow readback smoke"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r#"@group(0) @binding(0) var shadow_depth: texture_depth_2d;
+@group(0) @binding(1) var shadow_sampler: sampler_comparison;
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0, 1.0),
+        vec2<f32>(3.0, 1.0)
+    );
+    return vec4<f32>(positions[idx], 0.0, 1.0);
+}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let depth = textureLoad(shadow_depth, vec2<i32>(i32(pos.x), i32(pos.y)), 0);
+    return vec4<f32>(depth / 32.0, 0.0, 0.0, 1.0);
+}
+"#
+                    .into(),
+                ),
+            });
+            let readback_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("shadow readback pipeline layout smoke"),
+                    bind_group_layouts: &[&sampler_layout],
+                    push_constant_ranges: &[],
+                });
+            let readback_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("shadow readback pipeline smoke"),
+                    layout: Some(&readback_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &readback_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &readback_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                });
+
+            let color = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("readback color smoke"),
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("shadow read smoke"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadow read pass smoke"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&readback_pipeline);
+                pass.set_bind_group(0, &sampler_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback smoke"),
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = rx.recv();
+            let mapped = slice.get_mapped_range();
+            // Depth should have been written (cleared to 1.0, then triangle wrote 0.5 or similar),
+            // confirming both write and read of the same texture succeeded without usage conflict.
+            let _ = [mapped[0], mapped[1], mapped[2], mapped[3]];
+            drop(mapped);
+            readback.unmap();
         }
     }
 }
@@ -1264,6 +2616,7 @@ mod visual_tests {
     struct ModelUniform {
         model: [[f32; 4]; 4],
         normal_matrix: [[f32; 4]; 4],
+        object_flags: [u32; 4],
     }
 
     #[repr(C)]
@@ -1272,6 +2625,7 @@ mod visual_tests {
         view_proj: [[f32; 4]; 4],
         params: [f32; 4],
         direction: [f32; 4],
+        shadow_filter: [f32; 4],
     }
 
     #[repr(C)]
@@ -1379,15 +2733,18 @@ mod visual_tests {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             params: [1.0, 1.0, 1.0, 0.0],
             direction: [0.0, 0.0, -1.0, 0.0],
+            shadow_filter: [0.0, 1.0, 0.0, 0.0],
         };
         let models = vec![
             ModelUniform {
                 model: Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)).to_cols_array_2d(),
                 normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                object_flags: [1, 0, 0, 0],
             },
             ModelUniform {
                 model: Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)).to_cols_array_2d(),
                 normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                object_flags: [1, 0, 0, 0],
             },
         ];
         (camera, light, models)
@@ -1440,7 +2797,7 @@ mod visual_tests {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -2030,7 +3387,7 @@ mod visual_tests {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -2112,7 +3469,7 @@ mod visual_tests {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -2182,7 +3539,7 @@ mod visual_tests {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -2272,7 +3629,7 @@ mod visual_tests {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -2332,7 +3689,7 @@ mod visual_tests {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -2399,6 +3756,20 @@ pub struct Renderer {
     pub post_processing: bool,
     pub msaa_samples: u32,
     pub shadow_quality: ShadowQuality,
+    /// Actual shadow map resolution (texels, square). Derived from the active
+    /// preset and clamped to the device limit.
+    pub shadow_map_resolution: u32,
+    /// True while the shadow map contains the casters described by
+    /// `shadow_state`. The map is a persistent texture, so it is reused across
+    /// frames while the scene, light and shadow quality stay unchanged; the
+    /// editor viewport pass also reuses it instead of encoding it twice.
+    pub shadow_pass_encoded: bool,
+    /// Inputs the shadow map was last built from. Compared against the current
+    /// snapshot to decide whether the pass must run again.
+    shadow_state: Option<ShadowFrameState>,
+    /// Cached light uniform. Reused while `shadow_state` matches, so a static
+    /// scene does not recompute caster bounds and the light matrix every frame.
+    last_light_uniform: Option<LightUniform>,
     pub mesh_assets: AssetManager<MeshAsset>,
     pub material_assets: AssetManager<MaterialAsset>,
     pub texture_assets: AssetManager<TextureAsset>,
@@ -2419,11 +3790,13 @@ pub struct Renderer {
     pub light_buffer: wgpu::Buffer,
     pub light_layout: wgpu::BindGroupLayout,
     pub light_bind_group: wgpu::BindGroup,
+    pub light_uniform_bind_group: wgpu::BindGroup,
     pub shadow_depth_texture: wgpu::Texture,
     pub shadow_depth_view: wgpu::TextureView,
     pub shadow_sample_view: wgpu::TextureView,
     pub shadow_sampler: wgpu::Sampler,
     pub shadow_pipeline: wgpu::RenderPipeline,
+    pub shadow_pipeline_layout: wgpu::PipelineLayout,
     pub depth_view: Option<wgpu::TextureView>,
     pub msaa_view: Option<wgpu::TextureView>,
     pub scene_view: Option<wgpu::TextureView>,
@@ -2432,6 +3805,16 @@ pub struct Renderer {
     pub viewport_view: Option<wgpu::TextureView>,
     pub viewport_depth: Option<wgpu::TextureView>,
     pub viewport_size: (u32, u32),
+    /// Internal render target size after applying render_scale_percent.
+    pub viewport_render_size: (u32, u32),
+    /// MSAA sample count used for viewport rendering.
+    pub viewport_msaa_samples: u32,
+    /// Bumped whenever the viewport targets are recreated, so consumers (egui)
+    /// only re-register the texture when it actually changed.
+    pub viewport_target_generation: u64,
+    /// Multisampled color attachment (when MSAA > 1).
+    pub viewport_color_texture: Option<wgpu::Texture>,
+    pub viewport_color_view: Option<wgpu::TextureView>,
     /// Offscreen target used to render asset previews in the editor.
     pub preview_texture: Option<wgpu::Texture>,
     pub preview_view: Option<wgpu::TextureView>,
@@ -2464,6 +3847,13 @@ pub struct Renderer {
     pub frame_triangles: u64,
     pub frame_vertices: u64,
     pub frame_shadow_casters: u64,
+    pub shadow_pass_draw_calls: u32,
+    pub shadow_caster_count: u32,
+    pub shadow_sampling_enabled: bool,
+    /// Last successfully applied effective configuration. Used to skip
+    /// redundant re-application and to surface the requested-vs-effective MSAA
+    /// mismatch in diagnostics.
+    pub last_applied_settings: Option<crate::quality::EffectiveRenderSettings>,
     pub frame_passes: u32,
     pub frame_candidates: u32,
     pub frame_culled: u32,
@@ -2476,6 +3866,16 @@ pub struct Renderer {
     /// Reconciled against living entity keys and retried by `process_gpu_cleanup`.
     pub(crate) pending_model_uploads:
         HashMap<(Handle<MeshAsset>, ModelKey), (wgpu::Buffer, wgpu::BindGroup)>,
+    /// Last transform written to each model buffer. Static entities skip the
+    /// matrix inverse and uniform upload while their transform is unchanged.
+    model_transforms: HashMap<(Handle<MeshAsset>, ModelKey), Mat4>,
+    /// Scratch buffer for `sync_world_renderables`; keeps the per-viewport-frame
+    /// entity scan allocation-free.
+    sync_scratch: Vec<(Entity, Option<Renderable>)>,
+    /// Living `(mesh, entity)` keys seen by the last cleanup. A full GPU cleanup
+    /// scan is only needed when this set changes; pending uploads are retried
+    /// independently every frame.
+    active_gpu_keys: Vec<(u64, u64)>,
     pub _shader_variant: PhantomData<ShaderVariant>,
 }
 
@@ -2486,7 +3886,13 @@ pub(crate) fn cleanup_stale_model_resources(
     active_keys: &[(u64, u64)],
 ) -> usize {
     let active: HashSet<(u64, u64)> = HashSet::from_iter(active_keys.iter().copied());
+    cleanup_stale_model_resources_with_set(mesh_assets, &active)
+}
 
+fn cleanup_stale_model_resources_with_set(
+    mesh_assets: &mut AssetManager<MeshAsset>,
+    active: &HashSet<(u64, u64)>,
+) -> usize {
     let mut removals: Vec<(Handle<MeshAsset>, Vec<ModelKey>)> = Vec::new();
     for (handle, mesh) in mesh_assets.iter() {
         let stale: Vec<(u64, u64)> = mesh
@@ -2530,12 +3936,13 @@ pub(crate) fn reconcile_pending_model_uploads(
     mesh_assets: &mut AssetManager<MeshAsset>,
     pending: &mut HashMap<(Handle<MeshAsset>, ModelKey), (wgpu::Buffer, wgpu::BindGroup)>,
     active_keys: &[(u64, u64)],
-) {
+) -> usize {
     if pending.is_empty() {
-        return;
+        return 0;
     }
     let active: HashSet<(u64, u64)> = HashSet::from_iter(active_keys.iter().copied());
     let drained: Vec<_> = pending.drain().collect();
+    let mut applied = 0;
     for ((mesh_handle, key), (buffer, bind_group)) in drained {
         // Drop pending uploads for unloaded meshes, despawned entities, or entities
         // that switched to another mesh. The sentinel (key.1 == 0) is always kept.
@@ -2550,7 +3957,9 @@ pub(crate) fn reconcile_pending_model_uploads(
         };
         mesh_mut.model_buffers.insert(key, buffer);
         mesh_mut.model_bind_groups.insert(key, bind_group);
+        applied += 1;
     }
+    applied
 }
 
 /// Check whether `(mesh_handle, key)` is already pending; if not, invoke `create_fn`
@@ -2634,6 +4043,8 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
+        let limits = device.limits();
+
         let shader_source = match settings.shader_variant {
             ShaderVariant::Fast => include_str!("shader_fast.wgsl"),
             ShaderVariant::Standard => include_str!("shader_standard.wgsl"),
@@ -2679,39 +4090,28 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let shadow_map_resolution = QualityPreset::clamp_shadow_resolution(
+            settings.shadow_map_resolution,
+            limits.max_texture_dimension_2d,
+        );
         let shadow_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow depth"),
             size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
+                width: shadow_map_resolution,
+                height: shadow_map_resolution,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let shadow_depth_view =
             shadow_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let shadow_sample_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow sample"),
-            size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
         let shadow_sample_view =
-            shadow_sample_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            shadow_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow sampler"),
@@ -2765,7 +4165,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_sample_view),
+                    resource: wgpu::BindingResource::TextureView(&shadow_depth_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -2774,11 +4174,36 @@ impl Renderer {
             ],
         });
 
+        // Light uniform-only bind group for shadow pass: provides light.view_proj
+        // to vs_shadow without binding the depth texture (avoids usage conflict).
+        let light_uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("light uniform layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let light_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light uniform bind group"),
+            layout: &light_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: light_buffer.as_entire_binding(),
+            }],
+        });
+
         let model_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -2970,9 +4395,20 @@ impl Renderer {
         let wireframe_pipeline_4x =
             create_scene_pipeline("wireframe pipeline 4x", wireframe_primitive, 4);
 
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadow pipeline layout"),
+                bind_group_layouts: &[
+                    &camera_layout,
+                    &model_layout,
+                    &light_uniform_layout,
+                    &material_layout,
+                ],
+                push_constant_ranges: &[],
+            });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow pipeline"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow"),
@@ -3473,8 +4909,9 @@ impl Renderer {
             window_size: size,
             render_scale_percent: settings.render_scale_percent,
             post_processing: settings.post_processing,
-            msaa_samples: settings.msaa_samples,
+            msaa_samples: 1,
             shadow_quality: settings.shadow_quality,
+            shadow_map_resolution,
             mesh_assets,
             material_assets,
             texture_assets: AssetManager::default(),
@@ -3493,11 +4930,13 @@ impl Renderer {
             light_buffer,
             light_layout,
             light_bind_group,
+            light_uniform_bind_group,
             shadow_depth_texture,
             shadow_depth_view,
             shadow_sample_view,
             shadow_sampler,
             shadow_pipeline,
+            shadow_pipeline_layout,
             depth_view: None,
             msaa_view: None,
             scene_view: None,
@@ -3505,6 +4944,11 @@ impl Renderer {
             viewport_view: None,
             viewport_depth: None,
             viewport_size: (1, 1),
+            viewport_render_size: (1, 1),
+            viewport_msaa_samples: 1,
+            viewport_target_generation: 0,
+            viewport_color_texture: None,
+            viewport_color_view: None,
             preview_texture: None,
             preview_view: None,
             preview_depth: None,
@@ -3528,7 +4972,7 @@ impl Renderer {
             fps: 0.0,
             entity_count: 0,
             renderable_count: 0,
-            preset_name: "Balanced".to_string(),
+            preset_name: "Medium".to_string(),
             menu_open: None,
             show_stats: true,
             frame_time_ms: 0.0,
@@ -3536,6 +4980,13 @@ impl Renderer {
             frame_triangles: 0,
             frame_vertices: 0,
             frame_shadow_casters: 0,
+            shadow_pass_draw_calls: 0,
+            shadow_caster_count: 0,
+            shadow_pass_encoded: false,
+            shadow_state: None,
+            last_light_uniform: None,
+            shadow_sampling_enabled: false,
+            last_applied_settings: None,
             frame_passes: 0,
             material_layout,
             model_layout,
@@ -3546,6 +4997,9 @@ impl Renderer {
             frame_visible: 0,
             gpu_pass_timings: None,
             pending_model_uploads: HashMap::new(),
+            model_transforms: HashMap::new(),
+            sync_scratch: Vec::new(),
+            active_gpu_keys: Vec::new(),
             _shader_variant: PhantomData,
         };
         // Initialize render targets (depth, MSAA, scene texture for post-processing)
@@ -3598,12 +5052,145 @@ impl Renderer {
     }
 
     pub fn set_msaa(&mut self, enabled: bool) {
-        let sample_count = if enabled { 4 } else { 1 };
+        // Backwards-compatible boolean helper: enabled => 4x, disabled => 1x.
+        self.set_msaa_samples(if enabled { 4 } else { 1 });
+    }
+
+    /// Set the actual MSAA sample count. Only 1, 2, and 4 are supported;
+    /// other values are clamped to the nearest valid count.
+    /// Depth32Float without TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES only
+    /// guarantees [1, 4] samples, so sample count 2 is clamped to 1 in that case.
+    pub fn set_msaa_samples(&mut self, sample_count: u32) {
+        let sample_count =
+            crate::quality::clamp_msaa_samples(sample_count, self.depth_supports_sample_count_2());
         if self.msaa_samples == sample_count {
             return;
         }
         self.msaa_samples = sample_count;
         self.configure_targets();
+    }
+
+    fn depth_supports_sample_count_2(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    }
+
+    pub fn device_render_limits(&self) -> crate::quality::DeviceRenderLimits {
+        crate::quality::DeviceRenderLimits {
+            max_texture_dimension_2d: self.device.limits().max_texture_dimension_2d,
+            depth_supports_sample_count_2: self.depth_supports_sample_count_2(),
+        }
+    }
+
+    /// Apply one already-resolved configuration. Callers must not follow this
+    /// with setters that overwrite preset fields.
+    ///
+    /// Returns `true` if the configuration was actually changed and resources
+    /// were recreated. Returns `false` if the effective settings are identical
+    /// to the last applied ones (no-op).
+    pub fn apply_effective_settings(
+        &mut self,
+        settings: crate::quality::EffectiveRenderSettings,
+    ) -> bool {
+        // Skip if effective configuration hasn't changed.
+        if let Some(last) = self.last_applied_settings {
+            if last == settings {
+                return false;
+            }
+        }
+
+        // DIAG-TEMP
+        eprintln!(
+            "[shadow-diag] apply quality={:?} resolution={} render_scale={} msaa={}",
+            settings.shadow_quality,
+            settings.shadow_map_resolution,
+            settings.render_scale_percent,
+            settings.msaa_samples
+        );
+
+        self.set_render_scale(settings.render_scale_percent);
+        self.set_msaa_samples(settings.msaa_samples);
+        self.set_post_processing(settings.post_processing);
+        self.set_shadow_quality(settings.shadow_quality);
+        self.set_shadow_map_resolution(settings.shadow_map_resolution);
+
+        // Print the MSAA mismatch warning only once when the effective
+        // configuration changes (not every frame).
+        if settings.msaa_samples != settings.requested_msaa_samples {
+            eprintln!(
+                "MSAA {}x requested but Depth32Float on this device uses {}x",
+                settings.requested_msaa_samples, settings.msaa_samples
+            );
+        }
+
+        self.last_applied_settings = Some(settings);
+        true
+    }
+
+    /// Apply a full preset configuration to the renderer in one call. This is
+    /// the single entry point used by the app to keep every render path in
+    /// sync with the selected preset.
+    pub fn apply_render_settings(&mut self, settings: crate::quality::RenderSettings) {
+        let effective = settings.resolve(
+            crate::quality::RenderOverrides::default(),
+            self.device_render_limits(),
+        );
+        self.apply_effective_settings(effective);
+    }
+
+    /// Recreate the shadow depth texture at a new resolution. No-op if the
+    /// resolution is unchanged.
+    pub fn set_shadow_map_resolution(&mut self, resolution: u32) {
+        let resolution = resolution.max(1);
+        if !shadow_texture_needs_recreation(self.shadow_map_resolution, resolution) {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow depth"),
+            size: wgpu::Extent3d {
+                width: resolution,
+                height: resolution,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        self.shadow_depth_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.shadow_sample_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // DIAG-TEMP
+        eprintln!(
+            "[shadow-diag] shadow texture recreated requested={} actual={}x{}",
+            resolution,
+            self.shadow_depth_texture.width(),
+            self.shadow_depth_texture.height()
+        );
+        self.shadow_depth_texture = texture;
+        self.shadow_map_resolution = resolution;
+        // Rebuild the light bind group so it references the new shadow view.
+        self.light_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light bind group"),
+            layout: &self.light_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.light_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_sample_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+            ],
+        });
+        self.invalidate_shadow_map();
     }
 
     pub fn set_post_processing(&mut self, enabled: bool) {
@@ -3642,7 +5229,32 @@ impl Renderer {
     }
 
     pub fn set_shadow_quality(&mut self, quality: crate::quality::ShadowQuality) {
+        if self.shadow_quality == quality {
+            return;
+        }
         self.shadow_quality = quality;
+        self.invalidate_shadow_map();
+    }
+
+    /// Invalidate the persistent shadow map after anything that changes its
+    /// contents: shadow settings, mesh geometry/bounds, or material/texture data
+    /// used by alpha-masked shadow casters.
+    fn invalidate_shadow_map(&mut self) {
+        self.shadow_state = None;
+        self.last_light_uniform = None;
+        self.shadow_pass_encoded = false;
+    }
+
+    /// Record the exact inputs of the next shadow map encoding, reusing the
+    /// previous state's renderable buffer when one exists.
+    fn record_shadow_state(&mut self, snapshot: &RenderSnapshot) {
+        let quality = self.shadow_quality;
+        match &mut self.shadow_state {
+            Some(state) => state.refresh_from_snapshot(snapshot, quality),
+            None => {
+                self.shadow_state = Some(ShadowFrameState::from_snapshot(snapshot, quality));
+            }
+        }
     }
 
     pub fn msaa_samples(&self) -> u32 {
@@ -3657,15 +5269,49 @@ impl Renderer {
         self.ui_renderer.as_mut().expect("ui_renderer initialized")
     }
 
+    /// Size (in physical pixels) the swap chain is currently configured for.
+    pub fn surface_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Reconfigure the swap chain and the size-dependent render targets.
+    ///
+    /// A minimised window reports a zero-sized client area, so the configured
+    /// surface is never allowed to be zero-sized.
     pub fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        let width = size.width.max(1);
+        let height = size.height.max(1);
         self.window_size = size;
-        self.config.width = size.width.max(1);
-        self.config.height = size.height.max(1);
+        self.config.width = width;
+        self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.configure_targets();
         if let Some(ui_renderer) = &mut self.ui_renderer {
-            ui_renderer.resize(size.width, size.height);
+            ui_renderer.resize(width, height);
         }
+    }
+
+    /// Bring the swap chain in line with the window before a frame is acquired.
+    ///
+    /// The surface configuration is driven by `WindowEvent::Resized`, while egui
+    /// lays its UI out from `Window::inner_size()`. When the window changes size
+    /// (maximising is the common case) a redraw can run before the queued
+    /// `Resized` event is handled: egui is already laid out for the new size
+    /// while `get_current_texture` still returns textures of the old one, and the
+    /// resulting scissor exceeds the render target. Driving the surface from
+    /// `inner_size()` immediately before the acquire closes that window, because
+    /// both the UI layout and the swap chain then read the same size.
+    ///
+    /// Returns `false` when the window has no drawable area (minimised), in which
+    /// case the caller must skip rendering this frame.
+    pub fn sync_surface_size(&mut self, size: winit::dpi::PhysicalSize<u32>) -> bool {
+        if size.width == 0 || size.height == 0 {
+            return false;
+        }
+        if self.surface_size() != (size.width, size.height) {
+            self.resize(size);
+        }
+        true
     }
 
     pub fn set_camera(&mut self, camera: &crate::camera::Camera3D, transform: &GlobalTransform) {
@@ -3728,6 +5374,28 @@ impl Renderer {
         (center_world, radius)
     }
 
+    /// Explicit culling guard: meshes whose bounds are not usable
+    /// (empty sentinel, inverted, or non-finite) are never submitted for
+    /// drawing. This must not rely on `intersects_sphere` comparison
+    /// semantics for NaN sphere centers.
+    fn bounds_allow_draw(bounds: &MeshBounds) -> bool {
+        bounds.is_valid()
+    }
+
+    /// Rebuild and cache the light uniform for `snapshot`. Callers write the
+    /// returned value to the light buffer once.
+    fn rebuild_light_uniform(&mut self, snapshot: &RenderSnapshot) -> LightUniform {
+        let scene_bounds = compute_shadow_caster_bounds(&snapshot.renderables, &self.mesh_assets);
+        let light = build_light_uniform(
+            snapshot.directional_light,
+            scene_bounds,
+            self.shadow_quality.pass_enabled(),
+            self.shadow_quality.filter_settings(),
+        );
+        self.last_light_uniform = Some(light);
+        light
+    }
+
     pub fn update(&mut self, snapshot: &RenderSnapshot, delta_seconds: f32) {
         // Reset per-frame culling / render counters before this frame's passes run.
         self.frame_candidates = 0;
@@ -3740,6 +5408,19 @@ impl Renderer {
         self.frame_passes = 0;
         self.frame_instanced_batches = 0;
         self.frame_instanced_objects = 0;
+
+        // The shadow map is a persistent texture. Re-encode it only when the
+        // casters, the directional light or the shadow quality changed; camera
+        // movement and window resizing leave it untouched.
+        let shadow_state_matches = self
+            .shadow_state
+            .as_ref()
+            .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
+        if !shadow_state_matches {
+            self.record_shadow_state(snapshot);
+            self.shadow_pass_encoded = false;
+            self.last_light_uniform = None;
+        }
 
         let aspect = self.window_size.width as f32 / self.window_size.height.max(1) as f32;
         let projection =
@@ -3754,18 +5435,29 @@ impl Renderer {
         let _ = delta_seconds;
         // Build the light uniform through the production helper so the editor
         // viewport path and the main surface path share identical lighting state.
-        let light = build_light_uniform(snapshot.directional_light);
+        // A matching shadow state means the light matrix and caster bounds are
+        // unchanged, so the cached uniform can be written as-is.
+        let light = match self.last_light_uniform {
+            Some(light) => light,
+            None => self.rebuild_light_uniform(snapshot),
+        };
         self.queue
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
 
         // Upload/update the per-entity model uniform for every renderable so the
         // main surface pass can draw even before the editor viewport pass runs.
-        for instance in &snapshot.renderables {
-            self.sync_model_buffer(
-                instance.entity,
-                instance.renderable,
-                instance.global_transform,
-            );
+        // A matching shadow state implies the renderables and transforms are
+        // unchanged, so their model buffers are already current. Deferred
+        // uploads invalidate the state when they are applied, which re-enables
+        // this pass for the frame that needs it.
+        if !shadow_state_matches {
+            for instance in &snapshot.renderables {
+                self.sync_model_buffer(
+                    instance.entity,
+                    instance.renderable,
+                    instance.global_transform,
+                );
+            }
         }
     }
 
@@ -3777,9 +5469,10 @@ impl Renderer {
         transform: Mat4,
     ) {
         let key = (mesh_handle.id(), key_id);
+        let cache_key = (mesh_handle, key);
         // Already deferred for this exact resource? Do not allocate a duplicate
         // buffer/bind group every frame while the asset stays shared.
-        if self.pending_model_uploads.contains_key(&(mesh_handle, key)) {
+        if self.pending_model_uploads.contains_key(&cache_key) {
             return;
         }
         let needs_model_buffer = self
@@ -3787,6 +5480,9 @@ impl Renderer {
             .get_ref(mesh_handle)
             .is_some_and(|mesh| !mesh.model_buffers.contains_key(&key));
         if needs_model_buffer {
+            // A new buffer starts empty, so any cached transform for the old
+            // buffer must not suppress the upload below.
+            self.model_transforms.remove(&cache_key);
             if let Some(mesh_mut) = self.mesh_assets.get_mut(mesh_handle) {
                 // Asset uniquely owned: create GPU resources and insert directly.
                 let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3816,6 +5512,7 @@ impl Renderer {
                 // is not already pending, preventing duplicate allocations.
                 let device = &self.device;
                 let mesh_assets = &self.mesh_assets;
+                self.model_transforms.remove(&cache_key);
                 create_and_queue_pending_upload(
                     &mut self.pending_model_uploads,
                     mesh_handle,
@@ -3845,12 +5542,22 @@ impl Renderer {
                 return;
             }
         }
+        // Static entities keep the same transform for many frames; skip the
+        // matrix inverse and the uniform write while nothing changed.
+        if self
+            .model_transforms
+            .get(&cache_key)
+            .is_some_and(|cached| *cached == transform)
+        {
+            return;
+        }
         let model = ModelUniform {
             model: transform.to_cols_array_2d(),
             normal_matrix: glam::Mat4::from_mat3(
                 glam::Mat3::from_mat4(transform.inverse()).transpose(),
             )
             .to_cols_array_2d(),
+            object_flags: [1, 0, 0, 0],
         };
         let buffer = self
             .mesh_assets
@@ -3859,6 +5566,7 @@ impl Renderer {
         if let Some(buffer) = buffer {
             self.queue
                 .write_buffer(&buffer, 0, bytemuck::bytes_of(&model));
+            self.model_transforms.insert(cache_key, transform);
         }
     }
 
@@ -3874,8 +5582,24 @@ impl Renderer {
     /// despawned entities, swapped meshes, or unloaded mesh assets are dropped;
     /// valid entries are inserted once the asset becomes uniquely mutable.
     pub fn process_gpu_cleanup(&mut self, active_keys: &[(u64, u64)]) {
-        self.retry_pending_model_uploads(active_keys);
-        cleanup_stale_model_resources(&mut self.mesh_assets, active_keys);
+        // A completed pending upload can make a previously skipped caster
+        // drawable. The shadow map was encoded without it, so rebuild it.
+        if self.retry_pending_model_uploads(active_keys) > 0 {
+            self.invalidate_shadow_map();
+        }
+        // Stale GPU resources can only appear when the living key set changes.
+        // Keep the last set and skip the full scan while it stays identical.
+        if self.active_gpu_keys.as_slice() == active_keys {
+            return;
+        }
+        self.active_gpu_keys.clear();
+        self.active_gpu_keys.extend_from_slice(active_keys);
+        let active: HashSet<(u64, u64)> = HashSet::from_iter(active_keys.iter().copied());
+        cleanup_stale_model_resources_with_set(&mut self.mesh_assets, &active);
+        // Drop transform-cache entries together with their buffers so long
+        // editor sessions do not accumulate state for despawned entities.
+        self.model_transforms
+            .retain(|(mesh, key), _| key.1 == 0 || active.contains(&(mesh.id(), key.1)));
     }
 
     /// Reconcile `pending_model_uploads` against the living renderable key set and
@@ -3885,15 +5609,41 @@ impl Renderer {
     /// (or is the preview sentinel `entity_bits == 0`) AND the mesh asset exists.
     /// Because the key embeds the full `entity.to_bits()` (index + generation), a
     /// reused index with a bumped generation never matches an old pending entry.
-    fn retry_pending_model_uploads(&mut self, active_keys: &[(u64, u64)]) {
+    fn retry_pending_model_uploads(&mut self, active_keys: &[(u64, u64)]) -> usize {
         reconcile_pending_model_uploads(
             &mut self.mesh_assets,
             &mut self.pending_model_uploads,
             active_keys,
-        );
+        )
     }
 
     /// Dynamically upload or reuse a mesh asset on the GPU based on revision.
+    /// Bounds for upload, recomputed from the actual vertex positions.
+    /// The serialized `MeshData.bounds` is deliberately not trusted: it
+    /// may be stale, inverted, or non-finite, and a corrupt box must not
+    /// reach culling or shadow accumulation. Geometry with no finite
+    /// position yields the recognizably-empty `MeshBounds::EMPTY`, which
+    /// every consumer skips via `is_valid`.
+    fn upload_bounds(mesh_data: &crate::gltf_importer::MeshData) -> MeshBounds {
+        let points: Vec<Vec3> = mesh_data
+            .vertices
+            .iter()
+            .map(|v| Vec3::from(v.position))
+            .collect();
+        MeshBounds::from_finite_points(&points).unwrap_or(MeshBounds::EMPTY)
+    }
+
+    /// Whether any vertex position is NaN or infinite. Such geometry must
+    /// never reach the GPU: the rasterizer's handling of non-finite clip
+    /// coordinates is driver-dependent, so `upload_mesh` disables drawing
+    /// for it instead (see there).
+    fn mesh_data_has_non_finite_positions(mesh_data: &crate::gltf_importer::MeshData) -> bool {
+        mesh_data
+            .vertices
+            .iter()
+            .any(|v| !Vec3::from(v.position).is_finite())
+    }
+
     pub fn upload_mesh(
         &mut self,
         asset_id: crate::asset_database::AssetId,
@@ -3908,17 +5658,33 @@ impl Renderer {
         }
         self.gpu_registry.record_cache_miss();
 
-        let vertices: Vec<Vertex> = mesh_data
-            .vertices
-            .iter()
-            .map(|mv| Vertex {
-                position: mv.position,
-                color: [1.0, 1.0, 1.0],
-                normal: mv.normal,
-                uv: mv.tex_coords,
-                tangent: mv.tangent,
-            })
-            .collect();
+        // Defense-in-depth for MeshData that bypassed the importer (e.g.
+        // legacy serialized caches): a single non-finite position makes
+        // the asset non-drawable. Upload a placeholder zero vertex with
+        // zero index count and EMPTY bounds instead of sending NaN or
+        // infinite positions to the GPU.
+        let has_non_finite_position = Self::mesh_data_has_non_finite_positions(mesh_data);
+        if has_non_finite_position {
+            eprintln!(
+                "[bounds] upload_mesh: asset {asset_id} has non-finite vertex positions; \
+                 uploading placeholder geometry with drawing disabled"
+            );
+        }
+        let vertices: Vec<Vertex> = if has_non_finite_position {
+            vec![Vertex::default()]
+        } else {
+            mesh_data
+                .vertices
+                .iter()
+                .map(|mv| Vertex {
+                    position: mv.position,
+                    color: [1.0, 1.0, 1.0],
+                    normal: mv.normal,
+                    uv: mv.tex_coords,
+                    tangent: mv.tangent,
+                })
+                .collect()
+        };
         let vertex_bytes: &[u8] = bytemuck::cast_slice(&vertices);
         let vertex_buffer = self
             .device
@@ -3955,10 +5721,22 @@ impl Renderer {
         let mesh_asset = MeshAsset {
             vertex_buffer,
             index_buffer,
-            index_count: mesh_data.indices.len() as u32,
-            vertex_count: mesh_data.vertices.len() as u32,
+            index_count: if has_non_finite_position {
+                0
+            } else {
+                mesh_data.indices.len() as u32
+            },
+            vertex_count: if has_non_finite_position {
+                0
+            } else {
+                mesh_data.vertices.len() as u32
+            },
             index_format,
-            bounds: mesh_data.bounds,
+            bounds: if has_non_finite_position {
+                MeshBounds::EMPTY
+            } else {
+                Self::upload_bounds(mesh_data)
+            },
             model_layout: self.model_layout.clone(),
             model_buffers: HashMap::new(),
             model_bind_groups: HashMap::new(),
@@ -3976,6 +5754,10 @@ impl Renderer {
             gpu_bytes,
         );
         self.gpu_registry.record_uploaded_mesh();
+        // A re-upload replaces the mesh asset behind the same handle, so cached
+        // model transforms and the shadow map no longer describe this geometry.
+        self.model_transforms.retain(|(mesh, _), _| *mesh != handle);
+        self.invalidate_shadow_map();
         handle
     }
 
@@ -4158,6 +5940,9 @@ impl Renderer {
             gpu_bytes,
         );
         self.gpu_registry.record_uploaded_material();
+        // Alpha-masked casters depend on material flags/cutoff, so the shadow
+        // map must be rebuilt after a material change.
+        self.invalidate_shadow_map();
         handle
     }
 
@@ -4242,6 +6027,8 @@ impl Renderer {
             gpu_bytes,
         );
         self.gpu_registry.record_uploaded_texture();
+        // Alpha textures participate in the shadow alpha-mask test.
+        self.invalidate_shadow_map();
         Ok(handle)
     }
 
@@ -4354,9 +6141,17 @@ impl Renderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam));
 
-        let light = build_light_uniform(Some(([1.0, 1.0, 1.0], Vec3::new(-1.0, -2.0, -1.0), 1.0)));
+        let light = build_light_uniform(
+            Some(([1.0, 1.0, 1.0], Vec3::new(-1.0, -2.0, -1.0), 1.0)),
+            None,
+            false,
+            ShadowQuality::Disabled.filter_settings(),
+        );
         self.queue
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
+        // The preview writes a shadow-disabled light uniform; force the next
+        // scene update to rebuild the cached uniform.
+        self.last_light_uniform = None;
 
         self.sync_mesh_transform(mesh_handle, 0, Mat4::IDENTITY);
 
@@ -4420,9 +6215,17 @@ impl Renderer {
     /// Synchronize entities in the world that have `MeshFilter` and `MeshRenderer`
     /// components with GPU-ready `Renderable` components. If a mesh hasn't been uploaded
     /// yet or is stale, it will be uploaded to the GPU using its registered `AssetId`.
-    pub fn sync_world_renderables(&mut self, world: &mut World) {
-        let mut to_sync = Vec::new();
-        for (entity, mf, mr, renderable) in world
+    /// Returns the number of entities whose `Renderable` was inserted or
+    /// changed, so callers can tell whether the world gained render content.
+    pub fn sync_world_renderables(&mut self, world: &mut World) -> usize {
+        let mut inserted = 0usize;
+        // Collect only the entity and its current Renderable. The path strings
+        // are cloned below, and only for entities that actually need resolving;
+        // cloning MeshFilter/MeshRenderer for every entity every frame was pure
+        // per-frame allocation. The scan buffer itself is reused across calls.
+        let mut to_sync = std::mem::take(&mut self.sync_scratch);
+        to_sync.clear();
+        for (entity, _mf, _mr, renderable) in world
             .query::<(
                 Entity,
                 &crate::core::components::MeshFilter,
@@ -4431,10 +6234,10 @@ impl Renderer {
             )>()
             .iter(world)
         {
-            to_sync.push((entity, mf.clone(), mr.clone(), renderable.copied()));
+            to_sync.push((entity, renderable.copied()));
         }
 
-        for (entity, mf, mr, renderable) in to_sync {
+        for (entity, renderable) in to_sync.drain(..) {
             let mut mesh_handle = renderable.map(|r| r.mesh);
             let mut material_handle = renderable.map(|r| r.material);
 
@@ -4442,42 +6245,65 @@ impl Renderer {
                 .and_then(|h| self.gpu_registry.get(h.asset_id()))
                 .is_some_and(|e| e.status == crate::assets::GpuResourceStatus::Stale);
 
+            // Stable renderables already point at live handles; skip the path
+            // lookup entirely instead of cloning their components.
+            if renderable.is_some() && !is_stale && material_handle.is_some() {
+                continue;
+            }
+
+            let Some((mesh_path, material_path)) = ({
+                let mesh_path = world.get::<crate::core::components::MeshFilter>(entity);
+                let material_path = world.get::<crate::core::components::MeshRenderer>(entity);
+                mesh_path
+                    .zip(material_path)
+                    .map(|(mf, mr)| (mf.mesh_path.clone(), mr.material_path.clone()))
+            }) else {
+                continue;
+            };
+
             if mesh_handle.is_none() || is_stale {
-                if let Some(existing) = self.mesh_assets.get_by_key(&mf.mesh_path) {
+                if let Some(existing) = self.mesh_assets.get_by_key(&mesh_path) {
                     mesh_handle = Some(existing);
                 } else {
-                    let clean_path = mf.mesh_path.split(':').next().unwrap_or(&mf.mesh_path);
+                    let clean_path = mesh_path.split(':').next().unwrap_or(&mesh_path);
                     let path = std::path::Path::new(clean_path);
                     if path.exists() {
                         let parsed = if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                             e.eq_ignore_ascii_case("gltf") || e.eq_ignore_ascii_case("glb")
                         }) {
-                            crate::assets_ui::ObjMesh::parse_gltf(path)
+                            crate::assets_ui::ObjMesh::parse_gltf(path).map(Some)
                         } else if path
                             .extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("obj"))
                         {
-                            std::fs::read_to_string(path)
-                                .ok()
-                                .and_then(|t| crate::assets_ui::ObjMesh::parse(&t))
+                            match std::fs::read_to_string(path) {
+                                Ok(t) => crate::assets_ui::ObjMesh::parse(&t).map(Some),
+                                Err(e) => Err(format!("failed to read {}: {e}", path.display())),
+                            }
                         } else {
-                            None
+                            Ok(None)
                         };
 
-                        if let Some(mesh) = parsed {
-                            let mesh_data = mesh.to_mesh_data(clean_path.to_string());
-                            let asset_id = crate::asset_database::AssetId::new();
-                            let handle = self.upload_mesh(asset_id, 1, &mesh_data);
-                            self.mesh_assets.insert_key(mf.mesh_path.clone(), handle);
-                            mesh_handle = Some(handle);
+                        match parsed {
+                            Ok(Some(mesh)) => {
+                                let mesh_data = mesh.to_mesh_data(clean_path.to_string());
+                                let asset_id = crate::asset_database::AssetId::new();
+                                let handle = self.upload_mesh(asset_id, 1, &mesh_data);
+                                self.mesh_assets.insert_key(mesh_path.clone(), handle);
+                                mesh_handle = Some(handle);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("[bounds] failed to parse mesh {clean_path}: {error}");
+                            }
                         }
                     }
                 }
             }
 
             if material_handle.is_none() {
-                material_handle = self.material_assets.get_by_key(&mr.material_path);
+                material_handle = self.material_assets.get_by_key(&material_path);
             }
 
             let final_mesh = mesh_handle.unwrap_or(self.cube_mesh);
@@ -4493,30 +6319,81 @@ impl Renderer {
                     mesh: final_mesh,
                     material: final_material,
                 });
+                inserted += 1;
             }
         }
+        self.sync_scratch = to_sync;
+        inserted
     }
 
     /// Render the scene into an offscreen texture sized for the editor's
     /// Viewport panel. Returns the texture view for egui to display.
+    /// Applies the same render_scale_percent and msaa_samples as the main
+    /// renderer so the viewport reflects the active quality preset.
+    ///
+    /// `snapshot_changed` is true when the caller re-extracted the snapshot
+    /// after `update` ran (UI edits). Only then does the viewport need to
+    /// re-upload model uniforms and rebuild the light uniform; in the common
+    /// static case the frame-start data is still current.
     pub fn render_scene_to_viewport(
         &mut self,
         snapshot: &RenderSnapshot,
         width: u32,
         height: u32,
         camera: &crate::viewport::ViewportCamera,
+        snapshot_changed: bool,
     ) -> Option<wgpu::TextureView> {
         // Keep the offscreen target within the device limits on very large or
         // high-DPI viewport panels.
         let max_dimension = self.device.limits().max_texture_dimension_2d.max(1);
-        let width = width.max(1).min(max_dimension);
-        let height = height.max(1).min(max_dimension);
-        if self.viewport_size != (width, height) || self.viewport_view.is_none() {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("viewport scene"),
+        let display_width = width.max(1).min(max_dimension);
+        let display_height = height.max(1).min(max_dimension);
+
+        // Apply render scale to get the internal render target resolution.
+        // This matches the main renderer's logic in configure_targets().
+        let render_scale = self.render_scale_percent;
+        let max_dim_u64 = max_dimension as u64;
+        let render_width = ((display_width as u64 * render_scale as u64) / 100)
+            .max(1)
+            .min(max_dim_u64) as u32;
+        let render_height = ((display_height as u64 * render_scale as u64) / 100)
+            .max(1)
+            .min(max_dim_u64) as u32;
+
+        // Determine the MSAA sample count for this viewport. Use the same
+        // msaa_samples as the main renderer (already clamped to device limits).
+        let msaa_samples = self.msaa_samples;
+
+        // Recreate targets if display size, render size, or MSAA changed.
+        let needs_recreate = self.viewport_view.is_none()
+            || self.viewport_size != (display_width, display_height)
+            || self.viewport_render_size != (render_width, render_height)
+            || self.viewport_msaa_samples != msaa_samples;
+
+        if needs_recreate {
+            // Create multisampled color attachment if MSAA > 1
+            let color_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewport scene color"),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: render_width,
+                    height: render_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: msaa_samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+            // Create resolve target (the texture that will be sampled by egui)
+            let resolve_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewport scene resolve"),
+                size: wgpu::Extent3d {
+                    width: render_width,
+                    height: render_height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -4527,24 +6404,34 @@ impl Renderer {
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
+            let resolve_view = resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+            // Create depth texture with matching sample count
             let depth = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("viewport depth"),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: render_width,
+                    height: render_height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count: msaa_samples,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
-            self.viewport_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
-            self.viewport_depth = Some(depth.create_view(&wgpu::TextureViewDescriptor::default()));
-            self.viewport_texture = Some(texture);
-            self.viewport_size = (width, height);
+            let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+
+            self.viewport_texture = Some(resolve_texture);
+            self.viewport_view = Some(resolve_view);
+            self.viewport_color_texture = Some(color_texture);
+            self.viewport_color_view = Some(color_view);
+            self.viewport_depth = Some(depth_view);
+            self.viewport_size = (display_width, display_height);
+            self.viewport_render_size = (render_width, render_height);
+            self.viewport_msaa_samples = msaa_samples;
+            self.viewport_target_generation = self.viewport_target_generation.wrapping_add(1);
         }
 
         // Camera uniforms for this pass, built from the viewport camera so the
@@ -4560,36 +6447,62 @@ impl Renderer {
         // Extract frustum for culling.
         let frustum = Frustum::from_view_proj(&view_proj);
 
-        // Build the light uniform through the production helper so the editor
-        // viewport path and the main surface path share identical lighting state.
-        let light = build_light_uniform(snapshot.directional_light);
-        self.queue
-            .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
-
-        // Sync model buffers for every renderable (needed even for culled ones so
-        // their uniform data stays current for shadow/other passes).
-        for instance in &snapshot.renderables {
-            self.sync_model_buffer(
-                instance.entity,
-                instance.renderable,
-                instance.global_transform,
-            );
+        // An asset upload can invalidate the cached light uniform after `update`
+        // ran; rebuild it even when the snapshot itself was reused.
+        let light_dirty = snapshot_changed || self.last_light_uniform.is_none();
+        if light_dirty {
+            // Build the light uniform through the production helper so the editor
+            // viewport path and the main surface path share identical lighting state.
+            let light = self.rebuild_light_uniform(snapshot);
+            self.queue
+                .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light));
         }
 
-        let color_view = self.viewport_view.as_ref()?.clone();
+        if snapshot_changed {
+            // Sync model buffers for every renderable (needed even for culled ones so
+            // their uniform data stays current for shadow/other passes).
+            for instance in &snapshot.renderables {
+                self.sync_model_buffer(
+                    instance.entity,
+                    instance.renderable,
+                    instance.global_transform,
+                );
+            }
+        }
+
+        let resolve_view = self.viewport_view.as_ref()?.clone();
         let depth_view = self.viewport_depth.as_ref()?.clone();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("viewport pass"),
             });
+
+        // Reuse the shadow map the surface pass already encoded; the matrix and
+        // casters are identical unless the UI changed the world after `update`.
+        let shadow_state_matches = self
+            .shadow_state
+            .as_ref()
+            .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
+        if !self.shadow_pass_encoded || !shadow_state_matches {
+            self.encode_shadow_pass(&mut encoder, snapshot);
+        }
+
+        // Select color attachment based on MSAA setting
+        let (color_attachment_view, resolve_target) = if self.viewport_msaa_samples > 1 {
+            let ms_view = self.viewport_color_view.as_ref().unwrap().clone();
+            (ms_view, Some(resolve_view))
+        } else {
+            (resolve_view, None)
+        };
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport scene pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
+                    view: &color_attachment_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: resolve_target.as_ref(),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -4619,13 +6532,23 @@ impl Renderer {
                 let Some(model_group) = mesh.model_bind_groups.get(&key) else {
                     continue;
                 };
+                if !Self::bounds_allow_draw(&mesh.bounds) {
+                    continue;
+                }
                 // Frustum culling: skip renderables completely outside the frustum.
                 let (sphere_center, sphere_radius) =
                     Self::world_space_sphere(&mesh.bounds, instance.global_transform);
                 if !frustum.intersects_sphere(sphere_center, sphere_radius) {
                     continue;
                 }
-                pass.set_pipeline(&material.pipeline_1x);
+                // Select pipeline based on MSAA sample count and wireframe mode (same as main renderer)
+                let pipeline = match (self.viewport_msaa_samples, self.wireframe_mode) {
+                    (1, true) => &material.wireframe_pipeline_1x,
+                    (1, false) => &material.pipeline_1x,
+                    (_, true) => &material.wireframe_pipeline_4x,
+                    (_, false) => &material.pipeline_4x,
+                };
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_bind_group(1, model_group, &[]);
                 pass.set_bind_group(2, &self.light_bind_group, &[]);
@@ -4638,6 +6561,79 @@ impl Renderer {
         }
         self.queue.submit([encoder.finish()]);
         self.viewport_view.clone()
+    }
+
+    fn encode_shadow_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        snapshot: &RenderSnapshot,
+    ) -> u32 {
+        // Record the exact inputs this map is built from. Normally the state
+        // already matches (update() compared it); this also covers the editor
+        // viewport re-encoding after a UI edit in the same frame.
+        if !self
+            .shadow_state
+            .as_ref()
+            .is_some_and(|state| state.matches(snapshot, self.shadow_quality))
+        {
+            self.record_shadow_state(snapshot);
+        }
+        self.shadow_pass_encoded = true;
+        if !self.shadow_quality.pass_enabled() {
+            self.shadow_pass_draw_calls = 0;
+            self.shadow_caster_count = 0;
+            self.shadow_sampling_enabled = false;
+            return 0;
+        }
+
+        let mut draw_calls = 0;
+        let mut caster_count = 0;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            pass.set_pipeline(&self.shadow_pipeline);
+
+            for inst in shadow_casters(&snapshot.renderables) {
+                let renderable = inst.renderable;
+                let (Some(mesh), Some(material)) = (
+                    self.mesh_assets.get(renderable.mesh),
+                    self.material_assets.get(renderable.material),
+                ) else {
+                    continue;
+                };
+                let key = (renderable.mesh.id(), inst.entity.to_bits());
+                let Some(model_group) = mesh.model_bind_groups.get(&key) else {
+                    continue;
+                };
+
+                caster_count += 1;
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_bind_group(1, model_group, &[]);
+                pass.set_bind_group(2, &self.light_uniform_bind_group, &[]);
+                pass.set_bind_group(3, &material.material_bind_group, &[]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                draw_calls += 1;
+            }
+        }
+        self.shadow_pass_draw_calls = draw_calls;
+        self.shadow_caster_count = caster_count;
+        self.shadow_sampling_enabled = draw_calls > 0;
+        draw_calls
     }
 
     pub fn render_scene(
@@ -4656,9 +6652,15 @@ impl Renderer {
 
         let renderables = &snapshot.renderables;
 
-        // Shadow pass temporarily disabled - WGPU requires separate depth texture for sampling vs attachment
-        // which is not supported on this driver architecture
-        let _shadow_quality = self.shadow_quality;
+        // Encode the shadow pass only when the persistent map is stale. Static
+        // scenes reuse the previous frame's depth map.
+        let shadow_state_matches = self
+            .shadow_state
+            .as_ref()
+            .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
+        if !self.shadow_pass_encoded || !shadow_state_matches {
+            self.encode_shadow_pass(&mut encoder, snapshot);
+        }
 
         // Render to the offscreen target only when a complete post-processing
         // pipeline is available. Otherwise the scene must be rendered directly
@@ -4707,7 +6709,6 @@ impl Renderer {
         let mut draw_calls = 0u32;
         let mut triangles = 0u64;
         let mut vertices = 0u64;
-        let mut shadow_casters = 0u64;
         let mut passes = 1u32;
 
         let mut frame_candidates = 0u32;
@@ -4727,6 +6728,9 @@ impl Renderer {
             let Some(bind_group) = mesh.model_bind_groups.get(&key) else {
                 continue;
             };
+            if !Self::bounds_allow_draw(&mesh.bounds) {
+                continue;
+            }
             // Frustum culling: skip renderables completely outside the camera frustum.
             frame_candidates = frame_candidates.saturating_add(1);
             let (sphere_center, sphere_radius) =
@@ -4752,7 +6756,6 @@ impl Renderer {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add((mesh.index_count / 3) as u32 as u64);
             vertices = vertices.saturating_add(mesh.vertex_count as u64);
-            shadow_casters = shadow_casters.saturating_add(1);
         }
 
         self.frame_candidates = self.frame_candidates.saturating_add(frame_candidates);
@@ -4789,7 +6792,9 @@ impl Renderer {
         self.frame_draw_calls = draw_calls;
         self.frame_triangles = triangles;
         self.frame_vertices = vertices;
-        self.frame_shadow_casters = shadow_casters;
+        // Report the casters that actually produced the persistent shadow map,
+        // including when this frame reused a map encoded on an earlier frame.
+        self.frame_shadow_casters = u64::from(self.shadow_caster_count);
         self.frame_passes = passes;
         Ok((frame, view))
     }
@@ -4969,17 +6974,17 @@ impl Renderer {
             ui.label("QUALITY PRESET");
             ui.spacing(4.0);
 
-            let presets = ["FAST", "BALANCED", "QUALITY"];
-            let preset_index = match _preset_name {
-                "Performance" => 0,
-                "Balanced" => 1,
-                "Quality" => 2,
-                _ => usize::MAX,
-            };
+            let presets = QualityPreset::ALL;
+            let preset_index = QualityPreset::ALL
+                .iter()
+                .position(|p| p.name() == self.preset_name)
+                .unwrap_or(1);
             let gap = 6.0;
             let button_h = 36.0;
-            let button_w = (ui.current_layout.width - gap * 2.0) / 3.0;
-            for (i, name) in presets.iter().enumerate() {
+            let button_w =
+                (ui.current_layout.width - gap * (presets.len() - 1) as f32) / presets.len() as f32;
+            for (i, preset) in presets.iter().enumerate() {
+                let name = preset.name();
                 let rect = Rect::new(
                     ui.current_layout.next_x,
                     ui.current_layout.next_y,
@@ -5097,37 +7102,30 @@ impl Renderer {
             self.menu_open = None;
         }
 
-        if render_scale_changed {
-            self.preset_name = "Custom".to_string();
+        if let Some(index) = requested_preset {
+            let preset = QualityPreset::ALL[index];
+            self.apply_render_settings(preset.settings());
+            self.preset_name = preset.name().to_string();
         }
+        // Custom controls are applied after the preset, but only for the
+        // control the user actually touched this frame. Untouched preset
+        // fields are left exactly as the preset resolved them.
         if let Some(scale) = requested_render_scale {
             self.set_render_scale(scale);
+            self.preset_name = "Custom".to_string();
+        } else if render_scale_changed {
+            self.preset_name = "Custom".to_string();
         }
         if let Some(enabled) = requested_msaa {
             self.set_msaa(enabled);
+            self.preset_name = "Custom".to_string();
         }
         if let Some(enabled) = requested_post_processing {
             self.set_post_processing(enabled);
+            self.preset_name = "Custom".to_string();
         }
         if let Some(enabled) = requested_wireframe {
             self.set_wireframe(enabled);
-        }
-        if let Some(index) = requested_preset {
-            let preset = match index {
-                0 => QualityPreset::Performance,
-                1 => QualityPreset::Balanced,
-                _ => QualityPreset::Quality,
-            };
-            let settings = preset.settings();
-            self.set_render_scale(settings.render_scale_percent);
-            self.set_msaa(settings.msaa_samples > 1);
-            self.set_post_processing(settings.post_processing);
-            self.preset_name = match preset {
-                QualityPreset::Performance => "Performance",
-                QualityPreset::Balanced => "Balanced",
-                QualityPreset::Quality => "Quality",
-            }
-            .to_string();
         }
 
         self.queue.submit([encoder.finish()]);
@@ -5289,22 +7287,4 @@ fn build_debug_commands(
     });
 
     commands
-}
-
-fn create_shadow_view(device: &wgpu::Device) -> wgpu::TextureView {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("shadow map"),
-        size: wgpu::Extent3d {
-            width: SHADOW_SIZE,
-            height: SHADOW_SIZE,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }

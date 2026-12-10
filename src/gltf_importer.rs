@@ -46,6 +46,47 @@ pub struct MeshBounds {
     pub max: [f32; 3],
 }
 
+impl MeshBounds {
+    /// Canonical empty-geometry bounds. Recognizably invalid (`is_valid`
+    /// is false), so consumers must skip it rather than treating it as a
+    /// real, e.g. zero-size, box.
+    pub const EMPTY: Self = Self {
+        min: [f32::INFINITY; 3],
+        max: [f32::NEG_INFINITY; 3],
+    };
+
+    /// A bounds box is usable only when every coordinate is finite and
+    /// min does not exceed max on any axis.
+    pub fn is_valid(&self) -> bool {
+        self.min
+            .iter()
+            .chain(self.max.iter())
+            .all(|v| v.is_finite())
+            && (0..3).all(|i| self.min[i] <= self.max[i])
+    }
+
+    /// Bounds over the finite points only; a point with any non-finite
+    /// component (NaN or ±infinity) is ignored entirely. Returns `None`
+    /// when no finite point exists (empty or all-invalid geometry).
+    pub fn from_finite_points(points: &[Vec3]) -> Option<Self> {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for p in points {
+            if !p.is_finite() {
+                continue;
+            }
+            min = min.min(*p);
+            max = max.max(*p);
+            any = true;
+        }
+        any.then(|| Self {
+            min: min.into(),
+            max: max.into(),
+        })
+    }
+}
+
 /// CPU-side material data (PBR metallic-roughness)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MaterialData {
@@ -671,6 +712,8 @@ impl GltfImporter {
         let mut primitive_type = PrimitiveType::Triangles;
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut any_finite_position = false;
+        let mut any_non_finite_position = false;
 
         for primitive in mesh.primitives() {
             // Check mode
@@ -705,11 +748,19 @@ impl GltfImporter {
                 .map(|iter| iter.collect())
                 .unwrap_or_else(|| vec![[1.0, 0.0, 0.0, 1.0]; positions.len()]);
 
-            // Update bounds
+            // Update bounds from finite positions only, and remember
+            // whether any position was non-finite: a mesh containing a
+            // NaN/infinite position is rejected wholesale below instead
+            // of uploading partially corrupt geometry to the GPU.
             for pos in &positions {
                 let p = Vec3::from(*pos);
-                min = min.min(p);
-                max = max.max(p);
+                if p.is_finite() {
+                    any_finite_position = true;
+                    min = min.min(p);
+                    max = max.max(p);
+                } else {
+                    any_non_finite_position = true;
+                }
             }
 
             let vertex_offset = all_vertices.len() as u32;
@@ -733,6 +784,21 @@ impl GltfImporter {
                     all_indices.push(vertex_offset + i as u32);
                 }
             }
+        }
+
+        if any_non_finite_position {
+            return Err(ImportError::new(
+                format!("mesh '{name}' contains non-finite vertex positions"),
+                &context.source_path,
+                self.name(),
+            ));
+        }
+        if !any_finite_position {
+            return Err(ImportError::new(
+                format!("mesh '{name}' has no finite vertex positions"),
+                &context.source_path,
+                self.name(),
+            ));
         }
 
         let mesh_data = MeshData {
@@ -1100,5 +1166,186 @@ mod tests {
             TextureMinFilter::LinearMipmapLinear
         );
         assert_eq!(sampler_with_mips.lod_max_clamp(), 32.0);
+    }
+
+    #[test]
+    fn mesh_bounds_from_finite_points_empty_is_none() {
+        assert!(MeshBounds::from_finite_points(&[]).is_none());
+        let all_invalid = [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::new(0.0, f32::NEG_INFINITY, 0.0),
+        ];
+        assert!(
+            MeshBounds::from_finite_points(&all_invalid).is_none(),
+            "geometry without any finite position must stay empty"
+        );
+    }
+
+    #[test]
+    fn mesh_bounds_from_finite_points_skips_non_finite() {
+        let points = [
+            Vec3::new(-1.0, 0.0, 2.0),
+            Vec3::new(f32::NAN, 100.0, 100.0),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::new(3.0, -4.0, f32::NEG_INFINITY),
+            Vec3::new(0.5, 5.0, -2.0),
+        ];
+        let bounds = MeshBounds::from_finite_points(&points).expect("finite points exist");
+        // Points with any non-finite component are ignored entirely, so
+        // only (-1, 0, 2) and (0.5, 5, -2) contribute.
+        assert_eq!(bounds.min, [-1.0, 0.0, -2.0]);
+        assert_eq!(bounds.max, [0.5, 5.0, 2.0]);
+        assert!(bounds.is_valid());
+    }
+
+    #[test]
+    fn mesh_bounds_from_finite_points_unions_primitives() {
+        // Points from two primitives union into one covering box.
+        let prim_a = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0)];
+        let prim_b = [Vec3::new(-5.0, 1.0, 0.0), Vec3::new(2.0, -1.0, 4.0)];
+        let all: Vec<Vec3> = prim_a.into_iter().chain(prim_b).collect();
+        let bounds = MeshBounds::from_finite_points(&all).expect("finite points exist");
+        assert_eq!(bounds.min, [-5.0, -1.0, 0.0]);
+        assert_eq!(bounds.max, [2.0, 2.0, 4.0]);
+    }
+
+    #[test]
+    fn mesh_bounds_is_valid_rejects_empty_inverted_and_infinite() {
+        assert!(!MeshBounds::EMPTY.is_valid());
+        assert!(
+            !MeshBounds {
+                min: [1.0, 0.0, 0.0],
+                max: [0.0, 1.0, 1.0],
+            }
+            .is_valid()
+        );
+        assert!(
+            !MeshBounds {
+                min: [0.0; 3],
+                max: [f32::INFINITY, 1.0, 1.0],
+            }
+            .is_valid()
+        );
+        assert!(
+            !MeshBounds {
+                min: [f32::NAN, 0.0, 0.0],
+                max: [1.0; 3],
+            }
+            .is_valid()
+        );
+        assert!(
+            MeshBounds {
+                min: [-1.0; 3],
+                max: [1.0; 3],
+            }
+            .is_valid()
+        );
+    }
+
+    fn write_gltf_with_primitives(temp: &TempDir, primitives: &[&[[f32; 3]]]) -> PathBuf {
+        let mut bin: Vec<u8> = Vec::new();
+        let mut buffer_views = Vec::new();
+        let mut accessors = Vec::new();
+        let mut prim_json = Vec::new();
+        for (i, prim) in primitives.iter().enumerate() {
+            let offset = bin.len();
+            for p in prim.iter() {
+                for c in p {
+                    bin.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            buffer_views.push(format!(
+                "{{\"buffer\":0,\"byteOffset\":{offset},\"byteLength\":{},\"target\":34962}}",
+                prim.len() * 12
+            ));
+            accessors.push(format!(
+                "{{\"bufferView\":{i},\"byteOffset\":0,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,1]}}",
+                prim.len()
+            ));
+            prim_json.push(format!("{{\"attributes\":{{\"POSITION\":{i}}}}}"));
+        }
+        fs::write(temp.path().join("meshdata.bin"), &bin).unwrap();
+        let json = format!(
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0,\"name\":\"Test\"}}],\"meshes\":[{{\"primitives\":[{}]}}],\"buffers\":[{{\"uri\":\"meshdata.bin\",\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+            prim_json.join(","),
+            bin.len(),
+            buffer_views.join(","),
+            accessors.join(","),
+        );
+        let path = temp.path().join("test.gltf");
+        fs::write(&path, json).unwrap();
+        path
+    }
+
+    fn import_via_context(
+        pipeline: &mut crate::asset_importer::ImportPipeline,
+        path: &Path,
+    ) -> Result<crate::asset_importer::ImportResult, crate::asset_importer::ImportError> {
+        let importer = GltfImporter;
+        let mut metadata = AssetMetadata::new(
+            AssetId::new(),
+            "test".to_string(),
+            AssetType::Model,
+            path.to_path_buf(),
+            PathBuf::from("imported/model"),
+        );
+        metadata.load_state = AssetLoadState::Loading;
+        let mut context = ImportContext::new(
+            &mut pipeline.asset_registry,
+            &mut pipeline.asset_storage,
+            path,
+            metadata.id,
+            &mut metadata,
+        );
+        importer.import(&mut context)
+    }
+
+    #[test]
+    fn gltf_importer_rejects_nan_position() {
+        let temp = TempDir::new().unwrap();
+        let path = write_gltf_with_primitives(
+            &temp,
+            &[&[[0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+        );
+        let mut pipeline = test_pipeline(temp.path());
+        let result = import_via_context(&mut pipeline, &path);
+        assert!(
+            result.is_err(),
+            "mesh with a NaN position among valid ones must be rejected wholesale"
+        );
+    }
+
+    #[test]
+    fn gltf_importer_rejects_infinite_position() {
+        let temp = TempDir::new().unwrap();
+        let path = write_gltf_with_primitives(
+            &temp,
+            &[&[[0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+        );
+        let mut pipeline = test_pipeline(temp.path());
+        let result = import_via_context(&mut pipeline, &path);
+        assert!(
+            result.is_err(),
+            "mesh with an infinite position must be rejected wholesale"
+        );
+    }
+
+    #[test]
+    fn gltf_importer_imports_valid_multi_primitive_mesh() {
+        let temp = TempDir::new().unwrap();
+        let path = write_gltf_with_primitives(
+            &temp,
+            &[
+                &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                &[[-5.0, 1.0, 0.0], [2.0, -1.0, 4.0], [0.0, 0.5, 0.0]],
+            ],
+        );
+        let mut pipeline = test_pipeline(temp.path());
+        let import = import_via_context(&mut pipeline, &path).expect("valid mesh must import");
+        assert!(
+            import.dependencies.iter().any(|d| d != &import.asset_id),
+            "imported multi-primitive mesh should register mesh dependencies"
+        );
     }
 }

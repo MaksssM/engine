@@ -40,6 +40,11 @@ Do not claim tests passed if not run. Do not claim the app ran if not run.
 - Material bind group caching + invalidation on texture reimport.
 - Pipeline variants: double-sided, alpha mask, alpha blend, MSAA, wireframe.
 - Offscreen PBR rendering with pixel output check.
+- Shadow pipeline layout: 4 groups (camera, model, light uniform, material); shadow depth texture + comparison sampler NOT bound during shadow pass to avoid RESOURCE vs DEPTH_STENCIL_WRITE conflict.
+- Separate `light_uniform_bind_group` (uniform buffer only, VERTEX visibility) used by shadow pass instead of full `light_bind_group`.
+- GPU shadow test: renders inside/outside triangles to Depth32Float, then sampling pass with `texture_depth_2d` + comparison sampler bind group + readback comparison (textureLoad for depth verification).
+- GPU shadow smoke test `shadow_write_then_read_no_usage_conflict`: validates that shadow_depth_view can be used as DEPTH_STENCIL_ATTACHMENT in shadow pass and then as TEXTURE_BINDING in main pass without WGPU resource usage conflict.
+- Shadow bounds tests (A/B/C/D): receiver coverage (NDC Z [0,1]), off-camera caster inclusion, behind-receiver exclusion, depth coverage, texel-snapped stability.
 
 ## Performance benchmark (Phase 7/8)
 
@@ -49,7 +54,7 @@ Scenarios: 100 / 1000 / 10000 objects. Distribution: all visible, mostly outside
 
 - GPU tests, manual editor checks, and visual checks are not considered done until actually performed.
 - If impossible, state the reason.
-- Current HEAD: cf3e25d + Phase 6.3 changes. Shadow pass disabled. PBR integrated into production.
+- Current HEAD: RE-002 directional shadows complete. PBR integrated into production. 195 tests pass.
 
 ## Automated verification
 
@@ -66,6 +71,7 @@ Full check with release build:
 ```
 
 Commands executed:
+
 - `cargo fmt --all -- --check`
 - `cargo check --all-targets`
 - `cargo test --all-targets`
@@ -77,6 +83,7 @@ The script stops at the first failure and returns a non-zero exit code.
 ## GitHub Actions
 
 CI runs on `windows-latest` for:
+
 - push to any branch
 - pull request to `master`
 - manual `workflow_dispatch`
@@ -86,6 +93,7 @@ CI uses the same script: `.\scripts\verify.ps1 -Release`. Cargo registry and tar
 ## Automated vs manual
 
 CI validates compilation, formatting, tests, and clippy. It does NOT replace:
+
 - Visual inspection of the Editor.
 - Real GPU rendering verification.
 - Manual PBR scene inspection.

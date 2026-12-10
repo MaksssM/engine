@@ -6,12 +6,14 @@ struct Camera {
 struct Model {
     model: mat4x4<f32>,
     normal_matrix: mat4x4<f32>,
+    object_flags: vec4<u32>,
 };
 
 struct Light {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,
     direction: vec4<f32>,
+    shadow_filter: vec4<f32>,
 };
 
 struct PbrMaterial {
@@ -26,6 +28,7 @@ struct PbrMaterial {
 @group(1) @binding(0) var<uniform> model_data: Model;
 
 @group(2) @binding(0) var<uniform> light: Light;
+
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
 
@@ -200,17 +203,38 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) is_front: bool) -> @locat
     let projected = input.shadow_pos.xyz / input.shadow_pos.w;
     let s_uv = projected.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
     var shadow_visibility = 1.0;
-    // light.params.w is a shadow-valid flag: when no valid shadow map has been
-    // generated (shadow pass disabled), keep full direct-light visibility and
+    // light.params.w is a shadow-valid flag; object_flags.x gates per-object
+    // shadow reception. When either is disabled keep full direct visibility and
     // never sample the depth comparison texture.
-    if (light.params.w > 0.5 && all(s_uv >= vec2<f32>(0.0)) && all(s_uv <= vec2<f32>(1.0))) {
-        let texel = 1.0 / 2048.0;
-        shadow_visibility = 0.25 * (
-            textureSampleCompare(shadow_map, shadow_sampler, s_uv + vec2<f32>(-texel, -texel), projected.z - 0.002) +
-            textureSampleCompare(shadow_map, shadow_sampler, s_uv + vec2<f32>(texel, -texel), projected.z - 0.002) +
-            textureSampleCompare(shadow_map, shadow_sampler, s_uv + vec2<f32>(-texel, texel), projected.z - 0.002) +
-            textureSampleCompare(shadow_map, shadow_sampler, s_uv + vec2<f32>(texel, texel), projected.z - 0.002)
-        );
+    let receive_shadows = (model_data.object_flags.x == 1u);
+    let dims = vec2<f32>(textureDimensions(shadow_map));
+    if (light.params.w > 0.5 && receive_shadows && all(s_uv >= vec2<f32>(0.0)) && all(s_uv <= vec2<f32>(1.0))) {
+        // Quality-dependent PCF driven by the light uniform:
+        // shadow_filter.x is the sample count (4/9/16/25, supplied by
+        // ShadowQuality), .y is the filter radius in shadow-map texels. The
+        // samples form a regular side x side grid over the same footprint at
+        // every tier, so higher quality only increases sample density. The
+        // pattern is fully deterministic: fixed grid positions, no per-frame
+        // randomness, no temporal jitter or accumulation.
+        let texel = 1.0 / dims;
+        let radius = light.shadow_filter.y;
+        let compare_depth = projected.z - 0.002;
+        let side = i32(round(sqrt(light.shadow_filter.x)));
+        let center = 0.5 * f32(side - 1);
+        let step = 2.0 * radius / max(f32(side - 1), 1.0);
+        var visibility_sum = 0.0;
+        for (var gy = 0; gy < side; gy = gy + 1) {
+            for (var gx = 0; gx < side; gx = gx + 1) {
+                let offset = vec2<f32>(
+                    (f32(gx) - center) * step * texel.x,
+                    (f32(gy) - center) * step * texel.y,
+                );
+                visibility_sum += textureSampleCompare(
+                    shadow_map, shadow_sampler, s_uv + offset, compare_depth,
+                );
+            }
+        }
+        shadow_visibility = visibility_sum / max(f32(side * side), 1.0);
     }
 
     let ambient = vec3<f32>(0.05) * base_color.rgb * occlusion;
