@@ -26,11 +26,15 @@ AssetManager, Handle, GpuResourceRegistry, glTF importer, texture upload (single
 
 ### Phase 5 — Lighting/Shadows: COMPLETED (RE-002)
 
-Directional shadow mapping fully implemented (RE-002): single Depth32Float shadow texture (RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC), dedicated shadow pass in render_scene + render_scene_to_viewport + preview, ShadowQuality-driven resolution (Low 1024 / High 2048), caster-aware receiver bounds with frustum corner unprojection, XY expansion for overlapping casters, texel snapping, depth range from receiver + caster Z, PCF sampling gated on shadow-valid flag. Shadow pass uses separate `light_uniform_bind_group` (VERTEX-only uniform) and `shadow_pipeline_layout` to avoid RESOURCE vs DEPTH_STENCIL_WRITE conflict. ECS casts_shadows/receives_shadows integration, alpha-blend caster exclusion, double-sided pipeline variants. Milestones M1–M5 done. GPU render-then-sample (textureLoad depth verification) + pipeline-layout + shadow-bounds (A/B/C/D) + shadow-write-then-read smoke tests added.
+Directional shadow mapping fully implemented (RE-002, hardened in RE-004): single Depth32Float shadow texture (RENDER_ATTACHMENT | TEXTURE_BINDING), dedicated shadow pass in render_scene + render_scene_to_viewport (preview is shadow-disabled), ShadowQuality-driven resolution (Disabled retains preset; Low 1024 / Medium 2048 / High 3072 / Ultra 4096), caster-AABB sphere light fit (no receiver-frustum fit, no texel snapping), PCF sampling gated on shadow-valid flag, receive flag and projected-Z range. Shadow pass uses separate light_uniform_bind_group (VERTEX-only uniform) and shadow_pipeline_layout to avoid RESOURCE vs DEPTH_STENCIL_WRITE conflict. ECS cast_shadows/receive_shadows and Light.cast_shadows are wired into snapshot/model uniforms. Alpha-tested (Mask) shadow pipelines with double-sided variants added in RE-004; Blend materials keep solid-caster semantics (documented limitation, no transparent shadows). Tests: caster bounds/state CPU tests, PCF uniform/layout tests, GPU shadow write-readback smoke plus RE-004 alpha-mask GPU scenarios.
 
 ### RE-003 — GPU Profiler: COMPLETED
 
 GPU timestamp profiling inside Renderer: capability-gated `TIMESTAMP_QUERY`, three ring slots (QuerySet/resolve/readback), capture for Shadow/Viewport Main/Surface Main/Post passes, asynchronous `map_async` + non-blocking `device.poll(Poll)` readback, monotonic frame-id attribution into `FrameSnapshot`s, and Performance Panel GPU passes grid + multi-series GPU graph with gap-preserving `None`s. No GPU total, no opaque/transparent split, no preview profiling. See ARCHITECTURE.md (GPU Profiler) and VERIFICATION.md (RE-003 checks).
+
+### RE-004 — Shadow Pipeline Correctness & Hardening: COMPLETED
+
+Alpha Mask shadow support for uploaded materials: material flags packing fixed to the shader contract (`pack_material_flags`), CPU material metadata retained on `MaterialAsset`, alpha-tested + double-sided shadow pipeline variants selected per caster, Blend documented as solid-casting limitation, persistent-map invalidation hardened (material fingerprint in `ShadowFrameState`, lifecycle invalidations, texture re-upload bind-group rebuilds), `Light.cast_shadows` and `receive_shadows` wired, projected-Z sampling gate, temporary `[shadow-diag]` diagnostics removed, dead `src/shader.wgsl` deleted, and shadow documentation/tests rewritten to match the code. Known limits: no transparent shadows, no texel snapping/receiver fit, runtime glTF material/texture upload is not yet driven by `sync_world_renderables` (alpha materials uploaded via `upload_material` are correct; scene-file materials currently fall back).
 
 ### Phase 6 — PBR: COMPLETED (Phase 6.3)
 
@@ -62,9 +66,9 @@ Frustum::from_view_proj, intersects_sphere. Integrated into render_scene and ren
 - Physics.
 - Audio.
 
-## Current status (RE-002 directional shadows + RE-003 GPU Profiler complete)
+## Current status (RE-002 directional shadows + RE-003 GPU Profiler + RE-004 shadow hardening complete)
 
-- cargo test: 290 passed.
+- cargo test: 305 passed.
 - cargo build --release: OK.
 - cargo fmt --check: OK.
 - git diff --check: OK.

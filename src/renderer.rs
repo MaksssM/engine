@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    marker::PhantomData,
     sync::{Arc, Mutex},
 };
 
@@ -9,7 +8,7 @@ use crate::{
     camera::Camera3D,
     core::components::{CameraMarker, Light, LightKind, MeshRenderer, Visible},
     frustum::Frustum,
-    gltf_importer::MeshBounds,
+    gltf_importer::{AlphaMode, MeshBounds},
     quality::{QualityPreset, ShaderVariant, ShadowFilterSettings, ShadowQuality},
     transform::GlobalTransform,
     ui_new::{Rect, Ui, UiRenderer},
@@ -76,6 +75,47 @@ impl Default for PbrMaterialUniform {
             flags: [0, 0, 0, 0],
         }
     }
+}
+
+/// Pack the WGSL material flags word layout the active shaders
+/// actually read: `flags[0]` texture-presence bits (base 1, metallic-
+/// roughness 2, normal 4, occlusion 8, emissive 16), `flags[1]`
+/// alpha mode (0 opaque / 1 mask / 2 blend), `flags[2]` double-sided
+/// (0/1), `flags[3]` unused. Pure so the packing contract is unit
+/// tested directly (the previous bit-packing into `flags[0]` bits
+/// 16–18 silently disabled mask discard and double-sided flips).
+#[allow(clippy::too_many_arguments)]
+fn pack_material_flags(
+    has_base_color: bool,
+    has_metallic_roughness: bool,
+    has_normal: bool,
+    has_occlusion: bool,
+    has_emissive: bool,
+    alpha_mode: AlphaMode,
+    double_sided: bool,
+) -> [u32; 4] {
+    let mut tex_bits = 0u32;
+    if has_base_color {
+        tex_bits |= 1 << 0;
+    }
+    if has_metallic_roughness {
+        tex_bits |= 1 << 1;
+    }
+    if has_normal {
+        tex_bits |= 1 << 2;
+    }
+    if has_occlusion {
+        tex_bits |= 1 << 3;
+    }
+    if has_emissive {
+        tex_bits |= 1 << 4;
+    }
+    let mode = match alpha_mode {
+        AlphaMode::Opaque => 0,
+        AlphaMode::Mask => 1,
+        AlphaMode::Blend => 2,
+    };
+    [tex_bits, mode, u32::from(double_sided), 0]
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -171,6 +211,24 @@ pub struct MaterialAsset {
     pub material_buffer: wgpu::Buffer,
     pub material_bind_group: wgpu::BindGroup,
     pub material_bind_group_layout: wgpu::BindGroupLayout,
+    /// CPU-side material semantics retained for shadow pipeline
+    /// selection and persistent-map fingerprinting (the GPU uniform
+    /// alone cannot select per-caster shadow pipelines).
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    pub alpha_cutoff: f32,
+    pub base_color_factor: [f32; 4],
+    /// Intended texture asset ids per slot (base, metallic-roughness,
+    /// normal, occlusion, emissive), recorded at upload even if the
+    /// texture has not been uploaded yet, so later texture uploads
+    /// rebuild this bind group and revisions enter the shadow
+    /// fingerprint.
+    pub texture_asset_ids: [Option<crate::asset_database::AssetId>; 5],
+    /// Texture views in bind-group order (base, metallic-roughness,
+    /// normal, occlusion, emissive) and the shared sampler, retained
+    /// so the bind group can be rebuilt when a texture is replaced.
+    pub texture_views: [wgpu::TextureView; 5],
+    pub material_sampler: wgpu::Sampler,
 }
 
 pub struct TextureAsset {
@@ -183,6 +241,8 @@ pub struct TextureAsset {
     pub is_srgb: bool,
     pub is_normal_map: bool,
     pub mip_levels: u32,
+    /// Upload revision this GPU texture was created from.
+    pub revision: u64,
 }
 
 #[derive(Component, Clone, Copy, PartialEq)]
@@ -202,6 +262,8 @@ pub struct RenderableInstance {
     /// Mirrors `MeshRenderer::cast_shadows`; non-casting renderables remain in
     /// the snapshot for normal rendering and shadow reception.
     pub cast_shadows: bool,
+    /// Mirrors `MeshRenderer::receive_shadows` (`object_flags.x`).
+    pub receive_shadows: bool,
 }
 
 /// Default light used when a scene contains no directional light: white radiance
@@ -219,9 +281,18 @@ fn shadow_casters(renderables: &[RenderableInstance]) -> impl Iterator<Item = &R
 fn compute_shadow_caster_bounds(
     renderables: &[RenderableInstance],
     mesh_assets: &AssetManager<MeshAsset>,
+    material_assets: &AssetManager<MaterialAsset>,
 ) -> Option<(Vec3, Vec3)> {
-    compute_shadow_caster_bounds_with(renderables, |handle| {
-        mesh_assets.get(handle).map(|mesh| mesh.bounds)
+    // Bounds membership must match what the encoder can actually
+    // draw: a caster without a material is skipped there, so it
+    // must not inflate the light frustum here either.
+    compute_shadow_caster_bounds_with(renderables, |inst| {
+        if material_assets.get(inst.renderable.material).is_none() {
+            return None;
+        }
+        mesh_assets
+            .get(inst.renderable.mesh)
+            .map(|mesh| mesh.bounds)
     })
 }
 
@@ -232,14 +303,14 @@ fn compute_shadow_caster_bounds_with<F>(
     mut mesh_bounds: F,
 ) -> Option<(Vec3, Vec3)>
 where
-    F: FnMut(Handle<MeshAsset>) -> Option<MeshBounds>,
+    F: FnMut(&RenderableInstance) -> Option<MeshBounds>,
 {
     let mut world_min = Vec3::splat(f32::MAX);
     let mut world_max = Vec3::splat(f32::MIN);
     let mut found_any = false;
 
     for inst in shadow_casters(renderables) {
-        let Some(bounds) = mesh_bounds(inst.renderable.mesh) else {
+        let Some(bounds) = mesh_bounds(inst) else {
             continue;
         };
         // Degenerate or otherwise invalid local bounds (empty-geometry
@@ -323,8 +394,17 @@ fn build_light_uniform(
         Vec3::Y
     };
 
+    // Finite-but-huge bounds can still overflow center/radius to
+    // infinity; treat those as unusable (fallback + invalid) rather
+    // than baking a non-finite light matrix with the valid flag set.
+    let usable_bounds = scene_bounds.filter(|(min, max)| {
+        let center = (*min + *max) * 0.5;
+        let radius = ((*max - *min) * 0.5).length();
+        center.is_finite() && radius.is_finite()
+    });
+
     // Calculate light view-projection matrix based on scene bounds if available
-    let (light_view, light_projection) = if let Some((min, max)) = scene_bounds {
+    let (light_view, light_projection) = if let Some((min, max)) = usable_bounds {
         let center = (min + max) * 0.5;
         let extent = (max - min) * 0.5;
         let radius = extent.length();
@@ -352,7 +432,7 @@ fn build_light_uniform(
         (light_view, light_projection)
     };
 
-    let shadow_valid = if shadow_enabled && scene_bounds.is_some() {
+    let shadow_valid = if shadow_enabled && usable_bounds.is_some() {
         1.0
     } else {
         0.0
@@ -389,12 +469,29 @@ fn shadow_texture_needs_recreation(current: u32, requested: u32) -> bool {
     current != requested.max(1)
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct RenderSnapshot {
     pub renderables: Vec<RenderableInstance>,
     pub camera: Option<(Camera3D, GlobalTransform)>,
     /// Selected directional light: (color, direction, intensity).
     pub directional_light: Option<([f32; 3], Vec3, f32)>,
+    /// Whether the selected directional light casts shadows
+    /// (`Light::cast_shadows`); `true` for the fallback light when
+    /// the scene has no directional light.
+    pub directional_light_casts: bool,
+}
+
+impl Default for RenderSnapshot {
+    fn default() -> Self {
+        Self {
+            renderables: Vec::new(),
+            camera: None,
+            directional_light: None,
+            // Match collect_from: no directional light means the
+            // fallback sun casts.
+            directional_light_casts: true,
+        }
+    }
 }
 
 impl RenderSnapshot {
@@ -444,21 +541,28 @@ impl RenderSnapshot {
             }
         }
         self.camera = best_camera.map(|(_, camera, transform)| (camera, transform));
-        self.directional_light = world
+        let selected_light = world
             .query::<(&Light, &GlobalTransform, Option<&Visible>)>()
             .iter(world)
             .filter(|(_, _, visible)| visible.is_none_or(|visible| visible.0))
             .find_map(|(light, transform, _)| match light.kind {
                 LightKind::Directional => Some((
-                    light.color,
-                    transform
-                        .0
-                        .transform_vector3(Vec3::NEG_Z)
-                        .normalize_or_zero(),
-                    light.intensity,
+                    (
+                        light.color,
+                        transform
+                            .0
+                            .transform_vector3(Vec3::NEG_Z)
+                            .normalize_or_zero(),
+                        light.intensity,
+                    ),
+                    light.cast_shadows,
                 )),
                 _ => None,
             });
+        self.directional_light = selected_light.map(|(light, _)| light);
+        // No directional light: the fallback sun used for lighting
+        // also casts (pre-existing behavior).
+        self.directional_light_casts = selected_light.is_none_or(|(_, casts)| casts);
     }
 }
 
@@ -486,6 +590,7 @@ fn collect_visible_renderables_into(world: &mut World, out: &mut Vec<RenderableI
                     renderable: *renderable,
                     global_transform: transform.0,
                     cast_shadows: mesh_renderer.is_none_or(|renderer| renderer.cast_shadows),
+                    receive_shadows: mesh_renderer.is_none_or(|renderer| renderer.receive_shadows),
                 },
             ),
     );
@@ -506,31 +611,63 @@ pub fn collect_visible_renderables(world: &mut World) -> Vec<RenderableInstance>
 struct ShadowFrameState {
     renderables: Vec<RenderableInstance>,
     directional_light: Option<([f32; 3], Vec3, f32)>,
+    directional_light_casts: bool,
     quality: ShadowQuality,
+    /// Fingerprint of caster material semantics behind their handles
+    /// (alpha mode/cutoff/factor/texture revision). Content behind a
+    /// handle is invisible to the renderable comparison above, so a
+    /// changed fingerprint must force a re-encode even when every
+    /// handle stayed the same.
+    material_fingerprint: u64,
+}
+
+/// One FNV-1a mix step for the shadow material fingerprint.
+fn shadow_fingerprint_mix(state: u64, value: u64) -> u64 {
+    (state ^ value).wrapping_mul(0x0000_0100_0000_01b3)
 }
 
 impl ShadowFrameState {
-    fn from_snapshot(snapshot: &RenderSnapshot, quality: ShadowQuality) -> Self {
+    fn from_snapshot(
+        snapshot: &RenderSnapshot,
+        quality: ShadowQuality,
+        material_fingerprint: u64,
+    ) -> Self {
         Self {
             renderables: snapshot.renderables.clone(),
             directional_light: snapshot.directional_light,
+            directional_light_casts: snapshot.directional_light_casts,
             quality,
+            material_fingerprint,
         }
     }
 
     /// Refresh the recorded snapshot in place. Animated scenes change the
     /// shadow state every frame; reusing this vector keeps that path free of
     /// per-frame allocations.
-    fn refresh_from_snapshot(&mut self, snapshot: &RenderSnapshot, quality: ShadowQuality) {
+    fn refresh_from_snapshot(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        quality: ShadowQuality,
+        material_fingerprint: u64,
+    ) {
         self.renderables.clear();
         self.renderables.extend_from_slice(&snapshot.renderables);
         self.directional_light = snapshot.directional_light;
+        self.directional_light_casts = snapshot.directional_light_casts;
         self.quality = quality;
+        self.material_fingerprint = material_fingerprint;
     }
 
-    fn matches(&self, snapshot: &RenderSnapshot, quality: ShadowQuality) -> bool {
+    fn matches(
+        &self,
+        snapshot: &RenderSnapshot,
+        quality: ShadowQuality,
+        material_fingerprint: u64,
+    ) -> bool {
         self.quality == quality
             && self.directional_light == snapshot.directional_light
+            && self.directional_light_casts == snapshot.directional_light_casts
+            && self.material_fingerprint == material_fingerprint
             && self.renderables == snapshot.renderables
     }
 }
@@ -628,9 +765,9 @@ mod tests {
             .id();
 
         let snapshot = collect_render_snapshot(&mut world);
-        let state = ShadowFrameState::from_snapshot(&snapshot, ShadowQuality::High);
-        assert!(state.matches(&snapshot, ShadowQuality::High));
-        assert!(!state.matches(&snapshot, ShadowQuality::Low));
+        let state = ShadowFrameState::from_snapshot(&snapshot, ShadowQuality::High, 7);
+        assert!(state.matches(&snapshot, ShadowQuality::High, 7));
+        assert!(!state.matches(&snapshot, ShadowQuality::Low, 7));
 
         // Moving a caster invalidates the cached map.
         world
@@ -638,14 +775,14 @@ mod tests {
             .expect("caster has a global transform")
             .0 = Mat4::from_translation(Vec3::X);
         let moved = collect_render_snapshot(&mut world);
-        assert!(!state.matches(&moved, ShadowQuality::High));
+        assert!(!state.matches(&moved, ShadowQuality::High, 7));
 
         // Changing the directional light invalidates it even when casters match.
-        let moved_state = ShadowFrameState::from_snapshot(&moved, ShadowQuality::High);
+        let moved_state = ShadowFrameState::from_snapshot(&moved, ShadowQuality::High, 7);
         let mut lit = moved.clone();
         lit.directional_light = Some(([1.0, 0.0, 0.0], Vec3::NEG_Z, 2.0));
-        assert!(!moved_state.matches(&lit, ShadowQuality::High));
-        assert!(moved_state.matches(&moved, ShadowQuality::High));
+        assert!(!moved_state.matches(&lit, ShadowQuality::High, 7));
+        assert!(moved_state.matches(&moved, ShadowQuality::High, 7));
     }
 
     #[test]
@@ -659,13 +796,13 @@ mod tests {
         ));
         let snapshot = collect_render_snapshot(&mut world);
 
-        let mut state = ShadowFrameState::from_snapshot(&snapshot, ShadowQuality::High);
+        let mut state = ShadowFrameState::from_snapshot(&snapshot, ShadowQuality::High, 7);
         state.renderables.reserve(32);
         let capacity = state.renderables.capacity();
 
         let mut refreshed = snapshot.clone();
         refreshed.directional_light = Some(([0.5, 0.5, 0.5], Vec3::NEG_Z, 3.0));
-        state.refresh_from_snapshot(&refreshed, ShadowQuality::Low);
+        state.refresh_from_snapshot(&refreshed, ShadowQuality::Low, 7);
 
         assert_eq!(
             state.renderables.capacity(),
@@ -673,8 +810,126 @@ mod tests {
             "refresh must reuse the existing buffer"
         );
         assert!(state.renderables == refreshed.renderables);
-        assert!(state.matches(&refreshed, ShadowQuality::Low));
-        assert!(!state.matches(&refreshed, ShadowQuality::High));
+        assert!(state.matches(&refreshed, ShadowQuality::Low, 7));
+        assert!(!state.matches(&refreshed, ShadowQuality::High, 7));
+    }
+
+    #[test]
+    fn pack_material_flags_matches_shader_contract() {
+        // WGSL contract: flags[0] texture bits, flags[1] alpha mode,
+        // flags[2] double-sided, flags[3] unused.
+        assert_eq!(
+            pack_material_flags(false, false, false, false, false, AlphaMode::Opaque, false),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            pack_material_flags(true, false, false, false, false, AlphaMode::Mask, false),
+            [1, 1, 0, 0]
+        );
+        assert_eq!(
+            pack_material_flags(true, true, true, true, true, AlphaMode::Blend, true),
+            [31, 2, 1, 0]
+        );
+        assert_eq!(
+            pack_material_flags(false, false, false, false, false, AlphaMode::Opaque, true),
+            [0, 0, 1, 0]
+        );
+    }
+
+    #[test]
+    fn shadow_state_matches_tracks_cast_receive_and_fingerprint() {
+        let mut world = World::new();
+        let entity = world
+            .spawn((
+                Renderable {
+                    mesh: Handle::<MeshAsset>::from_id(10),
+                    material: Handle::<MaterialAsset>::from_id(20),
+                },
+                GlobalTransform(Mat4::IDENTITY),
+                MeshRenderer {
+                    material_path: "builtin/color".into(),
+                    cast_shadows: true,
+                    receive_shadows: true,
+                },
+            ))
+            .id();
+        let snapshot = collect_render_snapshot(&mut world);
+        assert!(snapshot.renderables[0].receive_shadows);
+        let state = ShadowFrameState::from_snapshot(&snapshot, ShadowQuality::High, 7);
+        assert!(state.matches(&snapshot, ShadowQuality::High, 7));
+
+        // Material fingerprint change behind the same handles.
+        assert!(!state.matches(&snapshot, ShadowQuality::High, 8));
+
+        // cast_shadows flip changes the snapshot state.
+        world
+            .get_mut::<MeshRenderer>(entity)
+            .expect("mesh renderer")
+            .cast_shadows = false;
+        let uncasted = collect_render_snapshot(&mut world);
+        assert!(!state.matches(&uncasted, ShadowQuality::High, 7));
+
+        // receive_shadows flip carried into the snapshot.
+        let mut no_receive = snapshot.clone();
+        no_receive.renderables[0].receive_shadows = false;
+        assert!(!state.matches(&no_receive, ShadowQuality::High, 7));
+
+        // Light cast flag is part of the shadow state.
+        let mut light_off = snapshot.clone();
+        light_off.directional_light_casts = false;
+        assert!(!state.matches(&light_off, ShadowQuality::High, 7));
+    }
+
+    #[test]
+    fn select_shadow_pipe_matrix() {
+        use super::ShadowPipeKind::*;
+        assert_eq!(select_shadow_pipe(AlphaMode::Opaque, false), PlainBack);
+        assert_eq!(select_shadow_pipe(AlphaMode::Opaque, true), PlainNoCull);
+        assert_eq!(select_shadow_pipe(AlphaMode::Mask, false), AlphaBack);
+        assert_eq!(select_shadow_pipe(AlphaMode::Mask, true), AlphaNoCull);
+        // Blend deliberately casts solid via the plain pipelines.
+        assert_eq!(select_shadow_pipe(AlphaMode::Blend, false), PlainBack);
+        assert_eq!(select_shadow_pipe(AlphaMode::Blend, true), PlainNoCull);
+    }
+
+    #[test]
+    fn shadow_not_measured_reason_only_for_unrecorded_persistent() {
+        use crate::performance::ShadowNotMeasuredReason;
+        assert_eq!(
+            shadow_not_measured_reason(false, true),
+            Some(ShadowNotMeasuredReason::PersistentMap)
+        );
+        assert_eq!(shadow_not_measured_reason(true, true), None);
+        assert_eq!(shadow_not_measured_reason(false, false), None);
+        assert_eq!(shadow_not_measured_reason(true, false), None);
+    }
+
+    #[test]
+    fn shadow_shaders_have_alpha_discard_and_z_gate() {
+        for (name, src) in [
+            ("fast", include_str!("shader_fast.wgsl")),
+            ("standard", include_str!("shader_standard.wgsl")),
+            ("quality", include_str!("shader_quality.wgsl")),
+        ] {
+            assert!(src.contains("fn vs_shadow_uv"), "{name} lacks vs_shadow_uv");
+            assert!(src.contains("fn fs_shadow"), "{name} lacks fs_shadow");
+            assert!(
+                src.contains(
+                    "textureSampleLevel(base_color_tex, base_color_sampler, input.uv, 0.0)"
+                ),
+                "{name} fs_shadow must sample base color at explicit level 0"
+            );
+            assert!(
+                src.contains("alpha < material.emissive_and_cutoff.w"),
+                "{name} fs_shadow must discard below cutoff"
+            );
+            assert!(
+                src.contains("projected.z >= 0.0 && projected.z <= 1.0"),
+                "{name} sampling must be gated on projected z range"
+            );
+            // Plain vs_shadow fast path remains for opaque/blend.
+            assert!(src.contains("fn vs_shadow("), "{name} lost plain vs_shadow");
+        }
     }
 
     fn spawn_shadow_test_renderable(
@@ -795,8 +1050,8 @@ mod tests {
         );
 
         let renderables = collect_visible_renderables(&mut world);
-        let bounds = compute_shadow_caster_bounds_with(&renderables, |handle| {
-            if handle == caster_mesh {
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |inst| {
+            if inst.renderable.mesh == caster_mesh {
                 Some(MeshBounds {
                     min: [-1.0; 3],
                     max: [1.0; 3],
@@ -879,10 +1134,10 @@ mod tests {
             true,
         );
         let renderables = collect_visible_renderables(&mut world);
-        let bounds = compute_shadow_caster_bounds_with(&renderables, |handle| {
-            if handle == bad_mesh {
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |inst| {
+            if inst.renderable.mesh == bad_mesh {
                 Some(MeshBounds::EMPTY)
-            } else if handle == good_mesh {
+            } else if inst.renderable.mesh == good_mesh {
                 Some(MeshBounds {
                     min: [-1.0; 3],
                     max: [1.0; 3],
@@ -992,8 +1247,8 @@ mod tests {
         );
         spawn_shadow_test_renderable(&mut world, good_mesh, material, Mat4::IDENTITY, true);
         let renderables = collect_visible_renderables(&mut world);
-        let bounds = compute_shadow_caster_bounds_with(&renderables, |handle| {
-            if handle == huge_mesh {
+        let bounds = compute_shadow_caster_bounds_with(&renderables, |inst| {
+            if inst.renderable.mesh == huge_mesh {
                 Some(MeshBounds {
                     min: [-2.0; 3],
                     max: [2.0; 3],
@@ -2099,10 +2354,12 @@ mod tests {
         ] {
             assert!(
                 src.contains("light.params.w > 0.5"),
-                "shader must gate textureSampleCompare on the shadow-valid flag"
+                "shader must gate textureSampleCompareLevel on the shadow-valid flag"
             );
-            // The sample call must remain present (shadow infrastructure intact).
-            assert!(src.contains("textureSampleCompare"));
+            // The explicit-level sample call must remain present (shadow
+            // infrastructure intact; bare textureSampleCompare would
+            // reintroduce the FXC dynamic-loop failure).
+            assert!(src.contains("textureSampleCompareLevel("));
         }
     }
 
@@ -2278,7 +2535,7 @@ mod tests {
                 push_constant_ranges: &[],
             });
 
-        // Shadow pass shader: depth-only, vs_shadow reads camera + model only.
+        // Shadow pass shader: depth-only, vs_shadow reads light + model only.
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow smoke shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader_standard.wgsl").into()),
@@ -3351,6 +3608,837 @@ mod visual_tests {
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     }
 
+    fn shadow_pixel(pixels: &[u8], x: u32, y: u32) -> u8 {
+        pixels[((y * SIZE + x) * 4) as usize]
+    }
+
+    /// RE-004: render the full-screen quad through a production
+    /// shadow pipeline (plain `vs_shadow` or alpha-tested
+    /// `vs_shadow_uv`/`fs_shadow`) into a depth texture, then read
+    /// the depth back binary-encoded (written texel = 255, cleared
+    /// = 0). Returns `None` when no adapter/device is available
+    /// (skip-safe, following the visual-test convention).
+    #[allow(clippy::too_many_arguments)]
+    fn render_shadow_alpha_case(
+        shader_src: &str,
+        use_alpha_pipeline: bool,
+        flags: [u32; 4],
+        factor_alpha: f32,
+        cutoff: f32,
+        tex_size: u32,
+        tex_rgba: &[u8],
+    ) -> Option<Vec<u8>> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("shadow alpha test device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .ok()?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow alpha test shader"),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+        });
+
+        let uniform_layout = |label: &'static str, visibility: wgpu::ShaderStages| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            })
+        };
+        let camera_layout = uniform_layout(
+            "shadow test camera layout",
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        );
+        let model_layout = uniform_layout(
+            "shadow test model layout",
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        );
+        let light_uniform_layout =
+            uniform_layout("shadow test light layout", wgpu::ShaderStages::VERTEX);
+
+        let mut mat_entries = vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }];
+        for binding in 1..=10u32 {
+            let ty = if binding % 2 == 1 {
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            } else {
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+            };
+            mat_entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty,
+                count: None,
+            });
+        }
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow test material layout"),
+            entries: &mat_entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow test pipeline layout"),
+            bind_group_layouts: &[
+                &camera_layout,
+                &model_layout,
+                &light_uniform_layout,
+                &material_layout,
+            ],
+            push_constant_ranges: &[],
+        });
+
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow alpha depth"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let make_texture = |label: &'static str,
+                            w: u32,
+                            h: u32,
+                            data: &[u8],
+                            format: wgpu::TextureFormat|
+         -> (wgpu::Texture, wgpu::TextureView) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * w),
+                    rows_per_image: Some(h),
+                },
+                texture.size(),
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            (texture, view)
+        };
+        let (_base_tex, base_view) = make_texture(
+            "shadow alpha base color",
+            tex_size.max(1),
+            tex_size.max(1),
+            &tex_rgba[..(4 * tex_size.max(1) * tex_size.max(1)) as usize],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (_white_tex, white_view) = make_texture(
+            "shadow alpha white",
+            1,
+            1,
+            &[255, 255, 255, 255],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (_normal_tex, normal_view) = make_texture(
+            "shadow alpha normal",
+            1,
+            1,
+            &[128, 128, 255, 255],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (_black_tex, black_view) = make_texture(
+            "shadow alpha black",
+            1,
+            1,
+            &[0, 0, 0, 255],
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow alpha sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let camera_uniform = CameraUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0, 0.0, 0.0, 1.0],
+        };
+        let model_uniform = ModelUniform {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            object_flags: [1, 0, 0, 0],
+        };
+        let light_uniform = LightUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            params: [0.0, 0.0, 0.0, 0.0],
+            direction: [0.0, 0.0, 0.0, 0.0],
+            shadow_filter: [0.0, 1.0, 0.0, 0.0],
+        };
+        let material_uniform = PbrMaterialUniform {
+            base_color_factor: [1.0, 1.0, 1.0, factor_alpha],
+            emissive_and_cutoff: [0.0, 0.0, 0.0, cutoff],
+            pbr_factors: [0.0, 0.5, 0.0, 0.0],
+            flags,
+        };
+        let make_uniform = |label: &'static str, bytes: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let camera_buffer = make_uniform("shadow camera", bytemuck::bytes_of(&camera_uniform));
+        let model_buffer = make_uniform("shadow model", bytemuck::bytes_of(&model_uniform));
+        let light_buffer = make_uniform("shadow light", bytemuck::bytes_of(&light_uniform));
+        let material_buffer =
+            make_uniform("shadow material", bytemuck::bytes_of(&material_uniform));
+
+        let make_bg = |label: &'static str,
+                       layout: &wgpu::BindGroupLayout,
+                       entries: &[wgpu::BindGroupEntry]| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries,
+            })
+        };
+        let camera_bg = make_bg(
+            "shadow camera bg",
+            &camera_layout,
+            &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        );
+        let model_bg = make_bg(
+            "shadow model bg",
+            &model_layout,
+            &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: model_buffer.as_entire_binding(),
+            }],
+        );
+        let light_bg = make_bg(
+            "shadow light bg",
+            &light_uniform_layout,
+            &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: light_buffer.as_entire_binding(),
+            }],
+        );
+        let material_bg = make_bg(
+            "shadow material bg",
+            &material_layout,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: material_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&base_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&white_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&black_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+            ],
+        );
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow alpha test pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some(if use_alpha_pipeline {
+                    "vs_shadow_uv"
+                } else {
+                    "vs_shadow"
+                }),
+                buffers: &[Vertex::layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: use_alpha_pipeline.then(|| wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow"),
+                targets: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let (vertices, indices) = screen_quad();
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow alpha vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow alpha indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("shadow alpha encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow alpha pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &camera_bg, &[]);
+            pass.set_bind_group(1, &model_bg, &[]);
+            pass.set_bind_group(2, &light_bg, &[]);
+            pass.set_bind_group(3, &material_bg, &[]);
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+
+        // Binary readback: textureLoad depth -> 255 written / 0 clear.
+        let readback_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shadow depth readback shader"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "@group(0) @binding(0) var shadow_depth: texture_depth_2d;\n\
+                     @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n\
+                         var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n\
+                         return vec4<f32>(p[i], 0.0, 1.0);\n\
+                     }\n\
+                     @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n\
+                         let d = textureLoad(shadow_depth, vec2<i32>(pos.xy), 0);\n\
+                         let v = select(0.0, 1.0, d < 0.999);\n\
+                         return vec4<f32>(v, v, v, 1.0);\n\
+                     }"
+                    .into(),
+                ),
+            });
+        let readback_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow readback layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let comparison_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow readback sampler"),
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let readback_bg = make_bg(
+            "shadow readback bg",
+            &readback_layout,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&comparison_sampler),
+                },
+            ],
+        );
+        let readback_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadow readback pipeline layout"),
+                bind_group_layouts: &[&readback_layout],
+                push_constant_ranges: &[],
+            });
+        let readback_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow readback pipeline"),
+            layout: Some(&readback_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &readback_shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &readback_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let color_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow alpha readback target"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_target.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow alpha readback"),
+            size: (256 * SIZE) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("shadow readback encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow depth readback pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&readback_pipeline);
+            pass.set_bind_group(0, &readback_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().ok()?.ok()?;
+        let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+        {
+            let mapped = readback_buffer.slice(..).get_mapped_range();
+            for row in 0..SIZE as usize {
+                let src = row * 256;
+                let dst = row * SIZE as usize * 4;
+                pixels[dst..dst + SIZE as usize * 4]
+                    .copy_from_slice(&mapped[src..src + SIZE as usize * 4]);
+            }
+        }
+        readback_buffer.unmap();
+        Some(pixels)
+    }
+
+    fn solid_alpha_texture(size: u32, alpha: u8) -> Vec<u8> {
+        let mut data = vec![0u8; (size * size * 4) as usize];
+        for texel in data.chunks_exact_mut(4) {
+            texel[0] = 255;
+            texel[1] = 255;
+            texel[2] = 255;
+            texel[3] = alpha;
+        }
+        data
+    }
+
+    #[test]
+    fn shadow_opaque_caster_writes_depth() {
+        let pixels = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+        );
+        let Some(pixels) = pixels else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&pixels, 8, 8), 255);
+    }
+
+    #[test]
+    fn shadow_mask_opaque_texture_casts() {
+        let pixels = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 255),
+        );
+        let Some(pixels) = pixels else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&pixels, 8, 8), 255);
+    }
+
+    #[test]
+    fn shadow_mask_transparent_texture_discards() {
+        let pixels = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+        );
+        let Some(pixels) = pixels else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&pixels, 8, 8), 0);
+    }
+
+    #[test]
+    fn shadow_mask_checkerboard_casts_partially() {
+        let mut data = vec![0u8; (16 * 16 * 4) as usize];
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let alpha = if (x >= 8) ^ (y >= 8) { 0 } else { 255 };
+                let i = ((y * 16 + x) * 4) as usize;
+                data[i] = 255;
+                data[i + 1] = 255;
+                data[i + 2] = 255;
+                data[i + 3] = alpha;
+            }
+        }
+        let pixels = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &data,
+        );
+        let Some(pixels) = pixels else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        let tl = shadow_pixel(&pixels, 4, 4);
+        let tr = shadow_pixel(&pixels, 12, 4);
+        let bl = shadow_pixel(&pixels, 4, 12);
+        let br = shadow_pixel(&pixels, 12, 12);
+        assert_eq!(tl, br, "diagonal quadrants must match");
+        assert_eq!(tr, bl, "diagonal quadrants must match");
+        assert_ne!(tl, tr, "checkerboard must cast partially");
+    }
+
+    #[test]
+    fn shadow_alpha_cutoff_changes_result() {
+        let keeps = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.25,
+            16,
+            &solid_alpha_texture(16, 102),
+        );
+        let discards = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 102),
+        );
+        let (Some(keeps), Some(discards)) = (keeps, discards) else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&keeps, 8, 8), 255);
+        assert_eq!(shadow_pixel(&discards, 8, 8), 0);
+    }
+
+    #[test]
+    fn shadow_alpha_factor_alpha_counts() {
+        let discarded = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            0.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 255),
+        );
+        let Some(pixels) = discarded else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&pixels, 8, 8), 0);
+    }
+
+    #[test]
+    fn shadow_alpha_missing_texture_uses_factor_only() {
+        // flags.x bit0 clear: no texture sample; factor alpha decides.
+        let kept = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [0, 1, 0, 0],
+            1.0,
+            0.5,
+            1,
+            &solid_alpha_texture(1, 0),
+        );
+        let discarded = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [0, 1, 0, 0],
+            0.0,
+            0.5,
+            1,
+            &solid_alpha_texture(1, 0),
+        );
+        let (Some(kept), Some(discarded)) = (kept, discarded) else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&kept, 8, 8), 255);
+        assert_eq!(shadow_pixel(&discarded, 8, 8), 0);
+    }
+
+    #[test]
+    fn shadow_mask_single_texel_lands_at_uv_origin_corner() {
+        // Pins UV orientation end-to-end: data texel (0,0) has
+        // uv ~(0,0), which the screen quad maps to the bottom-left
+        // framebuffer texel (row 15), not the top-left.
+        let mut data = solid_alpha_texture(16, 0);
+        data[3] = 255; // texel (0,0) alpha
+        let pixels = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &data,
+        );
+        let Some(pixels) = pixels else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&pixels, 0, 15), 255, "uv-origin texel corner");
+        assert_eq!(shadow_pixel(&pixels, 0, 0), 0);
+        assert_eq!(shadow_pixel(&pixels, 15, 15), 0);
+        assert_eq!(shadow_pixel(&pixels, 8, 8), 0);
+    }
+
+    #[test]
+    fn shadow_blend_caster_casts_solid() {
+        // RE-004 policy: Blend keeps the pre-existing solid-caster
+        // semantics via the plain pipeline (documented limitation).
+        let pixels = render_shadow_alpha_case(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 2, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+        );
+        let Some(pixels) = pixels else {
+            eprintln!("Skipping shadow alpha test: no adapter");
+            return;
+        };
+        assert_eq!(shadow_pixel(&pixels, 8, 8), 255);
+    }
+
+    #[test]
+    fn shadow_alpha_pipeline_all_variants() {
+        for (name, src) in [
+            ("fast", include_str!("shader_fast.wgsl")),
+            ("standard", include_str!("shader_standard.wgsl")),
+            ("quality", include_str!("shader_quality.wgsl")),
+        ] {
+            let pixels = render_shadow_alpha_case(
+                src,
+                true,
+                [1, 1, 0, 0],
+                1.0,
+                0.5,
+                16,
+                &solid_alpha_texture(16, 0),
+            );
+            let Some(pixels) = pixels else {
+                eprintln!("Skipping shadow alpha test ({name}): no adapter");
+                return;
+            };
+            assert_eq!(
+                shadow_pixel(&pixels, 8, 8),
+                0,
+                "{name} variant must discard fully transparent mask"
+            );
+        }
+    }
+
     /// RE-003 Phase 0: diagnostic probe for GPU timestamp-query support.
     ///
     /// For each requested backend separately (production device creation
@@ -3461,121 +4549,123 @@ mod visual_tests {
                 continue;
             };
 
-            let mut slot = GpuTimestampSlot::new(&device, 0);
-            slot.state = GpuSlotState::Recording;
-            slot.frame_id = Some(7);
-            slot.recorded[GPU_TS_SURFACE_MAIN] = true;
+            for pair in [GPU_TS_SURFACE_MAIN, GPU_TS_SHADOW] {
+                let mut slot = GpuTimestampSlot::new(&device, 0);
+                slot.state = GpuSlotState::Recording;
+                slot.frame_id = Some(7);
+                slot.recorded[pair] = true;
 
-            let target = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("gpu roundtrip target"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gpu roundtrip encoder"),
-            });
-            {
-                let begin = GPU_TS_SURFACE_MAIN as u32 * 2;
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("gpu roundtrip pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
-                        query_set: &slot.query_set,
-                        beginning_of_pass_write_index: Some(begin),
-                        end_of_pass_write_index: Some(begin + 1),
-                    }),
-                    occlusion_query_set: None,
+                let target = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("gpu roundtrip target"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
                 });
-            }
-            let offset = GPU_TS_SURFACE_MAIN as u64 * GPU_TS_STRIDE;
-            encoder.resolve_query_set(
-                &slot.query_set,
-                GPU_TS_SURFACE_MAIN as u32 * 2..GPU_TS_SURFACE_MAIN as u32 * 2 + 2,
-                &slot.resolve_buffer,
-                offset,
-            );
-            encoder.copy_buffer_to_buffer(
-                &slot.resolve_buffer,
-                0,
-                &slot.readback_buffer,
-                0,
-                GPU_TS_BUFFER_SIZE,
-            );
-            queue.submit([encoder.finish()]);
+                let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-            let (tx, rx) = std::sync::mpsc::channel();
-            slot.readback_buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = tx.send(result);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu roundtrip encoder"),
                 });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            let mapped_result = rx
-                .recv()
-                .expect("gpu roundtrip map_async callback must fire");
-            assert!(
-                mapped_result.is_ok(),
-                "[gpu-roundtrip] {name}: map_async failed: {:?}",
-                mapped_result.err()
-            );
-            let ticks = {
-                let mapped = slot.readback_buffer.slice(..).get_mapped_range();
-                let base = offset as usize;
-                let read_tick = |at: usize| -> u64 {
-                    let mut bytes = [0u8; 8];
-                    bytes.copy_from_slice(&mapped[at..at + 8]);
-                    u64::from_le_bytes(bytes)
+                {
+                    let begin = pair as u32 * 2;
+                    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("gpu roundtrip pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                            query_set: &slot.query_set,
+                            beginning_of_pass_write_index: Some(begin),
+                            end_of_pass_write_index: Some(begin + 1),
+                        }),
+                        occlusion_query_set: None,
+                    });
+                }
+                let offset = pair as u64 * GPU_TS_STRIDE;
+                encoder.resolve_query_set(
+                    &slot.query_set,
+                    pair as u32 * 2..pair as u32 * 2 + 2,
+                    &slot.resolve_buffer,
+                    offset,
+                );
+                encoder.copy_buffer_to_buffer(
+                    &slot.resolve_buffer,
+                    0,
+                    &slot.readback_buffer,
+                    0,
+                    GPU_TS_BUFFER_SIZE,
+                );
+                queue.submit([encoder.finish()]);
+
+                let (tx, rx) = std::sync::mpsc::channel();
+                slot.readback_buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = tx.send(result);
+                    });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let mapped_result = rx
+                    .recv()
+                    .expect("gpu roundtrip map_async callback must fire");
+                assert!(
+                    mapped_result.is_ok(),
+                    "[gpu-roundtrip] {name}: map_async failed: {:?}",
+                    mapped_result.err()
+                );
+                let ticks = {
+                    let mapped = slot.readback_buffer.slice(..).get_mapped_range();
+                    let base = offset as usize;
+                    let read_tick = |at: usize| -> u64 {
+                        let mut bytes = [0u8; 8];
+                        bytes.copy_from_slice(&mapped[at..at + 8]);
+                        u64::from_le_bytes(bytes)
+                    };
+                    (read_tick(base), read_tick(base + 8))
                 };
-                (read_tick(base), read_tick(base + 8))
-            };
-            slot.readback_buffer.unmap();
+                slot.readback_buffer.unmap();
 
-            let period = queue.get_timestamp_period();
-            let duration_ms = crate::performance::timestamp_pair_duration_ms(
-                Some(ticks.0),
-                Some(ticks.1),
-                period,
-            );
-            assert!(
-                ticks.1 >= ticks.0,
-                "[gpu-roundtrip] {name}: end tick {} before begin {}",
-                ticks.1,
-                ticks.0
-            );
-            assert_eq!(
-                duration_ms.is_some(),
-                true,
-                "[gpu-roundtrip] {name}: ticks {}..{} period {period} must convert",
-                ticks.0,
-                ticks.1
-            );
-            eprintln!(
-                "[gpu-roundtrip] {name}: ticks {}..{} period={} duration_ms={:?}",
-                ticks.0,
-                ticks.1,
-                period,
-                duration_ms.unwrap()
-            );
+                let period = queue.get_timestamp_period();
+                let duration_ms = crate::performance::timestamp_pair_duration_ms(
+                    Some(ticks.0),
+                    Some(ticks.1),
+                    period,
+                );
+                assert!(
+                    ticks.1 >= ticks.0,
+                    "[gpu-roundtrip] {name}: end tick {} before begin {}",
+                    ticks.1,
+                    ticks.0
+                );
+                assert_eq!(
+                    duration_ms.is_some(),
+                    true,
+                    "[gpu-roundtrip] {name}: ticks {}..{} period {period} must convert",
+                    ticks.0,
+                    ticks.1
+                );
+                eprintln!(
+                    "[gpu-roundtrip] {name} pair={pair}: ticks {}..{} period={} duration_ms={:?}",
+                    ticks.0,
+                    ticks.1,
+                    period,
+                    duration_ms.unwrap()
+                );
+            }
         }
     }
 
@@ -4050,6 +5140,38 @@ enum GpuSlotState {
     Submitted,
 }
 
+/// Frame-aligned shadow-missing reason upgrade: only a frame that
+/// both skipped the shadow pair *and* reused the persistent map
+/// earns the specific `PersistentMap` reason; everything else stays
+/// neutral. Pure so the attribution rule is unit-testable.
+fn shadow_not_measured_reason(
+    shadow_pair_recorded: bool,
+    persistent_reuse: bool,
+) -> Option<crate::performance::ShadowNotMeasuredReason> {
+    (!shadow_pair_recorded && persistent_reuse)
+        .then_some(crate::performance::ShadowNotMeasuredReason::PersistentMap)
+}
+
+/// Which shadow pipeline a caster needs, from its CPU material
+/// metadata. Pure so the mode×sidedness matrix is unit-testable
+/// (Blend deliberately maps to the plain pipelines: solid caster).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShadowPipeKind {
+    PlainBack,
+    PlainNoCull,
+    AlphaBack,
+    AlphaNoCull,
+}
+
+fn select_shadow_pipe(alpha_mode: AlphaMode, double_sided: bool) -> ShadowPipeKind {
+    match (alpha_mode, double_sided) {
+        (AlphaMode::Mask, false) => ShadowPipeKind::AlphaBack,
+        (AlphaMode::Mask, true) => ShadowPipeKind::AlphaNoCull,
+        (_, true) => ShadowPipeKind::PlainNoCull,
+        (_, false) => ShadowPipeKind::PlainBack,
+    }
+}
+
 /// First slot whose state is `Free`, if any. Pure helper so the ring
 /// claiming policy is unit-testable without GPU resources.
 fn first_free_gpu_slot(mut states: impl Iterator<Item = GpuSlotState>) -> Option<usize> {
@@ -4170,6 +5292,12 @@ pub struct Renderer {
     pub shadow_sample_view: wgpu::TextureView,
     pub shadow_sampler: wgpu::Sampler,
     pub shadow_pipeline: wgpu::RenderPipeline,
+    /// No-cull variant for double-sided casters (plain depth).
+    pub shadow_pipeline_no_cull: wgpu::RenderPipeline,
+    /// Alpha-tested variant (`fs_shadow`) for Mask casters.
+    pub shadow_pipeline_alpha: wgpu::RenderPipeline,
+    /// Alpha-tested + no-cull variant for double-sided Mask casters.
+    pub shadow_pipeline_alpha_no_cull: wgpu::RenderPipeline,
     pub shadow_pipeline_layout: wgpu::PipelineLayout,
     pub depth_view: Option<wgpu::TextureView>,
     pub msaa_view: Option<wgpu::TextureView>,
@@ -4253,7 +5381,7 @@ pub struct Renderer {
         HashMap<(Handle<MeshAsset>, ModelKey), (wgpu::Buffer, wgpu::BindGroup)>,
     /// Last transform written to each model buffer. Static entities skip the
     /// matrix inverse and uniform upload while their transform is unchanged.
-    model_transforms: HashMap<(Handle<MeshAsset>, ModelKey), Mat4>,
+    model_transforms: HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)>,
     /// Scratch buffer for `sync_world_renderables`; keeps the per-viewport-frame
     /// entity scan allocation-free.
     sync_scratch: Vec<(Entity, Option<Renderable>)>,
@@ -4261,7 +5389,6 @@ pub struct Renderer {
     /// scan is only needed when this set changes; pending uploads are retried
     /// independently every frame.
     active_gpu_keys: Vec<(u64, u64)>,
-    pub _shader_variant: PhantomData<ShaderVariant>,
 }
 
 /// Remove per-entity GPU resources (model buffers / bind groups) whose key is no longer
@@ -4839,6 +5966,70 @@ impl Renderer {
             cache: None,
         });
 
+        // RE-004 shadow variants: same layout/depth state, differing
+        // only in cull mode and the alpha-test fragment stage.
+        let shadow_depth_stencil = || {
+            Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            })
+        };
+        let shadow_primitive_no_cull = wgpu::PrimitiveState {
+            cull_mode: None,
+            ..primitive
+        };
+        let make_shadow_variant = |label: &'static str,
+                                   vertex_entry: &'static str,
+                                   fragment_entry: Option<&'static str>,
+                                   prim: wgpu::PrimitiveState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&shadow_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vertex_entry),
+                    buffers: &[Vertex::layout()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: fragment_entry.map(|entry| wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    targets: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: prim,
+                depth_stencil: shadow_depth_stencil(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let shadow_pipeline_no_cull = make_shadow_variant(
+            "shadow pipeline no cull",
+            "vs_shadow",
+            None,
+            shadow_primitive_no_cull,
+        );
+        let shadow_pipeline_alpha = make_shadow_variant(
+            "shadow pipeline alpha",
+            "vs_shadow_uv",
+            Some("fs_shadow"),
+            primitive,
+        );
+        let shadow_pipeline_alpha_no_cull = make_shadow_variant(
+            "shadow pipeline alpha no cull",
+            "vs_shadow_uv",
+            Some("fs_shadow"),
+            shadow_primitive_no_cull,
+        );
+
         let vertex_data = cube_vertices();
         let vertex_bytes: &[u8] = bytemuck::cast_slice(&vertex_data);
         let index_data: [u16; CUBE_INDEX_COUNT as usize] = cube_indices();
@@ -5071,6 +6262,19 @@ impl Renderer {
                 material_buffer,
                 material_bind_group,
                 material_bind_group_layout: layout.clone(),
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                alpha_cutoff: uniform.emissive_and_cutoff[3],
+                base_color_factor: uniform.base_color_factor,
+                texture_asset_ids: [None, None, None, None, None],
+                texture_views: [
+                    white_view.clone(),
+                    white_view.clone(),
+                    normal_view.clone(),
+                    black_view.clone(),
+                    black_view.clone(),
+                ],
+                material_sampler: sampler.clone(),
             }
         };
 
@@ -5342,6 +6546,9 @@ impl Renderer {
             shadow_sample_view,
             shadow_sampler,
             shadow_pipeline,
+            shadow_pipeline_no_cull,
+            shadow_pipeline_alpha,
+            shadow_pipeline_alpha_no_cull,
             shadow_pipeline_layout,
             depth_view: None,
             msaa_view: None,
@@ -5411,7 +6618,6 @@ impl Renderer {
             model_transforms: HashMap::new(),
             sync_scratch: Vec::new(),
             active_gpu_keys: Vec::new(),
-            _shader_variant: PhantomData,
         };
         // Initialize render targets (depth, MSAA, scene texture for post-processing)
         renderer.configure_targets();
@@ -5511,15 +6717,6 @@ impl Renderer {
             }
         }
 
-        // DIAG-TEMP
-        eprintln!(
-            "[shadow-diag] apply quality={:?} resolution={} render_scale={} msaa={}",
-            settings.shadow_quality,
-            settings.shadow_map_resolution,
-            settings.render_scale_percent,
-            settings.msaa_samples
-        );
-
         self.set_render_scale(settings.render_scale_percent);
         self.set_msaa_samples(settings.msaa_samples);
         self.set_post_processing(settings.post_processing);
@@ -5573,13 +6770,6 @@ impl Renderer {
         });
         self.shadow_depth_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.shadow_sample_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // DIAG-TEMP
-        eprintln!(
-            "[shadow-diag] shadow texture recreated requested={} actual={}x{}",
-            resolution,
-            self.shadow_depth_texture.width(),
-            self.shadow_depth_texture.height()
-        );
         self.shadow_depth_texture = texture;
         self.shadow_map_resolution = resolution;
         // Rebuild the light bind group so it references the new shadow view.
@@ -5658,12 +6848,64 @@ impl Renderer {
 
     /// Record the exact inputs of the next shadow map encoding, reusing the
     /// previous state's renderable buffer when one exists.
-    fn record_shadow_state(&mut self, snapshot: &RenderSnapshot) {
+    /// Fingerprint of caster material semantics (alpha mode/cutoff/
+    /// factor/texture revision) behind their handles, so in-place
+    /// material edits invalidate the persistent shadow map even
+    /// when every handle stayed the same.
+    fn shadow_material_fingerprint(&self, snapshot: &RenderSnapshot) -> u64 {
+        let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+        for inst in shadow_casters(&snapshot.renderables) {
+            state = shadow_fingerprint_mix(state, inst.renderable.material.id());
+            state = shadow_fingerprint_mix(state, inst.entity.to_bits());
+            if let Some(material) = self.material_assets.get_ref(inst.renderable.material) {
+                let mode = match material.alpha_mode {
+                    AlphaMode::Opaque => 0,
+                    AlphaMode::Mask => 1,
+                    AlphaMode::Blend => 2,
+                };
+                state = shadow_fingerprint_mix(state, mode);
+                state = shadow_fingerprint_mix(state, u64::from(material.double_sided));
+                state = shadow_fingerprint_mix(state, u64::from(material.alpha_cutoff.to_bits()));
+                state = shadow_fingerprint_mix(
+                    state,
+                    u64::from(material.base_color_factor[3].to_bits()),
+                );
+                // Every intended texture slot contributes its asset
+                // id plus current upload revision (0 while not yet
+                // uploaded), so a texture arriving or being replaced
+                // after the material changes the fingerprint.
+                for tex_id in &material.texture_asset_ids {
+                    let (lo, hi, revision) = match tex_id {
+                        Some(asset_id) => {
+                            let revision = self
+                                .texture_assets
+                                .get_by_asset_id(*asset_id)
+                                .and_then(|handle| self.texture_assets.get_ref(handle))
+                                .map_or(0, |texture| texture.revision);
+                            let uuid = asset_id.0.as_u128();
+                            (uuid as u64, (uuid >> 64) as u64, revision)
+                        }
+                        None => (0, 0, 0),
+                    };
+                    state = shadow_fingerprint_mix(state, lo);
+                    state = shadow_fingerprint_mix(state, hi);
+                    state = shadow_fingerprint_mix(state, revision);
+                }
+            }
+        }
+        state
+    }
+
+    fn record_shadow_state(&mut self, snapshot: &RenderSnapshot, material_fingerprint: u64) {
         let quality = self.shadow_quality;
         match &mut self.shadow_state {
-            Some(state) => state.refresh_from_snapshot(snapshot, quality),
+            Some(state) => state.refresh_from_snapshot(snapshot, quality, material_fingerprint),
             None => {
-                self.shadow_state = Some(ShadowFrameState::from_snapshot(snapshot, quality));
+                self.shadow_state = Some(ShadowFrameState::from_snapshot(
+                    snapshot,
+                    quality,
+                    material_fingerprint,
+                ));
             }
         }
     }
@@ -5796,11 +7038,15 @@ impl Renderer {
     /// Rebuild and cache the light uniform for `snapshot`. Callers write the
     /// returned value to the light buffer once.
     fn rebuild_light_uniform(&mut self, snapshot: &RenderSnapshot) -> LightUniform {
-        let scene_bounds = compute_shadow_caster_bounds(&snapshot.renderables, &self.mesh_assets);
+        let scene_bounds = compute_shadow_caster_bounds(
+            &snapshot.renderables,
+            &self.mesh_assets,
+            &self.material_assets,
+        );
         let light = build_light_uniform(
             snapshot.directional_light,
             scene_bounds,
-            self.shadow_quality.pass_enabled(),
+            self.shadow_quality.pass_enabled() && snapshot.directional_light_casts,
             self.shadow_quality.filter_settings(),
         );
         self.last_light_uniform = Some(light);
@@ -5823,12 +7069,12 @@ impl Renderer {
         // The shadow map is a persistent texture. Re-encode it only when the
         // casters, the directional light or the shadow quality changed; camera
         // movement and window resizing leave it untouched.
-        let shadow_state_matches = self
-            .shadow_state
-            .as_ref()
-            .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
+        let material_fingerprint = self.shadow_material_fingerprint(snapshot);
+        let shadow_state_matches = self.shadow_state.as_ref().is_some_and(|state| {
+            state.matches(snapshot, self.shadow_quality, material_fingerprint)
+        });
         if !shadow_state_matches {
-            self.record_shadow_state(snapshot);
+            self.record_shadow_state(snapshot, material_fingerprint);
             self.shadow_pass_encoded = false;
             self.last_light_uniform = None;
         }
@@ -5867,6 +7113,7 @@ impl Renderer {
                     instance.entity,
                     instance.renderable,
                     instance.global_transform,
+                    instance.receive_shadows,
                 );
             }
         }
@@ -5878,6 +7125,7 @@ impl Renderer {
         mesh_handle: Handle<MeshAsset>,
         key_id: u64,
         transform: Mat4,
+        receive_shadows: bool,
     ) {
         let key = (mesh_handle.id(), key_id);
         let cache_key = (mesh_handle, key);
@@ -5890,6 +7138,7 @@ impl Renderer {
             .mesh_assets
             .get_ref(mesh_handle)
             .is_some_and(|mesh| !mesh.model_buffers.contains_key(&key));
+        let mut created_model_buffer = false;
         if needs_model_buffer {
             // A new buffer starts empty, so any cached transform for the old
             // buffer must not suppress the upload below.
@@ -5912,6 +7161,7 @@ impl Renderer {
                 });
                 mesh_mut.model_buffers.insert(key, buffer);
                 mesh_mut.model_bind_groups.insert(key, bind_group);
+                created_model_buffer = true;
             } else {
                 // Another subsystem temporarily holds an `Arc<MeshAsset>` clone, so
                 // `Arc::get_mut` cannot hand out `&mut`. Keep ownership in the renderer
@@ -5953,12 +7203,20 @@ impl Renderer {
                 return;
             }
         }
+        if created_model_buffer && key_id != 0 {
+            // A caster whose model bind group was missing when the
+            // persistent map was recorded can now draw; the recorded
+            // state must not suppress the re-encode. The preview
+            // sentinel (key_id 0) is not a scene caster: creating
+            // its buffer must not bust the persistent map.
+            self.invalidate_shadow_map();
+        }
         // Static entities keep the same transform for many frames; skip the
         // matrix inverse and the uniform write while nothing changed.
         if self
             .model_transforms
             .get(&cache_key)
-            .is_some_and(|cached| *cached == transform)
+            .is_some_and(|cached| *cached == (transform, receive_shadows))
         {
             return;
         }
@@ -5968,7 +7226,7 @@ impl Renderer {
                 glam::Mat3::from_mat4(transform.inverse()).transpose(),
             )
             .to_cols_array_2d(),
-            object_flags: [1, 0, 0, 0],
+            object_flags: [u32::from(receive_shadows), 0, 0, 0],
         };
         let buffer = self
             .mesh_assets
@@ -5977,13 +7235,25 @@ impl Renderer {
         if let Some(buffer) = buffer {
             self.queue
                 .write_buffer(&buffer, 0, bytemuck::bytes_of(&model));
-            self.model_transforms.insert(cache_key, transform);
+            self.model_transforms
+                .insert(cache_key, (transform, receive_shadows));
         }
     }
 
     /// Sync the per-instance model buffer for one renderable.
-    fn sync_model_buffer(&mut self, entity: Entity, renderable: Renderable, transform: Mat4) {
-        self.sync_mesh_transform(renderable.mesh, entity.to_bits(), transform);
+    fn sync_model_buffer(
+        &mut self,
+        entity: Entity,
+        renderable: Renderable,
+        transform: Mat4,
+        receive_shadows: bool,
+    ) {
+        self.sync_mesh_transform(
+            renderable.mesh,
+            entity.to_bits(),
+            transform,
+            receive_shadows,
+        );
     }
 
     /// Drop per-entity GPU resources whose entity no longer has a `Renderable`.
@@ -6214,32 +7484,17 @@ impl Renderer {
             0.0,
             0.0,
         ];
-        // Derive flags
-        let mut flags = 0u32;
-        if material_data.base_color_texture.is_some() {
-            flags |= 1 << 0;
-        }
-        if material_data.metallic_roughness_texture.is_some() {
-            flags |= 1 << 1;
-        }
-        if material_data.normal_texture.is_some() {
-            flags |= 1 << 2;
-        }
-        if material_data.occlusion_texture.is_some() {
-            flags |= 1 << 3;
-        }
-        if material_data.emissive_texture.is_some() {
-            flags |= 1 << 4;
-        }
-        match material_data.alpha_mode {
-            crate::gltf_importer::AlphaMode::Opaque => {}
-            crate::gltf_importer::AlphaMode::Mask => flags |= 1 << 16,
-            crate::gltf_importer::AlphaMode::Blend => flags |= 1 << 17,
-        }
-        if material_data.double_sided {
-            flags |= 1 << 18;
-        }
-        uniform.flags = [flags, 0, 0, 0];
+        // Pack flags in the layout the shaders read (texture bits in
+        // flags[0], alpha mode in flags[1], double-sided in flags[2]).
+        uniform.flags = pack_material_flags(
+            material_data.base_color_texture.is_some(),
+            material_data.metallic_roughness_texture.is_some(),
+            material_data.normal_texture.is_some(),
+            material_data.occlusion_texture.is_some(),
+            material_data.emissive_texture.is_some(),
+            material_data.alpha_mode,
+            material_data.double_sided,
+        );
 
         let material_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("material pbr {}", asset_id)),
@@ -6330,6 +7585,28 @@ impl Renderer {
         });
 
         // (fallback handling now done via resolve_view closures above)
+        let texture_asset_ids = [
+            material_data
+                .base_color_texture
+                .as_ref()
+                .map(|tr| tr.texture_id),
+            material_data
+                .metallic_roughness_texture
+                .as_ref()
+                .map(|tr| tr.texture_id),
+            material_data
+                .normal_texture
+                .as_ref()
+                .map(|tr| tr.texture_id),
+            material_data
+                .occlusion_texture
+                .as_ref()
+                .map(|tr| tr.texture_id),
+            material_data
+                .emissive_texture
+                .as_ref()
+                .map(|tr| tr.texture_id),
+        ];
         let material_asset = MaterialAsset {
             material_buffer,
             material_bind_group,
@@ -6338,6 +7615,19 @@ impl Renderer {
             pipeline_4x: p4.clone(),
             wireframe_pipeline_1x: wp1.clone(),
             wireframe_pipeline_4x: wp4.clone(),
+            alpha_mode: material_data.alpha_mode,
+            double_sided: material_data.double_sided,
+            alpha_cutoff: material_data.alpha_cutoff,
+            base_color_factor: material_data.base_color_factor,
+            texture_asset_ids,
+            texture_views: [
+                base_color_view.clone(),
+                mr_view.clone(),
+                normal_view.clone(),
+                occlusion_view.clone(),
+                emissive_view.clone(),
+            ],
+            material_sampler: self.scene_sampler.clone(),
         };
         let handle =
             self.material_assets
@@ -6425,6 +7715,7 @@ impl Renderer {
             is_srgb: true,
             is_normal_map: false,
             mip_levels: 1,
+            revision,
         };
         let handle =
             self.texture_assets
@@ -6440,6 +7731,89 @@ impl Renderer {
         self.gpu_registry.record_uploaded_texture();
         // Alpha textures participate in the shadow alpha-mask test.
         self.invalidate_shadow_map();
+        // Materials captured the previous TextureView at upload time;
+        // rebuild their bind groups against the replacement texture
+        // so neither the main pass nor the shadow alpha test keeps
+        // sampling stale content behind the same handle.
+        let new_view = self
+            .texture_assets
+            .get(handle)
+            .map(|texture| texture.view.clone());
+        if let Some(new_view) = new_view {
+            let dependents: Vec<Handle<MaterialAsset>> = self
+                .material_assets
+                .iter()
+                .filter(|(_, material)| material.texture_asset_ids.contains(&Some(asset_id)))
+                .map(|(material_handle, _)| *material_handle)
+                .collect();
+            for material_handle in dependents {
+                let Some(material) = self.material_assets.get_mut(material_handle) else {
+                    continue;
+                };
+                for (view, intended) in material
+                    .texture_views
+                    .iter_mut()
+                    .zip(material.texture_asset_ids.iter())
+                {
+                    if *intended == Some(asset_id) {
+                        *view = new_view.clone();
+                    }
+                }
+                let views = &material.texture_views;
+                let sampler = &material.material_sampler;
+                material.material_bind_group =
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("material bind group (texture refreshed)"),
+                        layout: &material.material_bind_group_layout.clone(),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: material.material_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&views[0]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&views[1]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(&views[2]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::TextureView(&views[3]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 9,
+                                resource: wgpu::BindingResource::TextureView(&views[4]),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 10,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                        ],
+                    });
+            }
+        }
         Ok(handle)
     }
 
@@ -6450,6 +7824,7 @@ impl Renderer {
         if let Some(handle) = self.mesh_assets.remove_key(&key.to_string()) {
             self.mesh_assets.remove(handle);
             self.gpu_registry.mark_stale(handle.asset_id());
+            self.invalidate_shadow_map();
         }
     }
 
@@ -6474,6 +7849,11 @@ impl Renderer {
     pub fn invalidate_asset(&mut self, asset_id: crate::asset_database::AssetId) {
         self.gpu_registry.mark_stale(asset_id);
         self.gpu_registry.record_reimport();
+        // The stale asset may be a caster/material/texture: force a
+        // shadow re-encode so its silhouette is rebuilt from
+        // whatever resources remain (stale buffers stay drawable
+        // until re-upload, consistent with the main pass).
+        self.invalidate_shadow_map();
     }
 
     /// Completely unload an asset from GPU buffers, texture views, and asset managers.
@@ -6482,6 +7862,7 @@ impl Renderer {
         self.material_assets.remove_by_asset_id(asset_id);
         self.texture_assets.remove_by_asset_id(asset_id);
         self.gpu_registry.mark_unloaded(asset_id);
+        self.invalidate_shadow_map();
     }
 
     /// Render a hardware-accelerated preview of a mesh with a material into an offscreen texture.
@@ -6564,7 +7945,7 @@ impl Renderer {
         // scene update to rebuild the cached uniform.
         self.last_light_uniform = None;
 
-        self.sync_mesh_transform(mesh_handle, 0, Mat4::IDENTITY);
+        self.sync_mesh_transform(mesh_handle, 0, Mat4::IDENTITY, true);
 
         let color_view = self.preview_view.as_ref()?.clone();
         let depth_view = self.preview_depth.as_ref()?.clone();
@@ -6877,6 +8258,7 @@ impl Renderer {
                     instance.entity,
                     instance.renderable,
                     instance.global_transform,
+                    instance.receive_shadows,
                 );
             }
         }
@@ -6891,13 +8273,13 @@ impl Renderer {
 
         // Reuse the shadow map the surface pass already encoded; the matrix and
         // casters are identical unless the UI changed the world after `update`.
-        let shadow_state_matches = self
-            .shadow_state
-            .as_ref()
-            .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
+        let material_fingerprint = self.shadow_material_fingerprint(snapshot);
+        let shadow_state_matches = self.shadow_state.as_ref().is_some_and(|state| {
+            state.matches(snapshot, self.shadow_quality, material_fingerprint)
+        });
         if !self.shadow_pass_encoded || !shadow_state_matches {
             self.encode_shadow_pass(&mut encoder, snapshot);
-        } else {
+        } else if self.shadow_quality.pass_enabled() && snapshot.directional_light_casts {
             self.gpu_shadow_persistent_reuse = true;
         }
 
@@ -7144,9 +8526,11 @@ impl Renderer {
                             (None, None),
                             self.gpu_timestamp_period_ns,
                         );
-                        if !slot.recorded[GPU_TS_SHADOW] && slot.shadow_persistent_reuse {
-                            timings.shadow_not_measured =
-                                Some(crate::performance::ShadowNotMeasuredReason::PersistentMap);
+                        if let Some(reason) = shadow_not_measured_reason(
+                            slot.recorded[GPU_TS_SHADOW],
+                            slot.shadow_persistent_reuse,
+                        ) {
+                            timings.shadow_not_measured = Some(reason);
                         }
                         if let Some(frame_id) = slot.frame_id {
                             completed.push((frame_id, timings));
@@ -7175,15 +8559,16 @@ impl Renderer {
         // Record the exact inputs this map is built from. Normally the state
         // already matches (update() compared it); this also covers the editor
         // viewport re-encoding after a UI edit in the same frame.
+        let material_fingerprint = self.shadow_material_fingerprint(snapshot);
         if !self
             .shadow_state
             .as_ref()
-            .is_some_and(|state| state.matches(snapshot, self.shadow_quality))
+            .is_some_and(|state| state.matches(snapshot, self.shadow_quality, material_fingerprint))
         {
-            self.record_shadow_state(snapshot);
+            self.record_shadow_state(snapshot, material_fingerprint);
         }
         self.shadow_pass_encoded = true;
-        if !self.shadow_quality.pass_enabled() {
+        if !self.shadow_quality.pass_enabled() || !snapshot.directional_light_casts {
             self.shadow_pass_draw_calls = 0;
             self.shadow_caster_count = 0;
             self.shadow_sampling_enabled = false;
@@ -7215,7 +8600,13 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            pass.set_pipeline(&self.shadow_pipeline);
+            // Per-caster pipeline selection: Mask materials need the
+            // alpha-test fragment stage; double-sided materials need
+            // no back-face culling or their silhouettes vanish when
+            // seen from behind in light space. Blend deliberately
+            // uses the plain pipelines (solid caster; documented
+            // RE-004 limitation).
+            let mut current_pipe: Option<ShadowPipeKind> = None;
 
             for inst in shadow_casters(&snapshot.renderables) {
                 let renderable = inst.renderable;
@@ -7225,10 +8616,24 @@ impl Renderer {
                 ) else {
                     continue;
                 };
+                if !Self::bounds_allow_draw(&mesh.bounds) {
+                    continue;
+                }
                 let key = (renderable.mesh.id(), inst.entity.to_bits());
                 let Some(model_group) = mesh.model_bind_groups.get(&key) else {
                     continue;
                 };
+
+                let wanted = select_shadow_pipe(material.alpha_mode, material.double_sided);
+                if current_pipe != Some(wanted) {
+                    pass.set_pipeline(match wanted {
+                        ShadowPipeKind::PlainBack => &self.shadow_pipeline,
+                        ShadowPipeKind::PlainNoCull => &self.shadow_pipeline_no_cull,
+                        ShadowPipeKind::AlphaBack => &self.shadow_pipeline_alpha,
+                        ShadowPipeKind::AlphaNoCull => &self.shadow_pipeline_alpha_no_cull,
+                    });
+                    current_pipe = Some(wanted);
+                }
 
                 caster_count += 1;
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -7265,13 +8670,13 @@ impl Renderer {
 
         // Encode the shadow pass only when the persistent map is stale. Static
         // scenes reuse the previous frame's depth map.
-        let shadow_state_matches = self
-            .shadow_state
-            .as_ref()
-            .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
+        let material_fingerprint = self.shadow_material_fingerprint(snapshot);
+        let shadow_state_matches = self.shadow_state.as_ref().is_some_and(|state| {
+            state.matches(snapshot, self.shadow_quality, material_fingerprint)
+        });
         if !self.shadow_pass_encoded || !shadow_state_matches {
             self.encode_shadow_pass(&mut encoder, snapshot);
-        } else {
+        } else if self.shadow_quality.pass_enabled() && snapshot.directional_light_casts {
             self.gpu_shadow_persistent_reuse = true;
         }
 

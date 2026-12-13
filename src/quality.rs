@@ -68,9 +68,6 @@ pub struct EffectiveRenderSettings {
     pub render_scale_percent: u32,
     pub texture_lod_bias: i32,
     pub shadow_quality: ShadowQuality,
-    /// PCF filtering parameters derived from `shadow_quality`. Carried here so
-    /// the renderer never keeps a second copy of shadow quality state.
-    pub shadow_filter: ShadowFilterSettings,
     pub shadow_map_resolution: u32,
     pub post_processing: bool,
     pub shader_variant: ShaderVariant,
@@ -151,7 +148,7 @@ impl ShadowQuality {
 
 /// PCF filtering parameters derived from a `ShadowQuality` level.
 ///
-/// `sample_count` is the number of `textureSampleCompare` calls per fragment
+/// `sample_count` is the number of `textureSampleCompareLevel` calls per fragment
 /// (the comparison sampler itself still applies hardware linear filtering, so
 /// this is a shader-level call count, not a raw depth-compare count).
 /// `filter_radius_texels` is the half-extent of the sampling footprint in
@@ -266,7 +263,6 @@ impl RenderSettings {
             render_scale_percent: self.render_scale_percent.clamp(50, 200),
             texture_lod_bias: self.texture_lod_bias,
             shadow_quality,
-            shadow_filter: shadow_quality.filter_settings(),
             shadow_map_resolution: QualityPreset::clamp_shadow_resolution(
                 requested_shadow_resolution,
                 limits.max_texture_dimension_2d,
@@ -509,19 +505,21 @@ mod tests {
     }
 
     #[test]
-    fn effective_settings_carry_derived_shadow_filter() {
-        // No override: the filter follows the preset's shadow quality.
+    fn effective_settings_follow_shadow_quality_override() {
+        // No override: the quality follows the preset.
         for preset in QualityPreset::ALL {
             let settings = preset.settings();
             let effective = settings.resolve(RenderOverrides::default(), unrestricted());
+            assert_eq!(effective.shadow_quality, settings.shadow_quality);
+            // The renderer derives PCF parameters from this quality
+            // via ShadowQuality::filter_settings() (single source).
             assert_eq!(
-                effective.shadow_filter,
+                effective.shadow_quality.filter_settings(),
                 settings.shadow_quality.filter_settings()
             );
         }
 
-        // Explicit override: the filter follows the overridden quality, and
-        // the resolution mapping is unchanged.
+        // Explicit override: quality and resolution follow the override.
         let effective = QualityPreset::Ultra.settings().resolve(
             RenderOverrides {
                 msaa_samples: None,
@@ -529,10 +527,10 @@ mod tests {
             },
             unrestricted(),
         );
-        assert_eq!(effective.shadow_filter.sample_count, 4);
+        assert_eq!(effective.shadow_quality.filter_settings().sample_count, 4);
         assert_eq!(effective.shadow_map_resolution, 1024);
 
-        // Disabled: zero samples, pass skipped, but the preset resolution is
+        // Disabled: pass skipped, but the preset resolution is
         // preserved (no zero-sized texture, no fake filtering resolution).
         let effective = QualityPreset::Ultra.settings().resolve(
             RenderOverrides {
@@ -541,7 +539,7 @@ mod tests {
             },
             unrestricted(),
         );
-        assert_eq!(effective.shadow_filter.sample_count, 0);
+        assert_eq!(effective.shadow_quality.filter_settings().sample_count, 0);
         assert!(!effective.shadow_quality.pass_enabled());
         assert_eq!(effective.shadow_map_resolution, 4096);
     }

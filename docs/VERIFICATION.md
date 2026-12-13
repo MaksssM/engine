@@ -42,9 +42,23 @@ Do not claim tests passed if not run. Do not claim the app ran if not run.
 - Offscreen PBR rendering with pixel output check.
 - Shadow pipeline layout: 4 groups (camera, model, light uniform, material); shadow depth texture + comparison sampler NOT bound during shadow pass to avoid RESOURCE vs DEPTH_STENCIL_WRITE conflict.
 - Separate `light_uniform_bind_group` (uniform buffer only, VERTEX visibility) used by shadow pass instead of full `light_bind_group`.
-- GPU shadow test: renders inside/outside triangles to Depth32Float, then sampling pass with `texture_depth_2d` + comparison sampler bind group + readback comparison (textureLoad for depth verification).
-- GPU shadow smoke test `shadow_write_then_read_no_usage_conflict`: validates that shadow_depth_view can be used as DEPTH_STENCIL_ATTACHMENT in shadow pass and then as TEXTURE_BINDING in main pass without WGPU resource usage conflict.
-- Shadow bounds tests (A/B/C/D): receiver coverage (NDC Z [0,1]), off-camera caster inclusion, behind-receiver exclusion, depth coverage, texel-snapped stability.
+- GPU smoke test `shadow_write_then_read_no_usage_conflict`: single-triangle depth write through `vs_shadow`, then the same texture bound as `TEXTURE_BINDING` and read back with `textureLoad` (usage-conflict check; the readback byte is not value-asserted).
+- Shadow bounds/state CPU tests: caster AABB accumulation (valid/invalid/overflow/rotated bounds), `ShadowFrameState` matching (transforms, light, quality, cast/receive flags, material fingerprint), `build_light_uniform` validity flag, resolution recreation predicate. There are no receiver-frustum/texel-snapping tests because that algorithm does not exist (actual fit is a caster-AABB sphere).
+
+## Shadow hardening checks (RE-004)
+
+Automated:
+
+- Material flags packing contract (`pack_material_flags`): texture bits, alpha mode and double-sided land in the exact `flags[0..3]` words the shaders read.
+- Shadow-state invalidation: fingerprint changes (alpha mode/cutoff/factor/texture revision behind the same handles), `cast_shadows`/`receive_shadows` flips and light cast-flag changes all break `ShadowFrameState::matches`; identical state still matches.
+- Shader source contracts (all three active variants): `vs_shadow_uv`/`fs_shadow` present, explicit-level base-color sampling, discard below `emissive_and_cutoff.w`, projected-Z gate, `textureSampleCompareLevel` (FXC-safe) present.
+- GPU alpha scenarios (skip-safe without adapter): opaque caster writes depth; Mask with opaque texture casts; Mask with transparent texture discards; Mask checkerboard casts partially (quadrant centers); cutoff 0.25 vs 0.5 flips a 0.4-alpha texel; base-color factor alpha participates; missing-texture fallback uses factor only; Blend casts solid (documented semantics); alpha pipeline builds/discards in all three shader variants.
+- RE-003 shadow pair roundtrip on Vulkan and DX12 (slot-level): executed shadow pass timestamps resolve and convert; persistent reuse still yields `shadow_ms = None` with reason `PersistentMap` (unit-tested attribution paths).
+
+Manual (performed locally on Vulkan and DX12):
+
+- App launches error-free on both backends after the pipeline/packing changes; Performance Panel GPU values remain live (RE-003 unchanged: Shadow sparse under persistent map, Viewport/Surface/Post measured).
+- Note: scene-file alpha materials are not yet driven through `upload_material` by `sync_world_renderables` (pre-existing gap), so alpha-shadow visuals were validated by the GPU tests above with uploaded materials rather than by a scene asset; CI/WARP timestamp capability remains unconfirmed.
 
 ## GPU Profiler checks (RE-003)
 
@@ -77,7 +91,7 @@ Scenarios: 100 / 1000 / 10000 objects. Distribution: all visible, mostly outside
 
 - GPU tests, manual editor checks, and visual checks are not considered done until actually performed.
 - If impossible, state the reason.
-- Current HEAD: RE-002 directional shadows + RE-003 GPU Profiler complete. PBR integrated into production. 290 tests pass. CI/WARP GPU timestamp capability is NOT verified (see RE-003 checks above).
+- Current HEAD: RE-002 directional shadows + RE-003 GPU Profiler + RE-004 shadow hardening complete. PBR integrated into production. 305 tests pass. CI/WARP GPU timestamp capability is NOT verified (see RE-003 checks above).
 
 ## Automated verification
 
