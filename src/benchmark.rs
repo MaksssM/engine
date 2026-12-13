@@ -112,12 +112,9 @@ impl BenchmarkResult {
         // ascending input; sorting the local copy does not mutate snapshots.
         frame_times.sort_by(f64::total_cmp);
         let cpu: Vec<f64> = samples.iter().map(|s| s.cpu_frame_time_ms).collect();
-        let gpu_values: Vec<f64> = samples.iter().filter_map(|s| s.gpu_frame_time_ms).collect();
-        let average_gpu_ms = if gpu_values.is_empty() {
-            None
-        } else {
-            Some(gpu_values.iter().sum::<f64>() / gpu_values.len() as f64)
-        };
+        // No GPU total metric exists (per-pass GPU timings live in
+        // each snapshot's `gpu_passes`); never fabricate one here.
+        let average_gpu_ms: Option<f64> = None;
         let average_fps = if frame_times.iter().sum::<f64>() > 0.0 {
             frames as f64 * 1000.0 / frame_times.iter().sum::<f64>()
         } else {
@@ -242,7 +239,6 @@ mod tests {
                 fps: 1000.0 / frame_time_ms,
                 frame_time_ms,
                 cpu_frame_time_ms: frame_time_ms,
-                gpu_frame_time_ms: None,
                 cpu_stages_ms: [0.0; crate::performance::CpuStage::ALL.len()],
                 gpu_passes: Default::default(),
                 draw_calls: 0,

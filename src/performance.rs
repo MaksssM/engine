@@ -93,16 +93,143 @@ impl CpuStage {
     }
 }
 
+/// Why `shadow_ms` is `None` for one specific frame, recorded by the
+/// Renderer at capture time and carried with that frame's GPU
+/// result. UI must explain a snapshot from this metadata, never
+/// from the renderer's current (later) shadow state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShadowNotMeasuredReason {
+    /// The frame reused the persistent shadow map; the shadow pass
+    /// was deliberately not encoded this frame.
+    PersistentMap,
+    /// No more specific reason is known (shadows disabled, no
+    /// casters, no profiling slot, or conversion unavailable).
+    NotMeasured,
+}
+
 /// GPU pass timestamps, when the adapter supports timestamp queries.
 /// `None` means the pass was not timed, not that it took zero time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuPassTimings {
     pub shadow_ms: Option<f64>,
+    /// Frame-aligned reason when `shadow_ms` is `None`; `None` when
+    /// the shadow pass was measured.
+    pub shadow_not_measured: Option<ShadowNotMeasuredReason>,
+    /// Whole editor-viewport main pass (RE-003). Not split into
+    /// opaque/transparent: those run inside one pass.
+    pub viewport_main_ms: Option<f64>,
+    /// Whole surface main pass (RE-003). See `viewport_main_ms`.
+    pub surface_main_ms: Option<f64>,
+    /// Reserved for a future opaque/transparent split; stays `None`
+    /// while both run inside the single main pass. Never populated
+    /// with the whole main-pass duration.
     pub opaque_ms: Option<f64>,
     pub transparent_ms: Option<f64>,
     pub post_ms: Option<f64>,
     pub preview_ms: Option<f64>,
     pub total_ms: Option<f64>,
+}
+
+/// Convert one resolved GPU timestamp pair to milliseconds:
+/// `(end - start) * timestamp_period_ns / 1_000_000`.
+///
+/// Returns `None` (never a substituted zero) when either tick is
+/// missing, the end precedes the start, the period is not a positive
+/// finite number, or the result is not representable as a finite
+/// non-negative `f64`. A zero-length interval between two present
+/// ticks is a real measurement and yields `Some(0.0)`. This is pure
+/// GPU-timestamp math; CPU time is never mixed in.
+pub fn timestamp_pair_duration_ms(
+    start_ticks: Option<u64>,
+    end_ticks: Option<u64>,
+    timestamp_period_ns: f32,
+) -> Option<f64> {
+    if !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+        return None;
+    }
+    let start = start_ticks?;
+    let end = end_ticks?;
+    let diff_ticks = end.checked_sub(start)?;
+    let duration_ms = diff_ticks as f64 * f64::from(timestamp_period_ns) / 1_000_000.0;
+    if duration_ms.is_finite() && duration_ms >= 0.0 {
+        Some(duration_ms)
+    } else {
+        None
+    }
+}
+
+/// Availability of GPU timestamp measurements for the Performance
+/// Panel. Distinct from per-pass `None`s: a pass that did not run in
+/// the selected frame is `None` inside an otherwise `Available`
+/// measurement set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuTimingStatus {
+    /// Adapter/device did not expose (or request) timestamp queries.
+    Unsupported,
+    /// Supported, but no completed measurement has been applied yet.
+    AwaitingMeasurement,
+    /// At least one completed measurement exists in history.
+    Available,
+}
+
+/// Per-pass GPU timing series aligned by snapshot order (oldest
+/// first), for graphing. `None` entries are genuine gaps (pass not
+/// executed or not measured in that frame) and must stay gaps — they
+/// are never converted to zero.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuPassSeries {
+    pub shadow: Vec<Option<f64>>,
+    pub viewport_main: Vec<Option<f64>>,
+    pub surface_main: Vec<Option<f64>>,
+    pub post: Vec<Option<f64>>,
+}
+
+impl GpuPassTimings {
+    /// Build timings from resolved `(start, end)` tick pairs per pass,
+    /// converting each pair independently via
+    /// [`timestamp_pair_duration_ms`]. A pass whose pair is
+    /// missing/invalid stays `None`, independently of the others.
+    ///
+    /// `opaque_ms`/`transparent_ms` are always `None` here: opaque and
+    /// transparent geometry run inside the single main pass, which is
+    /// reported whole as `viewport_main_ms`/`surface_main_ms`.
+    ///
+    /// `total_ms` is intentionally left `None`: its semantics across
+    /// multiple command encoders/submits are not decided yet; it must
+    /// not be guessed here (and is never a sum of pass timings).
+    pub fn from_timestamp_pairs(
+        shadow: (Option<u64>, Option<u64>),
+        viewport_main: (Option<u64>, Option<u64>),
+        surface_main: (Option<u64>, Option<u64>),
+        post: (Option<u64>, Option<u64>),
+        preview: (Option<u64>, Option<u64>),
+        timestamp_period_ns: f32,
+    ) -> Self {
+        let shadow_ms = timestamp_pair_duration_ms(shadow.0, shadow.1, timestamp_period_ns);
+        Self {
+            shadow_ms,
+            // The converter cannot know whether the pass was skipped
+            // for persistent-map reuse; the Renderer upgrades this to
+            // `PersistentMap` for that specific frame when it knows.
+            shadow_not_measured: (shadow_ms.is_none())
+                .then_some(ShadowNotMeasuredReason::NotMeasured),
+            viewport_main_ms: timestamp_pair_duration_ms(
+                viewport_main.0,
+                viewport_main.1,
+                timestamp_period_ns,
+            ),
+            surface_main_ms: timestamp_pair_duration_ms(
+                surface_main.0,
+                surface_main.1,
+                timestamp_period_ns,
+            ),
+            opaque_ms: None,
+            transparent_ms: None,
+            post_ms: timestamp_pair_duration_ms(post.0, post.1, timestamp_period_ns),
+            preview_ms: timestamp_pair_duration_ms(preview.0, preview.1, timestamp_period_ns),
+            total_ms: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -365,7 +492,6 @@ pub struct FrameStatistics {
     pub one_percent_low_fps: f64,
     pub zero_one_percent_low_fps: f64,
     pub cpu_frame_time_ms: f64,
-    pub gpu_frame_time_ms: Option<f64>,
     pub delta_time_ms: f64,
     pub fixed_delta_time_ms: f64,
     pub fixed_updates_count: u32,
@@ -381,7 +507,6 @@ pub struct FrameSnapshot {
     pub fps: f64,
     pub frame_time_ms: f64,
     pub cpu_frame_time_ms: f64,
-    pub gpu_frame_time_ms: Option<f64>,
     pub cpu_stages_ms: [f64; CpuStage::ALL.len()],
     pub gpu_passes: GpuPassTimings,
     pub draw_calls: u32,
@@ -404,7 +529,6 @@ pub struct RendererStatistics {
     pub lights: u32,
     pub shadow_casters: u32,
     pub passes: u32,
-    pub gpu_frame_time_ms: Option<f64>,
     /// Renderable candidates considered this frame (after visibility filter).
     pub candidates: u32,
     /// Candidates rejected by frustum culling.
@@ -472,14 +596,15 @@ pub struct PerformanceMonitor {
     pub panel_visible: bool,
     /// Current execution mode (Editor, Playing, Paused, Benchmark).
     pub mode: ExecutionMode,
-    /// Monotonically increasing frame counter.
+    /// Last allocated frame id (monotonic, never reused for the
+    /// life of this monitor). Allocated in `begin_frame` for every
+    /// begun frame, whether or not a snapshot ends up created.
     pub frame_index: u64,
+    /// Frame id allocated by `begin_frame` for the in-progress
+    /// frame, taken by `end_frame` when it creates the snapshot.
+    active_frame_id: Option<u64>,
     /// CPU stage times for the active frame.
     pub current_cpu_stages: [f64; CpuStage::ALL.len()],
-    /// GPU pass timings for the active frame.
-    pub current_gpu_passes: GpuPassTimings,
-    /// Last measured GPU total frame time (ms).
-    pub last_gpu_frame_ms: Option<f64>,
     /// Ring buffer of historical frame snapshots.
     pub snapshots: VecDeque<FrameSnapshot>,
     /// Capacity of the snapshot ring buffer.
@@ -569,9 +694,8 @@ impl PerformanceMonitor {
             panel_visible: true,
             mode: ExecutionMode::Editor,
             frame_index: 0,
+            active_frame_id: None,
             current_cpu_stages: [0.0; CpuStage::ALL.len()],
-            current_gpu_passes: GpuPassTimings::default(),
-            last_gpu_frame_ms: None,
             snapshots: VecDeque::with_capacity(300),
             snapshot_capacity: 300,
             selected_snapshot_index: None,
@@ -644,10 +768,90 @@ impl PerformanceMonitor {
         }
     }
 
-    pub fn set_gpu_pass_timings(&mut self, timings: GpuPassTimings) {
-        self.current_gpu_passes = timings;
-        self.last_gpu_frame_ms = timings.total_ms;
-        self.renderer_stats.gpu_frame_time_ms = timings.total_ms;
+    /// Allocate the next unique frame id. Ids are monotonic for the
+    /// life of this monitor and never reused, even across disabled
+    /// frames, missing snapshots, eviction, `Clear History`, or
+    /// `reset()` — allocation is independent of snapshot creation.
+    fn allocate_frame_id(&mut self) -> u64 {
+        self.frame_index = self.frame_index.saturating_add(1);
+        self.frame_index
+    }
+
+    /// Id of the in-progress frame (allocated by `begin_frame`), or
+    /// the id the next begun frame will receive if none is active.
+    /// Used to attribute asynchronously completed GPU timings to
+    /// their originating frame.
+    pub fn current_frame_id(&self) -> u64 {
+        self.active_frame_id
+            .unwrap_or_else(|| self.frame_index.saturating_add(1))
+    }
+
+    /// Attach asynchronously completed GPU timings to the snapshot
+    /// with the matching `frame_id`. Returns `false` (and changes
+    /// nothing) when that snapshot is no longer in history. Only the
+    /// addressed snapshot is touched: late results for frame N never
+    /// leak into the in-progress frame N+1/N+2.
+    pub fn apply_gpu_timings(&mut self, frame_id: u64, timings: GpuPassTimings) -> bool {
+        let Some(snapshot) = self.snapshots.iter_mut().find(|s| s.index == frame_id) else {
+            return false;
+        };
+        snapshot.gpu_passes = timings;
+        true
+    }
+
+    /// Record whether the active renderer actually supports GPU
+    /// timestamp queries (adapter exposes and device requested the
+    /// feature). Wired from `Renderer::gpu_timing_supported`.
+    pub fn set_gpu_timestamp_supported(&mut self, supported: bool) {
+        self.gpu_timestamp_supported = supported;
+    }
+
+    /// Newest snapshot carrying a completed GPU measurement (any
+    /// measured pass present). Snapshots whose GPU results have not
+    /// arrived yet (all passes `None`) are skipped, so the panel
+    /// never presents the in-progress frame as measured.
+    pub fn latest_completed_gpu_snapshot(&self) -> Option<&FrameSnapshot> {
+        self.snapshots.iter().rev().find(|snapshot| {
+            let gpu = &snapshot.gpu_passes;
+            gpu.shadow_ms.is_some()
+                || gpu.viewport_main_ms.is_some()
+                || gpu.surface_main_ms.is_some()
+                || gpu.post_ms.is_some()
+        })
+    }
+
+    /// Current GPU timing availability for the panel. Unsupported
+    /// wins over any stale data; otherwise availability depends on
+    /// whether a completed measurement exists in history.
+    pub fn gpu_timing_status(&self) -> GpuTimingStatus {
+        if !self.gpu_timestamp_supported {
+            GpuTimingStatus::Unsupported
+        } else if self.latest_completed_gpu_snapshot().is_some() {
+            GpuTimingStatus::Available
+        } else {
+            GpuTimingStatus::AwaitingMeasurement
+        }
+    }
+
+    /// Aligned per-pass series from the most recent `max_samples`
+    /// snapshots (oldest first). Each snapshot contributes exactly
+    /// one entry per pass, so a late GPU result lands at its
+    /// originating frame's position and unattributed frames remain
+    /// gaps. Evicted snapshots simply are not present.
+    pub fn gpu_pass_series(&self, max_samples: usize) -> GpuPassSeries {
+        let skip = self.snapshots.len().saturating_sub(max_samples);
+        let mut series = GpuPassSeries::default();
+        for snapshot in self.snapshots.iter().skip(skip) {
+            series.shadow.push(snapshot.gpu_passes.shadow_ms);
+            series
+                .viewport_main
+                .push(snapshot.gpu_passes.viewport_main_ms);
+            series
+                .surface_main
+                .push(snapshot.gpu_passes.surface_main_ms);
+            series.post.push(snapshot.gpu_passes.post_ms);
+        }
+        series
     }
 
     pub fn snapshots(&self) -> &VecDeque<FrameSnapshot> {
@@ -673,8 +877,6 @@ impl PerformanceMonitor {
         self.fixed_updates_count = 0;
         self.cpu_frame_ms = 0.0;
         self.current_cpu_stages = [0.0; CpuStage::ALL.len()];
-        self.current_gpu_passes = GpuPassTimings::default();
-        self.last_gpu_frame_ms = None;
         for m in self.metrics.values_mut() {
             m.last_duration_ms = 0.0;
             m.total_duration_ms = 0.0;
@@ -695,6 +897,10 @@ impl PerformanceMonitor {
     }
 
     pub fn begin_frame(&mut self) {
+        // Every begun frame consumes a unique id, even if this
+        // frame ends up creating no snapshot (monitor disabled).
+        let frame_id = self.allocate_frame_id();
+        self.active_frame_id = Some(frame_id);
         if self.enabled {
             self.frame_start = Some(Instant::now());
             self.fixed_updates_count = 0;
@@ -705,9 +911,17 @@ impl PerformanceMonitor {
 
     pub fn end_frame(&mut self, delta_seconds: f64) {
         if !self.enabled {
+            // The begun frame's id is consumed without a snapshot;
+            // it will never be reused or matched by a later one.
+            self.active_frame_id = None;
             return;
         }
-        self.frame_index = self.frame_index.saturating_add(1);
+        let snapshot_index = match self.active_frame_id.take() {
+            Some(id) => id,
+            // Direct `end_frame` calls without `begin_frame`
+            // (benchmarks/tests) allocate their snapshot id here.
+            None => self.allocate_frame_id(),
+        };
 
         let cpu_ms = self
             .frame_start
@@ -751,15 +965,16 @@ impl PerformanceMonitor {
         }
 
         let snapshot = FrameSnapshot {
-            index: self.frame_index,
+            index: snapshot_index,
             time_seconds: self.last_sample_time,
             mode: self.mode,
             fps,
             frame_time_ms: frame_ms,
             cpu_frame_time_ms: cpu_ms,
-            gpu_frame_time_ms: self.last_gpu_frame_ms,
             cpu_stages_ms: self.current_cpu_stages,
-            gpu_passes: self.current_gpu_passes,
+            // GPU results arrive asynchronously and are attached to
+            // this snapshot by frame_id via `apply_gpu_timings`.
+            gpu_passes: GpuPassTimings::default(),
             draw_calls: self.renderer_stats.draw_calls,
             passes: self.renderer_stats.passes,
             visible_objects: self.renderer_stats.visible_entities,
@@ -810,7 +1025,6 @@ impl PerformanceMonitor {
             one_percent_low_fps: percentile_low_fps(&times, 0.01),
             zero_one_percent_low_fps: percentile_low_fps(&times, 0.001),
             cpu_frame_time_ms: cpu_ms,
-            gpu_frame_time_ms: self.last_gpu_frame_ms,
             delta_time_ms: frame_ms,
             fixed_delta_time_ms: self
                 .metrics
@@ -934,12 +1148,6 @@ impl PerformanceMonitor {
             .iter()
             .map(|s| s.frame_time_ms)
             .fold(0.0, f64::max)
-    }
-
-    /// Drop all windowed samples (history clear).
-    pub fn clear_samples(&mut self) {
-        self.samples.clear();
-        self.last_sample_time = 0.0;
     }
 
     /// Number of retained windowed samples.
@@ -1236,11 +1444,11 @@ mod tests {
     }
 
     #[test]
-    fn clear_samples_empties_window() {
+    fn clear_graph_samples_empties_window() {
         let mut monitor = PerformanceMonitor::new(16);
         monitor.end_frame(1.0 / 60.0);
         assert_eq!(monitor.sample_count(), 1);
-        monitor.clear_samples();
+        monitor.clear_graph_samples();
         assert_eq!(monitor.sample_count(), 0);
         assert!(monitor.windowed_samples(60.0).is_empty());
         assert_eq!(monitor.average_fps(60.0), 0.0);
@@ -1294,8 +1502,8 @@ mod tests {
     #[test]
     fn missing_gpu_time_stays_unavailable() {
         let monitor = PerformanceMonitor::default();
-        assert_eq!(monitor.frame().gpu_frame_time_ms, None);
         assert!(!monitor.gpu_timestamp_supported);
+        assert_eq!(monitor.gpu_timing_status(), GpuTimingStatus::Unsupported);
     }
 
     #[test]
@@ -1312,7 +1520,6 @@ mod tests {
             lights: 1,
             shadow_casters: 3,
             passes: 2,
-            gpu_frame_time_ms: None,
             candidates: 12,
             culled: 4,
             instanced_batches: 2,
@@ -1322,7 +1529,6 @@ mod tests {
         assert_eq!(stats.vertices, 24);
         assert_eq!(stats.shadow_casters, 3);
         assert_eq!(stats.textures, None);
-        assert_eq!(stats.gpu_frame_time_ms, None);
         assert_eq!(stats.instanced_batches, 2);
         assert_eq!(stats.instanced_objects, 6);
     }
@@ -1372,5 +1578,542 @@ mod tests {
         let frame = monitor.frame();
         assert!((frame.fps - 60.0).abs() < 1.0);
         assert!(frame.frame_time_ms > 0.0);
+    }
+
+    #[test]
+    fn timestamp_pair_duration_converts_ticks_to_ms() {
+        // 2_000_000 ticks at 0.5 ns/tick = 1_000_000 ns = 1 ms.
+        let ms = timestamp_pair_duration_ms(Some(1_000), Some(2_001_000), 0.5).unwrap();
+        assert!((ms - 1.0).abs() < 1e-9, "got {ms}");
+        // Period of 1000 ns/tick: 2500 ticks = 2.5 ms.
+        let ms = timestamp_pair_duration_ms(Some(0), Some(2_500), 1000.0).unwrap();
+        assert!((ms - 2.5).abs() < 1e-9, "got {ms}");
+    }
+
+    #[test]
+    fn timestamp_pair_duration_zero_interval_is_some_zero() {
+        // Two present ticks with no elapsed GPU time is a real
+        // measurement, distinct from a missing measurement.
+        assert_eq!(
+            timestamp_pair_duration_ms(Some(42), Some(42), 1.0),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn timestamp_pair_duration_missing_ticks_are_none() {
+        assert_eq!(timestamp_pair_duration_ms(None, Some(1), 1.0), None);
+        assert_eq!(timestamp_pair_duration_ms(Some(1), None, 1.0), None);
+        assert_eq!(timestamp_pair_duration_ms(None, None, 1.0), None);
+    }
+
+    #[test]
+    fn timestamp_pair_duration_negative_difference_is_none() {
+        assert_eq!(timestamp_pair_duration_ms(Some(10), Some(9), 1.0), None);
+        assert_eq!(
+            timestamp_pair_duration_ms(Some(u64::MAX), Some(0), 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn timestamp_pair_duration_invalid_period_is_none() {
+        for period in [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                timestamp_pair_duration_ms(Some(0), Some(100), period),
+                None,
+                "period {period} must reject"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_pair_duration_huge_values_stay_finite() {
+        // u64::MAX ticks at f32::MAX ns/tick is ~6.3e51 ms: huge but
+        // well within f64 range, so it stays a finite Some. (With u64
+        // ticks and an f32 period, f64 multiplication cannot overflow;
+        // the checked_sub in the pair conversion is what guards
+        // against wrapped/huge raw differences, covered above.)
+        let ms = timestamp_pair_duration_ms(Some(0), Some(u64::MAX), f32::MAX).unwrap();
+        assert!(ms.is_finite() && ms > 0.0, "got {ms}");
+        let ms = timestamp_pair_duration_ms(Some(0), Some(u64::MAX), 1.0).unwrap();
+        assert!(ms.is_finite() && ms > 0.0, "got {ms}");
+    }
+
+    #[test]
+    fn gpu_pass_timings_from_pairs_are_independent_per_pass() {
+        let timings = GpuPassTimings::from_timestamp_pairs(
+            (Some(0), Some(2_000_000)), // shadow: 2 ms at 1 ns/tick
+            (Some(100), Some(50)),      // viewport main: invalid (end < start)
+            (None, None),               // surface main: missing
+            (Some(7), Some(7)),         // post: 0 ms (real measurement)
+            (Some(0), Some(500_000)),   // preview: 0.5 ms
+            1.0,
+        );
+        assert_eq!(timings.shadow_ms, Some(2.0));
+        assert_eq!(timings.viewport_main_ms, None);
+        assert_eq!(timings.surface_main_ms, None);
+        // Opaque/transparent are never filled from the whole main pass.
+        assert_eq!(timings.opaque_ms, None);
+        assert_eq!(timings.transparent_ms, None);
+        assert_eq!(timings.post_ms, Some(0.0));
+        assert_eq!(timings.preview_ms, Some(0.5));
+        // Total semantics are not defined yet (RE-003 Phase 2+).
+        assert_eq!(timings.total_ms, None);
+    }
+
+    #[test]
+    fn gpu_pass_timings_from_pairs_maps_main_passes() {
+        let timings = GpuPassTimings::from_timestamp_pairs(
+            (None, None),
+            (Some(0), Some(3_000_000)), // viewport main: 3 ms
+            (Some(0), Some(4_000_000)), // surface main: 4 ms
+            (None, None),
+            (None, None),
+            1.0,
+        );
+        assert_eq!(timings.shadow_ms, None);
+        assert_eq!(timings.viewport_main_ms, Some(3.0));
+        assert_eq!(timings.surface_main_ms, Some(4.0));
+        assert_eq!(timings.post_ms, None);
+        assert_eq!(timings.total_ms, None);
+    }
+
+    #[test]
+    fn gpu_timings_apply_to_originating_snapshot_only() {
+        let mut monitor = PerformanceMonitor::new(8);
+        assert_eq!(monitor.current_frame_id(), 1);
+        monitor.begin_frame();
+        monitor.end_frame(1.0 / 60.0);
+        monitor.begin_frame();
+        monitor.end_frame(1.0 / 60.0);
+        assert_eq!(monitor.current_frame_id(), 3);
+
+        let late = GpuPassTimings {
+            shadow_ms: Some(1.25),
+            ..GpuPassTimings::default()
+        };
+        // Frame 1 result arrives late: it must land on snapshot 1,
+        // not on the newest snapshot.
+        assert!(monitor.apply_gpu_timings(1, late));
+        assert_eq!(monitor.snapshot_by_index(1).unwrap().gpu_passes, late);
+        assert_eq!(
+            monitor.snapshot_by_index(2).unwrap().gpu_passes,
+            GpuPassTimings::default()
+        );
+        // The next (not yet begun) frame has no snapshot to touch.
+        assert!(monitor.snapshot_by_index(3).is_none());
+    }
+
+    #[test]
+    fn gpu_timings_for_evicted_snapshot_are_ignored() {
+        let mut monitor = PerformanceMonitor::new(2);
+        // snapshot_capacity defaults to 300 regardless of history
+        // capacity; shrink it to exercise eviction.
+        monitor.snapshot_capacity = 2;
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        let timings = GpuPassTimings {
+            post_ms: Some(0.5),
+            ..GpuPassTimings::default()
+        };
+        // Index 1 was evicted from the ring.
+        assert!(!monitor.apply_gpu_timings(1, timings));
+        assert!(monitor.snapshot_by_index(1).is_none());
+        assert!(monitor.apply_gpu_timings(3, timings));
+        assert_eq!(monitor.snapshot_by_index(3).unwrap().gpu_passes, timings);
+    }
+
+    fn completed_gpu_timings() -> GpuPassTimings {
+        GpuPassTimings {
+            viewport_main_ms: Some(0.1),
+            surface_main_ms: Some(0.2),
+            ..GpuPassTimings::default()
+        }
+    }
+
+    #[test]
+    fn gpu_timing_status_unsupported_by_default() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.end_frame(1.0 / 60.0);
+        // Even a manually applied result does not make an
+        // unsupported device report as available.
+        assert!(monitor.apply_gpu_timings(1, completed_gpu_timings()));
+        assert_eq!(monitor.gpu_timestamp_supported, false);
+        assert_eq!(monitor.gpu_timing_status(), GpuTimingStatus::Unsupported);
+    }
+
+    #[test]
+    fn gpu_timing_status_awaiting_then_available() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.set_gpu_timestamp_supported(true);
+        monitor.end_frame(1.0 / 60.0);
+        assert_eq!(
+            monitor.gpu_timing_status(),
+            GpuTimingStatus::AwaitingMeasurement
+        );
+        assert!(monitor.apply_gpu_timings(1, completed_gpu_timings()));
+        assert_eq!(monitor.gpu_timing_status(), GpuTimingStatus::Available);
+    }
+
+    #[test]
+    fn latest_completed_gpu_snapshot_skips_unmeasured_newer_frames() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.set_gpu_timestamp_supported(true);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.apply_gpu_timings(2, completed_gpu_timings()));
+        // Frame 3 is newer but has no GPU result yet.
+        let latest = monitor.latest_completed_gpu_snapshot().unwrap();
+        assert_eq!(latest.index, 2);
+        let newer = completed_gpu_timings();
+        assert!(monitor.apply_gpu_timings(3, newer));
+        assert_eq!(monitor.latest_completed_gpu_snapshot().unwrap().index, 3);
+    }
+
+    #[test]
+    fn gpu_pass_series_preserves_gaps_and_late_positions() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        // Frame 2: shadow encoded (persistent map built), no post.
+        let frame2 = GpuPassTimings {
+            shadow_ms: Some(0.05),
+            viewport_main_ms: Some(0.1),
+            surface_main_ms: Some(0.2),
+            ..GpuPassTimings::default()
+        };
+        // Frame 3 arrives first (out-of-order completion).
+        assert!(monitor.apply_gpu_timings(3, completed_gpu_timings()));
+        // Frame 2's late result must land at position 1, not append.
+        assert!(monitor.apply_gpu_timings(2, frame2));
+
+        let series = monitor.gpu_pass_series(usize::MAX);
+        // Frame 1: never measured -> all gaps, never zeros.
+        assert_eq!(series.shadow, vec![None, Some(0.05), None]);
+        assert_eq!(series.viewport_main, vec![None, Some(0.1), Some(0.1)]);
+        assert_eq!(series.surface_main, vec![None, Some(0.2), Some(0.2)]);
+        assert_eq!(series.post, vec![None, None, None]);
+        // No fabricated zeros anywhere.
+        assert!(series.shadow.iter().flatten().all(|v| *v > 0.0));
+    }
+
+    #[test]
+    fn gpu_pass_series_truncates_to_newest_samples() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.apply_gpu_timings(3, completed_gpu_timings()));
+        let series = monitor.gpu_pass_series(2);
+        assert_eq!(series.viewport_main, vec![None, Some(0.1)]);
+        assert_eq!(monitor.gpu_pass_series(0).viewport_main.len(), 0);
+    }
+
+    #[test]
+    fn gpu_series_is_independent_of_cpu_history() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 30.0);
+        let cpu_before = monitor.windowed_frame_time(10.0);
+        let stages_before = monitor.current_cpu_stages;
+        assert!(monitor.apply_gpu_timings(1, completed_gpu_timings()));
+        assert_eq!(monitor.windowed_frame_time(10.0), cpu_before);
+        assert_eq!(monitor.current_cpu_stages, stages_before);
+        // Applying GPU data does not invent a GPU total.
+        assert_eq!(
+            monitor.snapshot_by_index(1).unwrap().gpu_passes.total_ms,
+            None
+        );
+    }
+
+    #[test]
+    fn clear_graph_samples_clears_gpu_history_and_snapshots() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.set_gpu_timestamp_supported(true);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.apply_gpu_timings(1, completed_gpu_timings()));
+        assert!(monitor.apply_gpu_timings(2, completed_gpu_timings()));
+        assert_eq!(monitor.gpu_timing_status(), GpuTimingStatus::Available);
+        assert_eq!(monitor.gpu_pass_series(usize::MAX).viewport_main.len(), 2);
+        monitor.selected_snapshot_index = Some(2);
+
+        monitor.clear_graph_samples();
+
+        // No stale measurements survive on CPU or GPU graphs.
+        assert!(monitor.snapshots().is_empty());
+        assert_eq!(monitor.selected_snapshot_index, None);
+        assert_eq!(monitor.sample_count(), 0);
+        assert!(monitor.windowed_frame_time(60.0).is_empty());
+        assert_eq!(
+            monitor.gpu_pass_series(usize::MAX),
+            GpuPassSeries::default()
+        );
+        assert!(monitor.latest_completed_gpu_snapshot().is_none());
+        assert_eq!(
+            monitor.gpu_timing_status(),
+            GpuTimingStatus::AwaitingMeasurement
+        );
+
+        // A late result for a pre-clear frame is ignored, not
+        // resurrected into the new history.
+        assert!(!monitor.apply_gpu_timings(2, completed_gpu_timings()));
+        assert!(monitor.snapshots().is_empty());
+
+        // New frames after the clear build fresh history/snapshots.
+        monitor.end_frame(1.0 / 60.0);
+        let new_index = monitor.latest_snapshot().map(|s| s.index).unwrap();
+        assert_eq!(new_index, 3);
+        assert!(monitor.apply_gpu_timings(new_index, completed_gpu_timings()));
+        assert_eq!(
+            monitor.gpu_pass_series(usize::MAX).viewport_main,
+            vec![Some(0.1)]
+        );
+        assert_eq!(monitor.gpu_timing_status(), GpuTimingStatus::Available);
+    }
+
+    #[test]
+    fn gpu_pass_timings_from_pairs_invalid_period_blanks_all() {
+        let timings = GpuPassTimings::from_timestamp_pairs(
+            (Some(0), Some(10)),
+            (Some(0), Some(10)),
+            (Some(0), Some(10)),
+            (Some(0), Some(10)),
+            (Some(0), Some(10)),
+            f32::NAN,
+        );
+        // Everything is unmeasured; shadow carries the neutral
+        // reason instead of a fabricated zero or a guessed cause.
+        let mut expected = GpuPassTimings::default();
+        expected.shadow_not_measured = Some(ShadowNotMeasuredReason::NotMeasured);
+        assert_eq!(timings, expected);
+    }
+
+    #[test]
+    fn snapshot_preserves_originating_frame_shadow_reason() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.set_gpu_timestamp_supported(true);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        let persistent = GpuPassTimings {
+            viewport_main_ms: Some(0.1),
+            shadow_not_measured: Some(ShadowNotMeasuredReason::PersistentMap),
+            ..GpuPassTimings::default()
+        };
+        let neutral = GpuPassTimings {
+            viewport_main_ms: Some(0.2),
+            shadow_not_measured: Some(ShadowNotMeasuredReason::NotMeasured),
+            ..GpuPassTimings::default()
+        };
+        assert!(monitor.apply_gpu_timings(1, persistent));
+        // A later frame with a different shadow state arrives...
+        assert!(monitor.apply_gpu_timings(2, neutral));
+        // ...and frame 1 keeps its own captured reason.
+        assert_eq!(
+            monitor
+                .snapshot_by_index(1)
+                .unwrap()
+                .gpu_passes
+                .shadow_not_measured,
+            Some(ShadowNotMeasuredReason::PersistentMap)
+        );
+        assert_eq!(
+            monitor
+                .snapshot_by_index(2)
+                .unwrap()
+                .gpu_passes
+                .shadow_not_measured,
+            Some(ShadowNotMeasuredReason::NotMeasured)
+        );
+    }
+
+    #[test]
+    fn late_gpu_callback_keeps_frame_shadow_metadata() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.set_gpu_timestamp_supported(true);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.end_frame(1.0 / 60.0);
+        // Frame 3 completes first, frame 1's callback lands last.
+        let late = GpuPassTimings {
+            surface_main_ms: Some(0.3),
+            shadow_not_measured: Some(ShadowNotMeasuredReason::PersistentMap),
+            ..GpuPassTimings::default()
+        };
+        assert!(monitor.apply_gpu_timings(3, completed_gpu_timings()));
+        assert!(monitor.apply_gpu_timings(1, late));
+        let snap1 = monitor.snapshot_by_index(1).unwrap();
+        assert_eq!(snap1.gpu_passes.shadow_ms, None);
+        assert_eq!(
+            snap1.gpu_passes.shadow_not_measured,
+            Some(ShadowNotMeasuredReason::PersistentMap)
+        );
+        // Measured frames carry no reason.
+        assert_eq!(
+            monitor
+                .snapshot_by_index(3)
+                .unwrap()
+                .gpu_passes
+                .shadow_not_measured,
+            None
+        );
+    }
+
+    #[test]
+    fn clear_history_drops_old_shadow_metadata_new_frames_get_own() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.set_gpu_timestamp_supported(true);
+        monitor.end_frame(1.0 / 60.0);
+        let old = GpuPassTimings {
+            viewport_main_ms: Some(0.1),
+            shadow_not_measured: Some(ShadowNotMeasuredReason::PersistentMap),
+            ..GpuPassTimings::default()
+        };
+        assert!(monitor.apply_gpu_timings(1, old));
+
+        monitor.clear_graph_samples();
+        assert!(monitor.snapshot_by_index(1).is_none());
+        assert!(monitor.latest_completed_gpu_snapshot().is_none());
+        // Late callback for the cleared frame cannot resurrect it.
+        assert!(!monitor.apply_gpu_timings(1, old));
+
+        // The next frame starts clean with its own neutral metadata.
+        monitor.end_frame(1.0 / 60.0);
+        let fresh = GpuPassTimings::from_timestamp_pairs(
+            (None, None),
+            (Some(0), Some(10)),
+            (Some(0), Some(10)),
+            (None, None),
+            (None, None),
+            1.0,
+        );
+        assert_eq!(
+            fresh.shadow_not_measured,
+            Some(ShadowNotMeasuredReason::NotMeasured)
+        );
+        assert!(monitor.apply_gpu_timings(2, fresh));
+        assert_eq!(
+            monitor
+                .snapshot_by_index(2)
+                .unwrap()
+                .gpu_passes
+                .shadow_not_measured,
+            Some(ShadowNotMeasuredReason::NotMeasured)
+        );
+    }
+
+    #[test]
+    fn frame_ids_are_unique_across_normal_snapshots() {
+        let mut monitor = PerformanceMonitor::new(8);
+        for expected in 1..=3 {
+            monitor.begin_frame();
+            assert_eq!(monitor.current_frame_id(), expected);
+            monitor.end_frame(1.0 / 60.0);
+            assert_eq!(monitor.snapshot_by_index(expected).unwrap().index, expected);
+        }
+        assert_eq!(monitor.frame_index, 3);
+    }
+
+    #[test]
+    fn begun_frame_without_snapshot_consumes_its_id() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.begin_frame();
+        assert_eq!(monitor.current_frame_id(), 1);
+        // Second begin without ending the first: id 1 is burned.
+        monitor.begin_frame();
+        assert_eq!(monitor.current_frame_id(), 2);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.snapshot_by_index(1).is_none());
+        assert!(monitor.snapshot_by_index(2).is_some());
+        assert!(!monitor.apply_gpu_timings(1, completed_gpu_timings()));
+    }
+
+    #[test]
+    fn disabled_frame_consumes_id_and_never_reuses_it() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.begin_frame();
+        assert_eq!(monitor.current_frame_id(), 1);
+        monitor.set_enabled(false);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.snapshots().is_empty());
+        monitor.set_enabled(true);
+        monitor.begin_frame();
+        // Id 1 was consumed by the disabled frame, never reused.
+        assert_eq!(monitor.current_frame_id(), 2);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.snapshot_by_index(1).is_none());
+        assert!(monitor.snapshot_by_index(2).is_some());
+    }
+
+    #[test]
+    fn late_callback_for_disabled_frame_cannot_touch_later_snapshot() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.begin_frame();
+        monitor.set_enabled(false);
+        monitor.end_frame(1.0 / 60.0);
+        monitor.set_enabled(true);
+        monitor.begin_frame();
+        monitor.end_frame(1.0 / 60.0);
+        // The disabled frame's late GPU result must not land on
+        // frame 2's snapshot (same position, different id).
+        assert!(!monitor.apply_gpu_timings(1, completed_gpu_timings()));
+        assert_eq!(
+            monitor.snapshot_by_index(2).unwrap().gpu_passes,
+            GpuPassTimings::default()
+        );
+        assert!(monitor.apply_gpu_timings(2, completed_gpu_timings()));
+    }
+
+    #[test]
+    fn clear_history_continues_frame_id_numbering() {
+        let mut monitor = PerformanceMonitor::new(8);
+        monitor.begin_frame();
+        monitor.end_frame(1.0 / 60.0);
+        monitor.begin_frame();
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.apply_gpu_timings(2, completed_gpu_timings()));
+        monitor.clear_graph_samples();
+        // Counter survives the clear; no id is ever recycled.
+        monitor.begin_frame();
+        assert_eq!(monitor.current_frame_id(), 3);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.snapshot_by_index(3).is_some());
+        assert!(!monitor.apply_gpu_timings(2, completed_gpu_timings()));
+        assert!(monitor.apply_gpu_timings(3, completed_gpu_timings()));
+    }
+
+    #[test]
+    fn evicted_snapshot_id_is_never_reused() {
+        let mut monitor = PerformanceMonitor::new(2);
+        monitor.snapshot_capacity = 2;
+        for _ in 0..3 {
+            monitor.begin_frame();
+            monitor.end_frame(1.0 / 60.0);
+        }
+        assert!(monitor.snapshot_by_index(1).is_none());
+        assert!(!monitor.apply_gpu_timings(1, completed_gpu_timings()));
+        monitor.begin_frame();
+        assert_eq!(monitor.current_frame_id(), 4);
+        monitor.end_frame(1.0 / 60.0);
+        assert!(monitor.snapshot_by_index(4).is_some());
+        assert!(monitor.snapshot_by_index(2).is_none());
+    }
+
+    #[test]
+    fn measured_shadow_has_no_not_measured_reason() {
+        let timings = GpuPassTimings::from_timestamp_pairs(
+            (Some(0), Some(10)),
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, None),
+            1.0,
+        );
+        assert!(timings.shadow_ms.is_some());
+        assert_eq!(timings.shadow_not_measured, None);
     }
 }

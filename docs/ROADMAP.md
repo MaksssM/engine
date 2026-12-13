@@ -28,6 +28,10 @@ AssetManager, Handle, GpuResourceRegistry, glTF importer, texture upload (single
 
 Directional shadow mapping fully implemented (RE-002): single Depth32Float shadow texture (RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC), dedicated shadow pass in render_scene + render_scene_to_viewport + preview, ShadowQuality-driven resolution (Low 1024 / High 2048), caster-aware receiver bounds with frustum corner unprojection, XY expansion for overlapping casters, texel snapping, depth range from receiver + caster Z, PCF sampling gated on shadow-valid flag. Shadow pass uses separate `light_uniform_bind_group` (VERTEX-only uniform) and `shadow_pipeline_layout` to avoid RESOURCE vs DEPTH_STENCIL_WRITE conflict. ECS casts_shadows/receives_shadows integration, alpha-blend caster exclusion, double-sided pipeline variants. Milestones M1–M5 done. GPU render-then-sample (textureLoad depth verification) + pipeline-layout + shadow-bounds (A/B/C/D) + shadow-write-then-read smoke tests added.
 
+### RE-003 — GPU Profiler: COMPLETED
+
+GPU timestamp profiling inside Renderer: capability-gated `TIMESTAMP_QUERY`, three ring slots (QuerySet/resolve/readback), capture for Shadow/Viewport Main/Surface Main/Post passes, asynchronous `map_async` + non-blocking `device.poll(Poll)` readback, monotonic frame-id attribution into `FrameSnapshot`s, and Performance Panel GPU passes grid + multi-series GPU graph with gap-preserving `None`s. No GPU total, no opaque/transparent split, no preview profiling. See ARCHITECTURE.md (GPU Profiler) and VERIFICATION.md (RE-003 checks).
+
 ### Phase 6 — PBR: COMPLETED (Phase 6.3)
 
 PBR integrated into production renderer: UV/tangent Vertex, camera_pos, PbrMaterialUniform, 11-binding material bind group, mip textures, sampler settings, fallback textures, alpha mask/blend, double sided, transparency sorting. Shaders and tests aligned.
@@ -58,9 +62,9 @@ Frustum::from_view_proj, intersects_sphere. Integrated into render_scene and ren
 - Physics.
 - Audio.
 
-## Current status (RE-002 directional shadows complete)
+## Current status (RE-002 directional shadows + RE-003 GPU Profiler complete)
 
-- cargo test: 195 passed.
+- cargo test: 290 passed.
 - cargo build --release: OK.
 - cargo fmt --check: OK.
 - git diff --check: OK.
