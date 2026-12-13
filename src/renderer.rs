@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     marker::PhantomData,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use crate::{
@@ -724,6 +724,21 @@ mod tests {
             .expect("ground is in the snapshot");
         assert!(caster_instance.cast_shadows);
         assert!(!ground_instance.cast_shadows);
+    }
+
+    #[test]
+    fn first_free_gpu_slot_finds_first_free_and_none_when_full() {
+        use super::GpuSlotState::{Free, Recording, Submitted};
+        assert_eq!(
+            first_free_gpu_slot([Recording, Free, Submitted].into_iter()),
+            Some(1)
+        );
+        assert_eq!(first_free_gpu_slot([Free, Free].into_iter()), Some(0));
+        assert_eq!(
+            first_free_gpu_slot([Submitted, Recording, Submitted].into_iter()),
+            None
+        );
+        assert_eq!(first_free_gpu_slot(std::iter::empty()), None);
     }
 
     #[test]
@@ -3336,6 +3351,234 @@ mod visual_tests {
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     }
 
+    /// RE-003 Phase 0: diagnostic probe for GPU timestamp-query support.
+    ///
+    /// For each requested backend separately (production device creation
+    /// is untouched), reports the adapter, whether `TIMESTAMP_QUERY` /
+    /// `TIMESTAMP_QUERY_INSIDE_ENCODERS` / `TIMESTAMP_QUERY_INSIDE_PASSES`
+    /// are exposed, and — when the base feature can be requested — the
+    /// queue timestamp period. Output is visible with `--nocapture`.
+    /// Missing backend/adapter/feature is reported, never a failure:
+    /// support varies by platform (e.g. Metal/GLES) and CI adapters.
+    #[test]
+    fn gpu_timestamp_capability_probe() {
+        for (name, backends) in [
+            ("Vulkan", wgpu::Backends::VULKAN),
+            ("DX12", wgpu::Backends::DX12),
+        ] {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends,
+                ..Default::default()
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                }));
+            let Ok(adapter) = adapter else {
+                eprintln!("[gpu-probe] {name}: no adapter available on this system");
+                continue;
+            };
+            let info = adapter.get_info();
+            let features = adapter.features();
+            eprintln!(
+                "[gpu-probe] {name}: adapter={:?} backend={:?} \
+                 TIMESTAMP_QUERY={} INSIDE_ENCODERS={} INSIDE_PASSES={}",
+                info.name,
+                info.backend,
+                features.contains(wgpu::Features::TIMESTAMP_QUERY),
+                features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+                features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
+            );
+            if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+                continue;
+            }
+            let device = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("gpu-probe device"),
+                required_features: features & wgpu::Features::TIMESTAMP_QUERY,
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::default(),
+            }));
+            match device {
+                Ok((_device, queue)) => {
+                    eprintln!(
+                        "[gpu-probe] {name}: timestamp_period_ns={}",
+                        queue.get_timestamp_period()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[gpu-probe] {name}: request_device with TIMESTAMP_QUERY failed: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// RE-003 Phase 2: real GPU roundtrip through the production ring
+    /// slot resources (query set -> resolve -> copy -> map_async ->
+    /// ticks -> ms) on Vulkan and DX12 separately. Skips (never
+    /// fails) when the backend/adapter/feature is unavailable.
+    #[test]
+    fn gpu_timestamp_roundtrip_via_slot() {
+        for (name, backends) in [
+            ("Vulkan", wgpu::Backends::VULKAN),
+            ("DX12", wgpu::Backends::DX12),
+        ] {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends,
+                ..Default::default()
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                }));
+            let Ok(adapter) = adapter else {
+                eprintln!("[gpu-roundtrip] {name}: no adapter, skipping");
+                continue;
+            };
+            let features = adapter.features();
+            if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+                eprintln!("[gpu-roundtrip] {name}: TIMESTAMP_QUERY unsupported, skipping");
+                continue;
+            }
+            let Ok((device, queue)) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("gpu roundtrip device"),
+                    required_features: features & wgpu::Features::TIMESTAMP_QUERY,
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::default(),
+                    trace: wgpu::Trace::Off,
+                    experimental_features: wgpu::ExperimentalFeatures::default(),
+                }))
+            else {
+                eprintln!("[gpu-roundtrip] {name}: request_device failed, skipping");
+                continue;
+            };
+
+            let mut slot = GpuTimestampSlot::new(&device, 0);
+            slot.state = GpuSlotState::Recording;
+            slot.frame_id = Some(7);
+            slot.recorded[GPU_TS_SURFACE_MAIN] = true;
+
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gpu roundtrip target"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu roundtrip encoder"),
+            });
+            {
+                let begin = GPU_TS_SURFACE_MAIN as u32 * 2;
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("gpu roundtrip pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                        query_set: &slot.query_set,
+                        beginning_of_pass_write_index: Some(begin),
+                        end_of_pass_write_index: Some(begin + 1),
+                    }),
+                    occlusion_query_set: None,
+                });
+            }
+            let offset = GPU_TS_SURFACE_MAIN as u64 * GPU_TS_STRIDE;
+            encoder.resolve_query_set(
+                &slot.query_set,
+                GPU_TS_SURFACE_MAIN as u32 * 2..GPU_TS_SURFACE_MAIN as u32 * 2 + 2,
+                &slot.resolve_buffer,
+                offset,
+            );
+            encoder.copy_buffer_to_buffer(
+                &slot.resolve_buffer,
+                0,
+                &slot.readback_buffer,
+                0,
+                GPU_TS_BUFFER_SIZE,
+            );
+            queue.submit([encoder.finish()]);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            slot.readback_buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let mapped_result = rx
+                .recv()
+                .expect("gpu roundtrip map_async callback must fire");
+            assert!(
+                mapped_result.is_ok(),
+                "[gpu-roundtrip] {name}: map_async failed: {:?}",
+                mapped_result.err()
+            );
+            let ticks = {
+                let mapped = slot.readback_buffer.slice(..).get_mapped_range();
+                let base = offset as usize;
+                let read_tick = |at: usize| -> u64 {
+                    let mut bytes = [0u8; 8];
+                    bytes.copy_from_slice(&mapped[at..at + 8]);
+                    u64::from_le_bytes(bytes)
+                };
+                (read_tick(base), read_tick(base + 8))
+            };
+            slot.readback_buffer.unmap();
+
+            let period = queue.get_timestamp_period();
+            let duration_ms = crate::performance::timestamp_pair_duration_ms(
+                Some(ticks.0),
+                Some(ticks.1),
+                period,
+            );
+            assert!(
+                ticks.1 >= ticks.0,
+                "[gpu-roundtrip] {name}: end tick {} before begin {}",
+                ticks.1,
+                ticks.0
+            );
+            assert_eq!(
+                duration_ms.is_some(),
+                true,
+                "[gpu-roundtrip] {name}: ticks {}..{} period {period} must convert",
+                ticks.0,
+                ticks.1
+            );
+            eprintln!(
+                "[gpu-roundtrip] {name}: ticks {}..{} period={} duration_ms={:?}",
+                ticks.0,
+                ticks.1,
+                period,
+                duration_ms.unwrap()
+            );
+        }
+    }
+
     /// FXC regression (Windows CI): every active PBR shader variant must
     /// create its pipeline successfully. `textureSampleCompare` inside
     /// dynamic loops fails FXC compilation (X3570/X3511) even though
@@ -3779,6 +4022,103 @@ mod visual_tests {
     }
 }
 
+/// RE-003 GPU timestamp profiling: fixed query indices per CPU frame.
+///
+/// Each measured pass owns one (begin, end) pair; a pair is written at
+/// most once per frame. Pairs: shadow 0/1, viewport main 2/3,
+/// surface main 4/5, post 6/7.
+const GPU_TS_SHADOW: usize = 0;
+const GPU_TS_VIEWPORT_MAIN: usize = 1;
+const GPU_TS_SURFACE_MAIN: usize = 2;
+const GPU_TS_POST: usize = 3;
+const GPU_TS_PASS_COUNT: usize = 4;
+const GPU_TS_QUERY_COUNT: u32 = 8;
+/// Bytes per resolved pass pair: one 256-byte-aligned region holding
+/// the two 8-byte ticks (begin, end).
+const GPU_TS_STRIDE: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+const GPU_TS_BUFFER_SIZE: u64 = GPU_TS_STRIDE * GPU_TS_PASS_COUNT as u64;
+/// Number of ring slots (frames that may be awaiting readback).
+const GPU_TS_SLOT_COUNT: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuSlotState {
+    /// Idle; may be claimed by the next measured pass.
+    Free,
+    /// Claimed by the in-progress CPU frame; passes are being recorded.
+    Recording,
+    /// Resolve/copy submitted and `map_async` in flight.
+    Submitted,
+}
+
+/// First slot whose state is `Free`, if any. Pure helper so the ring
+/// claiming policy is unit-testable without GPU resources.
+fn first_free_gpu_slot(mut states: impl Iterator<Item = GpuSlotState>) -> Option<usize> {
+    states.position(|state| state == GpuSlotState::Free)
+}
+
+/// One ring slot of GPU timestamp readback state. Created once at
+/// device creation (when timestamp queries are supported); never
+/// recreated per frame.
+struct GpuTimestampSlot {
+    query_set: wgpu::QuerySet,
+    resolve_buffer: wgpu::Buffer,
+    readback_buffer: wgpu::Buffer,
+    state: GpuSlotState,
+    /// CPU frame this slot's queries belong to (snapshot index).
+    frame_id: Option<u64>,
+    /// Which pass pairs were actually written this frame. Unwritten
+    /// pairs are never resolved and stay `None` in the timings.
+    recorded: [bool; GPU_TS_PASS_COUNT],
+    /// Captured at finalization: this frame reused the persistent
+    /// shadow map instead of encoding the shadow pass.
+    shadow_persistent_reuse: bool,
+    /// Written by the `map_async` callback (completion only, no data
+    /// processing in the callback itself).
+    map_result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
+}
+
+impl GpuTimestampSlot {
+    fn new(device: &wgpu::Device, index: usize) -> Self {
+        let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some(&format!("gpu timestamp queries {index}")),
+            ty: wgpu::QueryType::Timestamp,
+            count: GPU_TS_QUERY_COUNT,
+        });
+        let resolve_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("gpu timestamp resolve {index}")),
+            size: GPU_TS_BUFFER_SIZE,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("gpu timestamp readback {index}")),
+            size: GPU_TS_BUFFER_SIZE,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            query_set,
+            resolve_buffer,
+            readback_buffer,
+            state: GpuSlotState::Free,
+            frame_id: None,
+            recorded: [false; GPU_TS_PASS_COUNT],
+            shadow_persistent_reuse: false,
+            map_result: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.state = GpuSlotState::Free;
+        self.frame_id = None;
+        self.recorded = [false; GPU_TS_PASS_COUNT];
+        self.shadow_persistent_reuse = false;
+        if let Ok(mut guard) = self.map_result.lock() {
+            *guard = None;
+        }
+    }
+}
+
 #[derive(Resource)]
 pub struct Renderer {
     pub surface: wgpu::Surface<'static>,
@@ -3894,7 +4234,18 @@ pub struct Renderer {
     pub frame_instanced_batches: u32,
     pub frame_instanced_objects: u64,
     pub frame_visible: u32,
-    pub gpu_pass_timings: Option<crate::performance::GpuPassTimings>,
+    /// RE-003: whether the adapter exposed `TIMESTAMP_QUERY` and it
+    /// was requested at device creation. When false, no query/readback
+    /// resources exist and all GPU timings stay `None`.
+    pub gpu_timing_supported: bool,
+    gpu_timestamp_period_ns: f32,
+    gpu_slots: Vec<GpuTimestampSlot>,
+    gpu_active_slot: Option<usize>,
+    gpu_pending_frame_id: Option<u64>,
+    /// Set when a render path skipped encoding the shadow pass
+    /// because this frame's persistent map was reused; snapshotted
+    /// into the active slot at finalization (frame-aligned).
+    gpu_shadow_persistent_reuse: bool,
     /// Model GPU objects created while `Arc<MeshAsset>` was shared. Keyed by
     /// `(mesh_handle, ModelKey)` so at most one pending upload exists per resource.
     /// Reconciled against living entity keys and retried by `process_gpu_cleanup`.
@@ -4040,15 +4391,36 @@ impl Renderer {
             force_fallback_adapter: false,
         }))
         .map_err(|_| wgpu::SurfaceError::Other)?;
+        // RE-003: request TIMESTAMP_QUERY only when the adapter
+        // actually exposes it, preserving all existing features.
+        let gpu_timing_supported = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let mut required_features = adapter.features() & wgpu::Features::POLYGON_MODE_LINE;
+        if gpu_timing_supported {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("device"),
-            required_features: adapter.features() & wgpu::Features::POLYGON_MODE_LINE,
+            required_features,
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::default(),
         }))
         .map_err(|_| wgpu::SurfaceError::Other)?;
+
+        // RE-003 ring slots: created once, only when supported.
+        let gpu_timestamp_period_ns = if gpu_timing_supported {
+            queue.get_timestamp_period()
+        } else {
+            0.0
+        };
+        let gpu_slots: Vec<GpuTimestampSlot> = if gpu_timing_supported {
+            (0..GPU_TS_SLOT_COUNT)
+                .map(|index| GpuTimestampSlot::new(&device, index))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let surface_caps = surface.get_capabilities(&adapter);
         let surface_format = surface_caps
@@ -5029,7 +5401,12 @@ impl Renderer {
             frame_instanced_batches: 0,
             frame_instanced_objects: 0,
             frame_visible: 0,
-            gpu_pass_timings: None,
+            gpu_timing_supported,
+            gpu_timestamp_period_ns,
+            gpu_slots,
+            gpu_active_slot: None,
+            gpu_pending_frame_id: None,
+            gpu_shadow_persistent_reuse: false,
             pending_model_uploads: HashMap::new(),
             model_transforms: HashMap::new(),
             sync_scratch: Vec::new(),
@@ -6520,6 +6897,8 @@ impl Renderer {
             .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
         if !self.shadow_pass_encoded || !shadow_state_matches {
             self.encode_shadow_pass(&mut encoder, snapshot);
+        } else {
+            self.gpu_shadow_persistent_reuse = true;
         }
 
         // Select color attachment based on MSAA setting
@@ -6531,6 +6910,7 @@ impl Renderer {
         };
 
         {
+            let ts_query = self.gpu_timestamp_pair(GPU_TS_VIEWPORT_MAIN);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport scene pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6550,7 +6930,13 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts_query.as_ref().map(|(query_set, begin)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(*begin),
+                        end_of_pass_write_index: Some(*begin + 1),
+                    }
+                }),
                 occlusion_query_set: None,
             });
             let mut viewport_draw_calls = 0u32;
@@ -6597,6 +6983,190 @@ impl Renderer {
         self.viewport_view.clone()
     }
 
+    /// RE-003: announce the CPU frame whose passes are about to be
+    /// recorded. `frame_id` is the `PerformanceMonitor` snapshot
+    /// index for this frame (see `current_frame_id`), so late GPU
+    /// results can be attributed to their originating snapshot.
+    /// No-op when timestamp queries are unsupported.
+    pub fn begin_gpu_frame(&mut self, frame_id: u64) {
+        if self.gpu_timing_supported {
+            self.gpu_pending_frame_id = Some(frame_id);
+            self.gpu_shadow_persistent_reuse = false;
+        }
+    }
+
+    /// Claim (lazily, at the frame's first measured pass) a ring slot
+    /// and mark one pass pair as recording. Returns the slot's query
+    /// set clone plus the pair's beginning index for
+    /// `RenderPassTimestampWrites`, or `None` when profiling is
+    /// unsupported, no frame is pending, every slot is busy, the slot
+    /// belongs to another frame, or this pair was already written
+    /// this frame (never overwritten).
+    fn gpu_timestamp_pair(&mut self, pair: usize) -> Option<(wgpu::QuerySet, u32)> {
+        if !self.gpu_timing_supported {
+            return None;
+        }
+        let frame_id = self.gpu_pending_frame_id?;
+        let slot_index = match self.gpu_active_slot {
+            Some(index) => index,
+            None => {
+                let index = first_free_gpu_slot(self.gpu_slots.iter().map(|slot| slot.state))?;
+                let slot = &mut self.gpu_slots[index];
+                slot.state = GpuSlotState::Recording;
+                slot.frame_id = Some(frame_id);
+                slot.recorded = [false; GPU_TS_PASS_COUNT];
+                self.gpu_active_slot = Some(index);
+                index
+            }
+        };
+        let slot = &mut self.gpu_slots[slot_index];
+        if slot.frame_id != Some(frame_id) || slot.recorded[pair] {
+            return None;
+        }
+        slot.recorded[pair] = true;
+        Some((slot.query_set.clone(), pair as u32 * 2))
+    }
+
+    /// RE-003: finalize the current frame's GPU profiling and collect
+    /// asynchronously completed results from earlier frames.
+    ///
+    /// Must be called once per CPU frame, after the last measured
+    /// submission of the frame (surface pass, viewport pass and any
+    /// post pass have all been submitted by then; queue order
+    /// guarantees their timestamp writes execute before the
+    /// resolve/copy commands submitted here). Resolves only pairs
+    /// that were actually written, copies them to the slot's readback
+    /// buffer, submits, and starts `map_async`.
+    ///
+    /// Collection is non-blocking: one `device.poll(Poll)` when any
+    /// slot is awaiting mapping, then any slot whose callback fired
+    /// is read, converted, freed and returned as `(frame_id,
+    /// timings)`. Mapping errors free the slot without publishing a
+    /// result. Never waits for GPU work.
+    pub fn finish_gpu_frame(&mut self) -> Vec<(u64, crate::performance::GpuPassTimings)> {
+        if let Some(slot_index) = self.gpu_active_slot.take() {
+            // Freeze this frame's shadow-reuse fact into its slot so
+            // the async result explains its own frame, not whatever
+            // the renderer does in later frames.
+            let persistent_reuse = self.gpu_shadow_persistent_reuse;
+            let slot = &mut self.gpu_slots[slot_index];
+            slot.shadow_persistent_reuse = persistent_reuse;
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("gpu timestamp resolve"),
+                });
+            for pair in 0..GPU_TS_PASS_COUNT {
+                if slot.recorded[pair] {
+                    encoder.resolve_query_set(
+                        &slot.query_set,
+                        pair as u32 * 2..pair as u32 * 2 + 2,
+                        &slot.resolve_buffer,
+                        pair as u64 * GPU_TS_STRIDE,
+                    );
+                }
+            }
+            encoder.copy_buffer_to_buffer(
+                &slot.resolve_buffer,
+                0,
+                &slot.readback_buffer,
+                0,
+                GPU_TS_BUFFER_SIZE,
+            );
+            self.queue.submit([encoder.finish()]);
+            slot.state = GpuSlotState::Submitted;
+            if let Ok(mut guard) = slot.map_result.lock() {
+                *guard = None;
+            }
+            let map_result = Arc::clone(&slot.map_result);
+            slot.readback_buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    if let Ok(mut guard) = map_result.lock() {
+                        *guard = Some(result);
+                    }
+                });
+        }
+        self.gpu_pending_frame_id = None;
+
+        let mut completed = Vec::new();
+        if self
+            .gpu_slots
+            .iter()
+            .any(|slot| slot.state == GpuSlotState::Submitted)
+        {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            for slot in self.gpu_slots.iter_mut() {
+                if slot.state != GpuSlotState::Submitted {
+                    continue;
+                }
+                // Snapshot the callback outcome without moving the
+                // Result out of the guard; the lock is released
+                // before the slot is mutated below.
+                let outcome: Option<bool> = match slot.map_result.lock() {
+                    Ok(guard) => match &*guard {
+                        Some(Ok(())) => Some(true),
+                        Some(Err(_)) => Some(false),
+                        None => None,
+                    },
+                    Err(_) => Some(false),
+                };
+                match outcome {
+                    Some(true) => {
+                        let pairs = {
+                            let mapped = slot.readback_buffer.slice(..).get_mapped_range();
+                            let read_pair = |pair: usize| -> (Option<u64>, Option<u64>) {
+                                if !slot.recorded[pair] {
+                                    return (None, None);
+                                }
+                                let tick = |slot_offset: usize| -> Option<u64> {
+                                    let start =
+                                        pair as u64 as usize * GPU_TS_STRIDE as usize + slot_offset;
+                                    let chunk = mapped.get(start..start + 8)?;
+                                    let mut bytes = [0u8; 8];
+                                    bytes.copy_from_slice(chunk);
+                                    Some(u64::from_le_bytes(bytes))
+                                };
+                                (tick(0), tick(8))
+                            };
+                            [
+                                read_pair(GPU_TS_SHADOW),
+                                read_pair(GPU_TS_VIEWPORT_MAIN),
+                                read_pair(GPU_TS_SURFACE_MAIN),
+                                read_pair(GPU_TS_POST),
+                            ]
+                        };
+                        let mut timings = crate::performance::GpuPassTimings::from_timestamp_pairs(
+                            pairs[0],
+                            pairs[1],
+                            pairs[2],
+                            pairs[3],
+                            (None, None),
+                            self.gpu_timestamp_period_ns,
+                        );
+                        if !slot.recorded[GPU_TS_SHADOW] && slot.shadow_persistent_reuse {
+                            timings.shadow_not_measured =
+                                Some(crate::performance::ShadowNotMeasuredReason::PersistentMap);
+                        }
+                        if let Some(frame_id) = slot.frame_id {
+                            completed.push((frame_id, timings));
+                        }
+                        slot.readback_buffer.unmap();
+                        slot.reset();
+                    }
+                    Some(false) => {
+                        // Mapping failed (e.g. device lost): free the
+                        // slot without publishing, without panicking.
+                        // The buffer is not mapped in this state.
+                        slot.reset();
+                    }
+                    None => {}
+                }
+            }
+        }
+        completed
+    }
+
     fn encode_shadow_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -6623,6 +7193,7 @@ impl Renderer {
         let mut draw_calls = 0;
         let mut caster_count = 0;
         {
+            let ts_query = self.gpu_timestamp_pair(GPU_TS_SHADOW);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow pass"),
                 color_attachments: &[],
@@ -6634,7 +7205,13 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts_query.as_ref().map(|(query_set, begin)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(*begin),
+                        end_of_pass_write_index: Some(*begin + 1),
+                    }
+                }),
                 occlusion_query_set: None,
             });
 
@@ -6694,7 +7271,13 @@ impl Renderer {
             .is_some_and(|state| state.matches(snapshot, self.shadow_quality));
         if !self.shadow_pass_encoded || !shadow_state_matches {
             self.encode_shadow_pass(&mut encoder, snapshot);
+        } else {
+            self.gpu_shadow_persistent_reuse = true;
         }
+
+        // Claim the surface-main timestamp pair before any long-lived
+        // immutable borrows of `self` below (target views/pipelines).
+        let ts_query = self.gpu_timestamp_pair(GPU_TS_SURFACE_MAIN);
 
         // Render to the offscreen target only when a complete post-processing
         // pipeline is available. Otherwise the scene must be rendered directly
@@ -6737,7 +7320,13 @@ impl Renderer {
                     stencil_ops: None,
                 }
             }),
-            timestamp_writes: None,
+            timestamp_writes: ts_query.as_ref().map(|(query_set, begin)| {
+                wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(*begin),
+                    end_of_pass_write_index: Some(*begin + 1),
+                }
+            }),
             occlusion_query_set: None,
         });
         let mut draw_calls = 0u32;
@@ -6797,6 +7386,18 @@ impl Renderer {
         self.frame_visible = self.frame_visible.saturating_add(frame_visible);
         drop(pass);
 
+        // Claim the post pair before the pipeline/bind-group borrows
+        // below, only when the post pass will actually run (an
+        // unwritten pair must never be resolved).
+        let ts_query = if use_post_processing
+            && self.post_pipeline.is_some()
+            && self.post_bind_group.is_some()
+        {
+            self.gpu_timestamp_pair(GPU_TS_POST)
+        } else {
+            None
+        };
+
         if use_post_processing
             && let (Some(pipeline), Some(bind_group)) =
                 (self.post_pipeline.as_ref(), self.post_bind_group.as_ref())
@@ -6814,7 +7415,13 @@ impl Renderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts_query.as_ref().map(|(query_set, begin)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(*begin),
+                        end_of_pass_write_index: Some(*begin + 1),
+                    }
+                }),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipeline);

@@ -514,6 +514,7 @@ pub struct Editor {
     pub perf_compact: bool,
     pub perf_show_fps_graph: bool,
     pub perf_show_frame_time_graph: bool,
+    pub perf_show_gpu_graph: bool,
 
     // Asset Preview state
     pub preview_mode: PreviewMode,
@@ -673,6 +674,7 @@ impl Editor {
             perf_compact: false,
             perf_show_fps_graph: true,
             perf_show_frame_time_graph: true,
+            perf_show_gpu_graph: true,
             preview_mode: PreviewMode::Mesh,
             mesh_zoom: 1.0,
             texture_zoom: 1.0,
@@ -5925,7 +5927,7 @@ impl Editor {
     }
 
     fn draw_perf_overview(ui: &mut egui::Ui, perf: &mut PerformanceMonitor, editor: &mut Editor) {
-        use crate::performance_graph::{GraphScale, PerfGraph, PerfGraphConfig};
+        use crate::performance_graph::{GpuSeries, GraphScale, PerfGraph, PerfGraphConfig};
 
         let window = editor.perf_window;
         let window_secs = window.seconds();
@@ -6005,6 +6007,45 @@ impl Editor {
             );
         }
 
+        // GPU pass graph from completed snapshots. `None` samples
+        // (pass not executed/measured that frame) stay gaps.
+        if editor.perf_show_gpu_graph && perf.gpu_timestamp_supported {
+            let max_samples = crate::performance_graph::samples_for_window(window_secs, 60.0)
+                .unwrap_or(usize::MAX);
+            let gpu_data = perf.gpu_pass_series(max_samples);
+            let gpu_series = [
+                GpuSeries {
+                    label: "Viewport Main",
+                    color: egui::Color32::from_rgb(90, 170, 240),
+                    values: &gpu_data.viewport_main,
+                },
+                GpuSeries {
+                    label: "Surface Main",
+                    color: egui::Color32::from_rgb(245, 170, 80),
+                    values: &gpu_data.surface_main,
+                },
+                GpuSeries {
+                    label: "Post",
+                    color: egui::Color32::from_rgb(80, 200, 100),
+                    values: &gpu_data.post,
+                },
+                GpuSeries {
+                    label: "Shadow",
+                    color: egui::Color32::from_rgb(220, 110, 200),
+                    values: &gpu_data.shadow,
+                },
+            ];
+            ui.add_space(4.0);
+            ui.add(
+                PerfGraph::new(egui::Id::new("perf_gpu_graph"), "GPU Passes", &[])
+                    .with_series(&gpu_series)
+                    .window_seconds(window_secs)
+                    .sample_hz(60.0)
+                    .config(PerfGraphConfig::new("ms", "ms"))
+                    .height(130.0),
+            );
+        }
+
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(2.0);
@@ -6041,9 +6082,11 @@ impl Editor {
                 perf.paused = !perf.paused;
             }
             if ui.button("Clear History").clicked() {
-                perf.clear_samples();
-                perf.fps_history.clear();
-                perf.frame_time_history.clear();
+                // Same clearing as the top-bar button: windowed CPU
+                // samples/histories AND frame snapshots (which feed
+                // the GPU graph and the snapshot inspector), so no
+                // stale measurements survive on either graph.
+                perf.clear_graph_samples();
             }
         });
 
@@ -6051,6 +6094,7 @@ impl Editor {
             ui.label("Graphs:");
             ui.checkbox(&mut editor.perf_show_fps_graph, "FPS");
             ui.checkbox(&mut editor.perf_show_frame_time_graph, "Frame Time");
+            ui.checkbox(&mut editor.perf_show_gpu_graph, "GPU Passes");
             ui.separator();
             ui.label("Scale:");
             if ui
@@ -6101,14 +6145,6 @@ impl Editor {
                         .strong(),
                 );
                 ui.label("CPU Time");
-            });
-            ui.separator();
-            ui.vertical(|ui| {
-                let gpu_text = stats
-                    .gpu_frame_time_ms
-                    .map_or("N/A".to_string(), |v| format!("{:.2} ms", v));
-                ui.label(RichText::new(gpu_text).size(28.0).strong());
-                ui.label("GPU Time");
             });
             ui.separator();
             ui.vertical(|ui| {
@@ -6247,37 +6283,78 @@ impl Editor {
         ui.separator();
         ui.add_space(4.0);
 
-        ui.label(RichText::new("GPU Passes (Current Frame)").strong());
-        let gpu = &perf.current_gpu_passes;
-        egui::Grid::new("gpu_passes_grid")
-            .num_columns(2)
-            .striped(true)
-            .show(ui, |ui| {
-                ui.strong("Pass");
-                ui.strong("Time (ms)");
-                ui.end_row();
-                let rows = [
-                    ("Total", gpu.total_ms),
-                    ("Shadow", gpu.shadow_ms),
-                    ("Opaque", gpu.opaque_ms),
-                    ("Transparent", gpu.transparent_ms),
-                    ("Post", gpu.post_ms),
-                    ("Preview", gpu.preview_ms),
-                ];
-                for (label, value) in rows {
-                    ui.label(label);
-                    ui.label(value.map_or("—".into(), |v| format!("{:.3}", v)));
-                    ui.end_row();
+        // GPU measurements arrive asynchronously and are attributed
+        // to their originating snapshots; the panel reads the newest
+        // completed snapshot, never the in-progress frame.
+        use crate::performance::GpuTimingStatus;
+        match perf.gpu_timing_status() {
+            GpuTimingStatus::Unsupported => {
+                ui.label(RichText::new("GPU Passes").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "GPU timestamps unavailable: adapter does not expose timestamp queries.",
+                    )
+                    .weak(),
+                );
+            }
+            GpuTimingStatus::AwaitingMeasurement => {
+                ui.label(RichText::new("GPU Passes").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "GPU timestamps supported; waiting for the first completed measurement.",
+                    )
+                    .weak(),
+                );
+            }
+            GpuTimingStatus::Available => {
+                let snapshot = perf.latest_completed_gpu_snapshot().unwrap();
+                let gpu = &snapshot.gpu_passes;
+                let age = perf.frame_index.saturating_sub(snapshot.index);
+                let heading = if age == 0 {
+                    format!("GPU Passes (completed frame {})", snapshot.index)
+                } else {
+                    format!(
+                        "GPU Passes (completed frame {}, {age} frames ago)",
+                        snapshot.index
+                    )
+                };
+                ui.label(RichText::new(heading).strong());
+                egui::Grid::new("gpu_passes_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Pass");
+                        ui.strong("Time (ms)");
+                        ui.end_row();
+                        let rows = [
+                            ("Shadow", gpu.shadow_ms),
+                            ("Viewport Main", gpu.viewport_main_ms),
+                            ("Surface Main", gpu.surface_main_ms),
+                            ("Post Processing", gpu.post_ms),
+                            ("Opaque", gpu.opaque_ms),
+                            ("Transparent", gpu.transparent_ms),
+                            ("Preview", gpu.preview_ms),
+                        ];
+                        for (label, value) in rows {
+                            ui.label(label);
+                            ui.label(Self::format_gpu_ms(value));
+                            ui.end_row();
+                        }
+                    });
+                if gpu.shadow_ms.is_none() {
+                    // The reason is frame-aligned metadata captured
+                    // with this snapshot's GPU result — never the
+                    // renderer's current shadow state, which may
+                    // already belong to a later frame.
+                    let text = match gpu.shadow_not_measured {
+                        Some(crate::performance::ShadowNotMeasuredReason::PersistentMap) => {
+                            "Shadow pass was not encoded in this frame (persistent shadow map)."
+                        }
+                        _ => "Shadow: not measured in this frame.",
+                    };
+                    ui.label(egui::RichText::new(text).weak());
                 }
-            });
-
-        if gpu.total_ms.is_none() {
-            ui.label(
-                egui::RichText::new(
-                    "GPU timestamps unavailable: adapter or backend did not expose timestamp queries.",
-                )
-                .weak(),
-            );
+            }
         }
     }
 
@@ -6321,12 +6398,14 @@ impl Editor {
             }
         });
         ui.label(format!(
-            "{} · {:.2} ms · CPU {:.2} ms · GPU {}",
+            "{} · {:.2} ms · CPU {:.2} ms · GPU S{} V{} F{} P{}",
             snap.mode.label(),
             snap.frame_time_ms,
             snap.cpu_frame_time_ms,
-            snap.gpu_frame_time_ms
-                .map_or("—".into(), |v| format!("{:.2} ms", v)),
+            Self::format_gpu_ms(snap.gpu_passes.shadow_ms),
+            Self::format_gpu_ms(snap.gpu_passes.viewport_main_ms),
+            Self::format_gpu_ms(snap.gpu_passes.surface_main_ms),
+            Self::format_gpu_ms(snap.gpu_passes.post_ms),
         ));
         egui::Grid::new("snapshot_stages")
             .num_columns(2)
@@ -6409,15 +6488,27 @@ impl Editor {
         ui.label(RichText::new("GPU Timing").strong());
         ui.add_space(4.0);
 
-        let gpu_text = stats.gpu_frame_time_ms.map_or(
-            "GPU timing not available (timestamp queries unsupported)".to_string(),
-            |v| format!("{:.3} ms", v),
-        );
-        ui.label(gpu_text);
-
-        if stats.gpu_frame_time_ms.is_none() {
-            ui.label("Note: GPU timestamp queries require appropriate device support and backend.");
-        }
+        let gpu_status_text = match perf.gpu_timing_status() {
+            crate::performance::GpuTimingStatus::Unsupported => {
+                "GPU timing not available (timestamp queries unsupported by the active adapter)"
+                    .to_string()
+            }
+            crate::performance::GpuTimingStatus::AwaitingMeasurement => {
+                "GPU timestamps supported; waiting for the first completed measurement".to_string()
+            }
+            crate::performance::GpuTimingStatus::Available => {
+                let snapshot = perf.latest_completed_gpu_snapshot().unwrap();
+                format!(
+                    "Per-pass GPU timings (completed frame {}): Shadow {}, Viewport Main {}, Surface Main {}, Post {}",
+                    snapshot.index,
+                    Self::format_gpu_ms(snapshot.gpu_passes.shadow_ms),
+                    Self::format_gpu_ms(snapshot.gpu_passes.viewport_main_ms),
+                    Self::format_gpu_ms(snapshot.gpu_passes.surface_main_ms),
+                    Self::format_gpu_ms(snapshot.gpu_passes.post_ms),
+                )
+            }
+        };
+        ui.label(gpu_status_text);
     }
 
     fn draw_perf_memory(ui: &mut egui::Ui, perf: &PerformanceMonitor) {
@@ -6593,6 +6684,12 @@ impl Editor {
                     ui.label(format!("{} -> {}", stage, system));
                 }
             });
+    }
+
+    /// Format an optional GPU pass duration: `—` for a missing
+    /// measurement (never a fabricated zero), else milliseconds.
+    fn format_gpu_ms(value: Option<f64>) -> String {
+        value.map_or("—".to_string(), |v| format!("{v:.3} ms"))
     }
 
     fn format_bytes(bytes: u64) -> String {

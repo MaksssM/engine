@@ -46,6 +46,29 @@ Do not claim tests passed if not run. Do not claim the app ran if not run.
 - GPU shadow smoke test `shadow_write_then_read_no_usage_conflict`: validates that shadow_depth_view can be used as DEPTH_STENCIL_ATTACHMENT in shadow pass and then as TEXTURE_BINDING in main pass without WGPU resource usage conflict.
 - Shadow bounds tests (A/B/C/D): receiver coverage (NDC Z [0,1]), off-camera caster inclusion, behind-receiver exclusion, depth coverage, texel-snapped stability.
 
+## GPU Profiler checks (RE-003)
+
+Automated:
+
+- Capability probe `gpu_timestamp_capability_probe` (per-backend adapter features + timestamp period; skip-safe when no adapter/feature).
+- GPU roundtrip `gpu_timestamp_roundtrip_via_slot`: real QuerySet → resolve → copy → `map_async` → ticks → ms on Vulkan and DX12 separately (skip-safe).
+- Ticks-to-ms conversion: valid pair, zero interval, missing ticks, negative difference, zero/negative/NaN/infinite period, huge values, per-pass independence.
+- Ring-slot claim policy (`first_free_gpu_slot`) and frame-id invariants: unique ids across normal snapshots, begun-without-snapshot, disable/enable cycles, late callbacks after disabled frames, Clear History continuation, snapshot eviction without id reuse.
+- Attribution: `apply_gpu_timings` updates only the originating snapshot; evicted/cleared ids are ignored.
+- Shadow metadata: snapshot preserves its originating frame's shadow reason across later state changes and late callbacks; measured shadow carries no reason.
+- Clear History (`clear_graph_samples`): CPU samples/histories and snapshots/GPU series cleared together; new frames build fresh history.
+- GPU graph data: series preserve `None` gaps and late-result positions; no zero substitution; CPU history independent.
+
+Manual (performed locally on Vulkan and DX12, GTX 1060):
+
+- Performance Panel GPU Passes grid shows the latest completed frame (frame id + age) with real Shadow/Viewport Main/Surface Main/Post values; Shadow shows `—` plus the persistent-map note in frames reusing the persistent shadow map.
+- Post Processing disabled via Graphics Settings → Low preset: Post row shows `—` while main passes keep measuring (DIAG log confirms `quality=Low`).
+- GPU graph renders Viewport Main / Surface Main / Post / Shadow series with gaps (shadow sparse under a persistent map); no GPU Total series.
+- Both Clear History buttons (panel header and controls row) empty CPU graphs, GPU graph and snapshots (Inspector Buffered drops from saturated 300), then new measurements repopulate after subsequent frames; Play mode keeps updating the panel.
+- No wgpu validation errors and no blocking waits observed during these runs.
+
+Not verified: timestamp-query capability on CI (windows-latest/WARP) — the probe has not been run there, and CI must not be claimed to check GPU timestamps. GPU tests skip explicitly when no adapter/feature is available.
+
 ## Performance benchmark (Phase 7/8)
 
 Scenarios: 100 / 1000 / 10000 objects. Distribution: all visible, mostly outside frustum, around camera. Metrics: candidate renderables, visible, culled, culling time, render prep time, CPU/GPU frame time, draw calls. Measure before and after.
@@ -54,7 +77,7 @@ Scenarios: 100 / 1000 / 10000 objects. Distribution: all visible, mostly outside
 
 - GPU tests, manual editor checks, and visual checks are not considered done until actually performed.
 - If impossible, state the reason.
-- Current HEAD: RE-002 directional shadows complete. PBR integrated into production. 195 tests pass.
+- Current HEAD: RE-002 directional shadows + RE-003 GPU Profiler complete. PBR integrated into production. 290 tests pass. CI/WARP GPU timestamp capability is NOT verified (see RE-003 checks above).
 
 ## Automated verification
 

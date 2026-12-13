@@ -366,6 +366,17 @@ impl EngineApp {
 
     fn update(&mut self) {
         self.performance.begin_frame();
+        // RE-003: announce this CPU frame to GPU timestamp profiling
+        // before any measured pass is submitted. The id is the index
+        // the snapshot created by `end_frame` below will carry.
+        if self.performance.enabled
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            self.performance
+                .set_gpu_timestamp_supported(renderer.gpu_timing_supported);
+            let frame_id = self.performance.current_frame_id();
+            renderer.begin_gpu_frame(frame_id);
+        }
         // The ECS statistics and the percentile histogram feed only the
         // Performance Monitor panels. The flag comes from the previous UI pass
         // (the panel is drawn after this point), so it is one frame behind.
@@ -471,14 +482,11 @@ impl EngineApp {
             renderer.process_gpu_cleanup(&self.gpu_keys);
             renderer.update(&render_snapshot, step_seconds);
         }
-        if let Some(renderer) = self.renderer.as_ref() {
+        if self.renderer.is_some() {
             self.performance.record_stage(
                 crate::performance::CpuStage::RenderPreparation,
                 prep_started.elapsed().as_secs_f64() * 1000.0,
             );
-            if let Some(timings) = renderer.gpu_pass_timings {
-                self.performance.set_gpu_pass_timings(timings);
-            }
         }
         // These counts feed only the Performance panel and the once-per-second
         // log line; do not scan the world for them every frame.
@@ -524,7 +532,6 @@ impl EngineApp {
                 lights: render_snapshot.directional_light.is_some() as u32,
                 shadow_casters: renderer.frame_shadow_casters as u32,
                 passes: renderer.frame_passes,
-                gpu_frame_time_ms: None,
                 candidates: renderer.frame_candidates,
                 culled: renderer.frame_culled,
                 instanced_batches: renderer.frame_instanced_batches,
@@ -618,6 +625,19 @@ impl EngineApp {
                 Err(wgpu::SurfaceError::Timeout) => warn!("GPU frame timed out"),
                 Err(wgpu::SurfaceError::Other) => warn!("GPU surface error"),
             }
+        }
+
+        // RE-003: all measured submissions of this CPU frame are done
+        // (surface pass above, viewport pass inside `editor.draw`).
+        // Finalize this frame's timestamps (resolve/copy/map) and
+        // collect asynchronously completed results, attributing each
+        // to its originating snapshot by frame_id.
+        let completed_gpu_timings = match self.renderer.as_mut() {
+            Some(renderer) => renderer.finish_gpu_frame(),
+            None => Vec::new(),
+        };
+        for (frame_id, timings) in completed_gpu_timings {
+            self.performance.apply_gpu_timings(frame_id, timings);
         }
 
         if self.fps.record_frame(frame_time).is_some() {
