@@ -93,6 +93,40 @@ fn vs_shadow(input: VertexInput) -> @builtin(position) vec4<f32> {
     return light.view_proj * model_data.model * vec4<f32>(input.position, 1.0);
 }
 
+struct ShadowVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+/// Alpha-tested shadow vertex stage: same light-space transform as
+/// `vs_shadow`, additionally forwarding UVs for the mask fragment.
+@vertex
+fn vs_shadow_uv(input: VertexInput) -> ShadowVertexOutput {
+    var output: ShadowVertexOutput;
+    output.position = light.view_proj * model_data.model * vec4<f32>(input.position, 1.0);
+    output.uv = input.uv;
+    return output;
+}
+
+/// Alpha-mask discard for the shadow pass, mirroring `fs_main`:
+/// alpha is base-color factor alpha times the base-color texture
+/// alpha when present (explicit level 0 — single-mip shadow source
+/// textures, and explicit-level sampling stays FXC-safe). Only
+/// Mask materials (flags.y == 1) discard below the cutoff; Opaque
+/// and Blend casters use the plain depth pipelines instead.
+@fragment
+fn fs_shadow(input: ShadowVertexOutput) {
+    if (material.flags.y == 1u) {
+        var alpha = material.base_color_factor.a;
+        if ((material.flags.x & 1u) != 0u) {
+            alpha *= textureSampleLevel(base_color_tex, base_color_sampler, input.uv, 0.0).a;
+        }
+        if (alpha < material.emissive_and_cutoff.w) {
+            discard;
+        }
+    }
+}
+
 @vertex
 fn vs_instanced(input: VertexInput, inst: InstanceInput) -> VertexOutput {
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
@@ -205,7 +239,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) is_front: bool) -> @locat
     var shadow_visibility = 1.0;
     let receive_shadows = (model_data.object_flags.x == 1u);
     let dims = vec2<f32>(textureDimensions(shadow_map));
-    if (light.params.w > 0.5 && receive_shadows && all(s_uv >= vec2<f32>(0.0)) && all(s_uv <= vec2<f32>(1.0))) {
+    if (light.params.w > 0.5 && receive_shadows && all(s_uv >= vec2<f32>(0.0)) && all(s_uv <= vec2<f32>(1.0)) && projected.z >= 0.0 && projected.z <= 1.0) {
         // Quality-dependent PCF driven by the light uniform:
         // shadow_filter.x is the sample count (4/9/16/25, supplied by
         // ShadowQuality), .y is the filter radius in shadow-map texels. The
