@@ -26,9 +26,26 @@ use crate::{
 
 pub fn run() -> Result<(), winit::error::EventLoopError> {
     init_logging();
+    let project_paths = match crate::project_paths::discover_at_startup() {
+        Ok(project_paths) => project_paths,
+        Err(error) => {
+            eprintln!("failed to resolve project root: {error}");
+            std::process::exit(2);
+        }
+    };
+    info!(
+        project_root = %project_paths.project_root.display(),
+        asset_database = %project_paths.asset_database_path.display(),
+        imported = %project_paths.imported_root.display(),
+        cache = %project_paths.cache_root.display(),
+        "resolved project paths"
+    );
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = EngineApp::default();
+    let mut app = EngineApp {
+        project_paths: Some(project_paths),
+        ..Default::default()
+    };
     event_loop.run_app(&mut app)
 }
 
@@ -65,11 +82,25 @@ struct EngineApp {
     game_loop: GameLoop,
     window_event_cursor: EventCursor,
     performance: PerformanceMonitor,
+    /// Project asset database, loaded once at startup (before the
+    /// editor exists) and threaded into the editor each frame. The
+    /// app is its single owner; the editor never loads its own copy.
+    asset_context: crate::asset_database::AssetDatabase,
+    /// True when the startup database load failed for an existing
+    /// file: the in-memory database then stays read-only so a failed
+    /// load can never clobber the on-disk file with an empty one.
+    asset_context_load_failed: bool,
     /// Reused across frames so render extraction does not allocate a fresh
     /// renderable vector every frame.
     render_snapshot: RenderSnapshot,
     /// Reused by GPU cleanup for the same reason.
     gpu_keys: Vec<(u64, u64)>,
+    /// Project paths resolved in `run()` before the event loop;
+    /// `None` only for a default-constructed app that never runs.
+    project_paths: Option<crate::project_paths::ProjectPaths>,
+    /// VSync state last applied to the renderer surface; `None` until
+    /// the first frame with both renderer and editor present.
+    applied_vsync: Option<bool>,
 }
 
 impl ApplicationHandler for EngineApp {
@@ -112,7 +143,16 @@ impl ApplicationHandler for EngineApp {
                 );
                 match pollster::block_on(Renderer::new(Arc::clone(&window), preset)) {
                     Ok(renderer) => {
-                        let editor = Editor::new(&window, &renderer.device, renderer.config.format);
+                        let paths = self
+                            .project_paths
+                            .clone()
+                            .expect("resolved in run() before event loop");
+                        let (asset_context, asset_context_load_failed) =
+                            load_asset_context_paths(&paths);
+                        self.asset_context = asset_context;
+                        self.asset_context_load_failed = asset_context_load_failed;
+                        let editor =
+                            Editor::new(&window, &renderer.device, renderer.config.format, &paths);
                         let cube_mesh = renderer.cube_mesh();
                         let cube_material = renderer.cube_material();
                         let red_material = renderer.red_material();
@@ -331,6 +371,115 @@ impl ApplicationHandler for EngineApp {
     }
 }
 
+/// Load the project asset database once (payloads restored through
+/// storage, so imported assets resolve after a restart). A missing
+/// database file is a fresh project: empty and writable, first save
+/// creates it. Any other failure (unreadable/corrupt existing file,
+/// storage open failure) yields an empty database flagged
+/// load-failed so gated saves refuse to overwrite the on-disk file.
+fn load_asset_context_paths(
+    paths: &crate::project_paths::ProjectPaths,
+) -> (crate::asset_database::AssetDatabase, bool) {
+    load_asset_context_at(&paths.asset_database_path, paths.storage_config())
+}
+
+/// Testable startup path: load the database from `db_path` and, when
+/// it loaded successfully, reconcile the derived storage index
+/// against it (the database is the source of truth; a missing,
+/// corrupt, or stale index is rebuilt from it). Reconciliation
+/// failures are diagnosed but do not fail the load — the in-memory
+/// database and payloads are still valid, and the next startup retries.
+fn load_asset_context_at(
+    db_path: &std::path::Path,
+    storage_config: crate::asset_storage::AssetStorageConfig,
+) -> (crate::asset_database::AssetDatabase, bool) {
+    if !db_path.exists() {
+        warn!(
+            path = %db_path.display(),
+            "asset database not found; starting with an empty database (first save creates it)"
+        );
+        return (crate::asset_database::AssetDatabase::default(), false);
+    }
+    let mut storage = match crate::asset_storage::AssetStorage::new(storage_config) {
+        Ok(storage) => storage,
+        Err(error) => {
+            warn!(
+                ?error,
+                "failed to open asset storage for database load; starting with an empty read-only database"
+            );
+            return (crate::asset_database::AssetDatabase::default(), true);
+        }
+    };
+    match crate::asset_database::AssetDatabase::load_from_file_with_storage(db_path, &storage) {
+        Ok(db) => {
+            match db.reconcile_storage_index(&mut storage) {
+                Ok(Some(report)) => info!(
+                    indexed = report.indexed,
+                    missing_payloads = report.missing_payloads,
+                    dropped_entries = report.dropped_entries,
+                    "asset storage index reconciled with the asset database"
+                ),
+                Ok(None) => {}
+                Err(error) => warn!(
+                    ?error,
+                    "failed to reconcile asset storage index with the asset database; \
+                     continuing with the in-memory index"
+                ),
+            }
+            if !db.external_internal_path_assets.is_empty() {
+                warn!(
+                    count = db.external_internal_path_assets.len(),
+                    "asset database contains assets with external legacy internal_path values; \
+                     they are preserved verbatim, never used for managed storage I/O, \
+                     and recover by reimport from their source_path"
+                );
+            }
+            (db, false)
+        }
+        Err(error) => {
+            warn!(?error, path = %db_path.display(), "failed to load asset database; starting with an empty read-only database");
+            (crate::asset_database::AssetDatabase::default(), true)
+        }
+    }
+}
+
+/// Play-mode transition core over `(&mut SceneManager, &mut World)`:
+/// enters play from `snapshot` (when supplied) or stops play,
+/// matching `want_playing` against the manager state. Returns
+/// whether play is active afterwards. (`SceneManager::enter_play` /
+/// `stop_play` are already free-standing; this is the glue the app's
+/// `EngineMode` resource sync delegates to.)
+pub(crate) fn sync_play_mode_with(
+    manager: &mut crate::scene::SceneManager,
+    world: &mut bevy_ecs::world::World,
+    want_playing: bool,
+    snapshot: Option<crate::scene::Scene>,
+) -> bool {
+    if want_playing && !manager.is_playing() {
+        if let Some(snapshot) = snapshot {
+            let _ = manager.enter_play(world, snapshot);
+        }
+    } else if !want_playing && manager.is_playing() {
+        let _ = manager.stop_play(world);
+    }
+    manager.is_playing()
+}
+
+/// Reload core over `(&mut SceneManager, &mut World)`: pure unload +
+/// respawn of the active scene (serialized refs flow back into the
+/// world verbatim; the runtime resolver re-attaches `Renderable`s
+/// the same frame). Returns the spawned entity count.
+pub(crate) fn reload_active_scene_from(
+    manager: &mut crate::scene::SceneManager,
+    world: &mut bevy_ecs::world::World,
+) -> usize {
+    manager.unload_active(world);
+    manager
+        .spawn_active(world)
+        .map(|entities| entities.len())
+        .unwrap_or_default()
+}
+
 impl EngineApp {
     fn sync_play_mode(&mut self) {
         let requested = self
@@ -345,22 +494,28 @@ impl EngineApp {
                         | crate::core::resources::EngineMode::Paused
                 )
             });
-        if requested && !self.scene_manager.is_playing() {
-            // Snapshot the live editor world (not the stored scene
-            // description) so Play starts from the current edited state
-            // and Stop restores exactly that state.
-            let snapshot = crate::editor::Editor::serialize_live_scene(&mut self.ecs.world).0;
-            if !self.scene_manager.enter_play(&mut self.ecs.world, snapshot) {
-                if let Some(mut mode) = self
-                    .ecs
-                    .world
-                    .get_resource_mut::<crate::core::resources::EngineMode>()
-                {
-                    *mode = crate::core::resources::EngineMode::Editor;
-                }
+        // Snapshot the live editor world (not the stored scene
+        // description) so Play starts from the current edited state
+        // and Stop restores exactly that state.
+        let snapshot = if requested && !self.scene_manager.is_playing() {
+            Some(crate::editor::Editor::serialize_live_scene(&mut self.ecs.world).0)
+        } else {
+            None
+        };
+        let playing = sync_play_mode_with(
+            &mut self.scene_manager,
+            &mut self.ecs.world,
+            requested,
+            snapshot,
+        );
+        if requested && !playing {
+            if let Some(mut mode) = self
+                .ecs
+                .world
+                .get_resource_mut::<crate::core::resources::EngineMode>()
+            {
+                *mode = crate::core::resources::EngineMode::Editor;
             }
-        } else if !requested && self.scene_manager.is_playing() {
-            let _ = self.scene_manager.stop_play(&mut self.ecs.world);
         }
     }
 
@@ -443,6 +598,33 @@ impl EngineApp {
         // so the surface pass uses the same orientation as the editor viewport.
         if let Some(editor) = self.editor.as_mut() {
             editor.apply_view_camera(&mut self.ecs.world);
+        }
+        // Resolve MeshFilter/MeshRenderer refs and upload on demand
+        // BEFORE snapshot extraction, so entities spawned or edited
+        // this frame (scene load, undo, gizmo/panel edits) render
+        // with their real assets in the same frame. The project asset
+        // context is app-owned and always present; the editor's
+        // viewport pass syncs again later in the frame (idempotent).
+        if let (Some(renderer), Some(project_paths)) =
+            (self.renderer.as_mut(), self.project_paths.as_ref())
+        {
+            renderer.sync_world_renderables(
+                &mut self.ecs.world,
+                Some(&self.asset_context.registry),
+                project_paths,
+            );
+        }
+        // Apply the editor's VSync preference to the live surface
+        // before any frame is acquired. Also runs on the first frame
+        // (applied_vsync starts None), so a persisted OFF preference
+        // takes effect without waiting for a UI change.
+        if let Some(want_vsync) = self.editor.as_ref().map(|editor| editor.graphics_vsync)
+            && self.applied_vsync != Some(want_vsync)
+        {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_vsync(want_vsync);
+            }
+            self.applied_vsync = Some(want_vsync);
         }
         let extraction_started = std::time::Instant::now();
         // Take the snapshot out of `self` so its renderable buffer can be
@@ -599,6 +781,7 @@ impl EngineApp {
                             .map(|s| s.requested_msaa_samples)
                             .unwrap_or(0);
                         editor.renderer_last_effective_msaa = renderer.msaa_samples;
+                        editor.renderer_present_mode = format!("{:?}", renderer.present_mode());
                         editor.draw(
                             window,
                             frame,
@@ -609,6 +792,8 @@ impl EngineApp {
                             (),
                             fps as f32,
                             &render_snapshot,
+                            &mut self.asset_context,
+                            self.asset_context_load_failed,
                         );
                         if let Some((name, scene, entities)) = editor.take_pending_scene_sync() {
                             self.scene_manager
@@ -774,37 +959,13 @@ impl EngineApp {
     }
 
     fn reload_active_scene(&mut self) {
-        self.scene_manager.unload_active(&mut self.ecs.world);
-        let Some(cube_mesh) = self.renderer.as_ref().map(Renderer::cube_mesh) else {
-            return;
-        };
-        let Some(cube_material) = self.renderer.as_ref().map(Renderer::cube_material) else {
-            return;
-        };
-        let entities = self
-            .scene_manager
-            .spawn_active(&mut self.ecs.world)
-            .unwrap_or_default()
-            .to_vec();
-        for (index, entity) in entities.iter().enumerate() {
-            let mut transform = self.ecs.world.get::<Transform>(*entity).copied().unwrap();
-            transform.scale = if index == 0 {
-                glam::Vec3::new(4.0, 0.2, 4.0)
-            } else if index == 1 {
-                glam::Vec3::ONE
-            } else {
-                glam::Vec3::splat(0.6)
-            };
-            self.ecs.world.entity_mut(*entity).insert((
-                crate::ecs::Name(format!("scene-{index}")),
-                transform,
-                Renderable {
-                    mesh: cube_mesh,
-                    material: cube_material,
-                },
-            ));
-        }
-        info!(count = entities.len(), "active scene reloaded");
+        // Pure unload + respawn: the respawned entities carry their
+        // serialized transforms/components verbatim. The runtime
+        // resolver (called before snapshot extraction in `update`)
+        // attaches the correct `Renderable`s the same frame — no
+        // cube placeholders, names, or scale clobbering here.
+        let count = reload_active_scene_from(&mut self.scene_manager, &mut self.ecs.world);
+        info!(count, "active scene reloaded");
     }
 
     fn process_events(&mut self) {
@@ -870,7 +1031,11 @@ impl EngineApp {
             }
         }
         if reload_requested {
-            self.reload_active_scene();
+            if let Some(editor) = self.editor.as_mut() {
+                if editor.confirm_dialog.is_none() {
+                    editor.reload_requested = true;
+                }
+            }
         }
     }
 
@@ -938,5 +1103,286 @@ mod tests {
         // Repeated Stop likewise.
         GameLoop::set_playing(&mut world, false);
         assert_eq!(mode(&world), Some(EngineMode::Editor));
+    }
+
+    // --- RE-005 Phase 4: Play/F5 ref stability --------------------
+
+    fn p4_play_scene() -> crate::scene::Scene {
+        use crate::core::components::{MeshFilter, MeshRenderer};
+        let entity = |name: &str, mesh: &str, mat: &str| crate::scene::SceneEntity {
+            name: name.to_string(),
+            uid: Some(crate::core::uid::Uid::new()),
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            parent: None,
+            visible: true,
+            locked: false,
+            folder: None,
+            components: crate::scene::SerializedComponents {
+                mesh_filter: Some(MeshFilter {
+                    mesh_path: mesh.to_string(),
+                }),
+                mesh_renderer: Some(MeshRenderer {
+                    material_path: mat.to_string(),
+                    cast_shadows: true,
+                    receive_shadows: true,
+                }),
+                ..Default::default()
+            },
+        };
+        let mut scene = crate::scene::Scene::new();
+        scene.entities = vec![
+            entity(
+                "car_mesh",
+                "assets/models/car.glb#mesh/0/primitive/0",
+                "assets/models/car.glb#material/0",
+            ),
+            entity(
+                "car_mesh_2",
+                "assets/models/car.glb#mesh/0/primitive/1",
+                "builtin/pbr_alpha_mask",
+            ),
+        ];
+        scene
+    }
+
+    fn p4_refs_by_uid(
+        world: &mut bevy_ecs::world::World,
+    ) -> std::collections::BTreeMap<String, (String, String)> {
+        use crate::core::components::{MeshFilter, MeshRenderer};
+        use crate::core::uid::Uid;
+        let mut query = world.query::<(&Uid, &MeshFilter, &MeshRenderer)>();
+        let mut out = std::collections::BTreeMap::new();
+        for (uid, mf, mr) in query.iter(world) {
+            out.insert(
+                format!("{:?}", uid),
+                (mf.mesh_path.clone(), mr.material_path.clone()),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn play_enter_stop_and_reload_preserve_canonical_refs() {
+        let scene = p4_play_scene();
+        let mut manager = crate::scene::SceneManager::default();
+        manager.insert("main", scene.clone());
+        assert!(manager.activate("main"));
+
+        let mut world = bevy_ecs::world::World::new();
+        world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        let spawned: Vec<bevy_ecs::entity::Entity> = manager
+            .spawn_active(&mut world)
+            .expect("scene must spawn")
+            .to_vec();
+        assert_eq!(spawned.len(), 2);
+        let initial = p4_refs_by_uid(&mut world);
+        assert_eq!(initial.len(), 2);
+
+        // Enter Play from a snapshot of the same scene: respawned
+        // entities (new Entity ids, same UIDs) carry identical refs.
+        let playing = sync_play_mode_with(&mut manager, &mut world, true, Some(scene.clone()));
+        assert!(playing);
+        assert_eq!(
+            p4_refs_by_uid(&mut world),
+            initial,
+            "enter must not rewrite refs"
+        );
+
+        // Stop restores the editor scene with identical refs.
+        let playing = sync_play_mode_with(&mut manager, &mut world, false, None);
+        assert!(!playing);
+        assert_eq!(
+            p4_refs_by_uid(&mut world),
+            initial,
+            "stop must not rewrite refs"
+        );
+
+        // F5 reload: pure unload+respawn, same count and refs.
+        let count = reload_active_scene_from(&mut manager, &mut world);
+        assert_eq!(count, 2);
+        assert_eq!(
+            p4_refs_by_uid(&mut world),
+            initial,
+            "reload must not rewrite refs"
+        );
+    }
+
+    // --- RE-005 P5.2.4: startup persistence reconciliation ---------
+
+    fn test_storage_config(root: &std::path::Path) -> crate::asset_storage::AssetStorageConfig {
+        let mut config = crate::asset_storage::AssetStorageConfig::default();
+        config.project_root = root.to_path_buf();
+        config.imported_dir = root.join("Assets/Imported");
+        config.cache_dir = root.join("Assets/Cache");
+        config
+    }
+
+    fn register_payload_asset(
+        db: &mut crate::asset_database::AssetDatabase,
+        storage: &mut crate::asset_storage::AssetStorage,
+        id: crate::asset_database::AssetId,
+    ) {
+        use crate::asset_database::{AssetMetadata, AssetType};
+        storage
+            .store_asset(id, AssetType::Mesh, b"payload")
+            .unwrap();
+        db.registry.register(
+            AssetMetadata::new(
+                id,
+                "payload_mesh".to_string(),
+                AssetType::Mesh,
+                std::path::PathBuf::from("assets/models/payload.glb"),
+                storage.get_asset_path(id, AssetType::Mesh),
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn load_asset_context_missing_database_starts_fresh_writable() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("assets/asset_database.ron");
+
+        let (db, load_failed) = load_asset_context_at(&db_path, test_storage_config(temp.path()));
+
+        assert!(!load_failed, "a missing database is a fresh project");
+        assert!(db.registry.is_empty());
+        assert!(!db_path.exists(), "load must not create the database");
+    }
+
+    #[test]
+    fn load_asset_context_corrupt_database_keeps_file_and_blocks_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("assets/asset_database.ron");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let corrupt = b"not a database {{{";
+        std::fs::write(&db_path, corrupt).unwrap();
+
+        let (db, load_failed) = load_asset_context_at(&db_path, test_storage_config(temp.path()));
+
+        assert!(load_failed, "corrupt database must gate all saves");
+        assert!(db.registry.is_empty());
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            corrupt,
+            "startup must never overwrite the corrupt database"
+        );
+    }
+
+    #[test]
+    fn load_asset_context_rebuilds_missing_index_from_database() {
+        use crate::asset_database::{AssetDatabase, AssetId};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("assets/asset_database.ron");
+        let config = test_storage_config(temp.path());
+        let mut storage = crate::asset_storage::AssetStorage::new(config.clone()).unwrap();
+        let mut db = AssetDatabase::new();
+        let id = AssetId::new();
+        register_payload_asset(&mut db, &mut storage, id);
+        db.save_to_file(&db_path).unwrap();
+        std::fs::remove_file(config.cache_dir.join("asset_index.ron")).unwrap();
+
+        let (loaded, load_failed) = load_asset_context_at(&db_path, config.clone());
+
+        assert!(!load_failed);
+        assert!(loaded.registry.contains(id));
+        let reopened = crate::asset_storage::AssetStorage::new(config).unwrap();
+        assert_eq!(
+            reopened.index_load_state(),
+            &crate::asset_storage::IndexLoadState::Loaded
+        );
+        assert!(reopened.has_asset(id), "startup must rebuild the index");
+    }
+
+    #[test]
+    fn load_asset_context_rebuilds_corrupt_index_and_preserves_quarantine() {
+        use crate::asset_database::{AssetDatabase, AssetId};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("assets/asset_database.ron");
+        let config = test_storage_config(temp.path());
+        let mut storage = crate::asset_storage::AssetStorage::new(config.clone()).unwrap();
+        let mut db = AssetDatabase::new();
+        let id = AssetId::new();
+        register_payload_asset(&mut db, &mut storage, id);
+        db.save_to_file(&db_path).unwrap();
+        let corrupt = b"garbage index {{{";
+        std::fs::write(config.cache_dir.join("asset_index.ron"), corrupt).unwrap();
+
+        let (loaded, load_failed) = load_asset_context_at(&db_path, config.clone());
+
+        assert!(
+            !load_failed,
+            "a corrupt index must not fail the database load"
+        );
+        assert!(loaded.registry.contains(id));
+        let quarantine = std::fs::read_dir(&config.cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("asset_index.ron.corrupt-"))
+            })
+            .expect("corrupt index must be preserved");
+        assert_eq!(std::fs::read(&quarantine).unwrap(), corrupt);
+        let reopened = crate::asset_storage::AssetStorage::new(config).unwrap();
+        assert!(reopened.has_asset(id), "rebuilt index must be persisted");
+    }
+
+    #[test]
+    fn load_asset_context_missing_database_does_not_touch_existing_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("assets/asset_database.ron");
+        let config = test_storage_config(temp.path());
+        std::fs::create_dir_all(&config.cache_dir).unwrap();
+        let index_path = config.cache_dir.join("asset_index.ron");
+        let original = b"index bytes that must survive a fresh-project load";
+        std::fs::write(&index_path, original).unwrap();
+
+        let (db, load_failed) = load_asset_context_at(&db_path, config);
+
+        assert!(!load_failed);
+        assert!(db.registry.is_empty());
+        assert_eq!(
+            std::fs::read(&index_path).unwrap(),
+            original,
+            "without a database the index is left untouched (no payload deletion)"
+        );
+    }
+
+    #[test]
+    fn load_asset_context_drops_stale_index_entries_without_deleting_payloads() {
+        use crate::asset_database::{AssetDatabase, AssetId, AssetType};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("assets/asset_database.ron");
+        let config = test_storage_config(temp.path());
+        let mut storage = crate::asset_storage::AssetStorage::new(config.clone()).unwrap();
+        let mut db = AssetDatabase::new();
+        let live = AssetId::new();
+        register_payload_asset(&mut db, &mut storage, live);
+        // Imported payload whose database save never happened.
+        let crashed = AssetId::new();
+        storage
+            .store_asset(crashed, AssetType::Mesh, b"crashed")
+            .unwrap();
+        let crashed_path = storage.get_asset_path(crashed, AssetType::Mesh);
+        db.save_to_file(&db_path).unwrap();
+
+        let (loaded, load_failed) = load_asset_context_at(&db_path, config.clone());
+
+        assert!(!load_failed);
+        assert!(loaded.registry.contains(live));
+        let reopened = crate::asset_storage::AssetStorage::new(config).unwrap();
+        assert!(reopened.has_asset(live));
+        assert!(!reopened.has_asset(crashed), "stale entry is dropped");
+        assert!(
+            crashed_path.exists(),
+            "reconciliation must never delete payload files"
+        );
     }
 }

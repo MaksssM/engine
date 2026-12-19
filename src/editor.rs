@@ -28,7 +28,7 @@ use crate::{
         ConfirmDialog, DialogResult, NotificationManager, PendingAction, TooltipExt,
         apply_feedback_styles,
     },
-    gltf_importer::MeshBounds,
+    gltf_importer::{MaterialData, MeshBounds, MeshData, TextureData},
     icons::{IconSize, Icons},
     performance::PerformanceMonitor,
     quality::ShadowQuality,
@@ -160,8 +160,8 @@ struct FlyInput {
 /// Whether keyboard camera navigation should consume WASD/QE this
 /// frame: Editor mode (or no mode resource yet, which defaults to
 /// editor behaviour), pointer over the viewport, no text field
-/// capturing the keyboard, no gizmo drag in progress, and — key
-/// context rule — an **empty entity selection**. With a selection the
+/// capturing the keyboard, no gizmo drag in progress, and вЂ” key
+/// context rule вЂ” an **empty entity selection**. With a selection the
 /// same keys belong to the editor tools instead (see
 /// `tool_shortcut_active`). RMB is not required: holding it only adds
 /// wheel-speed control on top (see `draw_viewport`).
@@ -414,6 +414,9 @@ struct LayoutSettings {
     graphics_msaa: Option<u32>,
     /// Present only when the user picked a shadow quality different from the preset.
     graphics_shadows: Option<String>,
+    /// User VSync preference. Absent in older layout files (serde
+    /// container default fills it from `Default`, i.e. `true`).
+    graphics_vsync: bool,
 }
 
 impl Default for LayoutSettings {
@@ -439,8 +442,1430 @@ impl Default for LayoutSettings {
             graphics_preset: Some(crate::quality::QualityPreset::Medium),
             graphics_msaa: None,
             graphics_shadows: None,
+            graphics_vsync: true,
         }
     }
+}
+
+#[cfg(test)]
+static FAIL_NEXT_ASSET_DATABASE_SAVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn fail_next_asset_database_save() {
+    FAIL_NEXT_ASSET_DATABASE_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+static FAIL_NEXT_RENAME_ROLLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn fail_next_rename_rollback() {
+    FAIL_NEXT_RENAME_ROLLBACK.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// On-disk asset database path (loaded once by the app, saved through
+/// [`save_asset_database`] whenever imported sources change).
+/// Persist the asset database unless the initial load failed: a
+/// database that could not be read must never be silently overwritten
+/// by the empty in-memory replacement. Returns whether the save ran.
+pub(crate) fn save_asset_database(
+    db: &crate::asset_database::AssetDatabase,
+    load_failed: bool,
+    paths: &crate::project_paths::ProjectPaths,
+) -> bool {
+    #[cfg(test)]
+    if FAIL_NEXT_ASSET_DATABASE_SAVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        tracing::warn!("asset database save failure injected for test");
+        return false;
+    }
+    if load_failed {
+        tracing::warn!(
+            "asset database not saved: initial load failed; refusing to overwrite the on-disk database"
+        );
+        return false;
+    }
+    match db.save_to_file_at(&paths.asset_database_path, &paths.project_root) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                path = %paths.asset_database_path.display(),
+                "failed to save asset database"
+            );
+            false
+        }
+    }
+}
+
+/// Whether the editor's real import supports a file extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportSupport {
+    Supported,
+    Unsupported,
+}
+
+/// glTF/GLB are supported (case-insensitive, leading dot tolerated);
+/// everything else (including `.obj`) is unsupported.
+pub(crate) fn import_support(ext: &str) -> ImportSupport {
+    let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match normalized.as_str() {
+        "gltf" | "glb" => ImportSupport::Supported,
+        _ => ImportSupport::Unsupported,
+    }
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Percent-decode a URI string (`%XX` hex sequences); invalid or
+/// incomplete `%` sequences are left literal.
+fn percent_decode_uri(uri: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = uri.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                decoded.push(high * 16 + low);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn is_absolute_uri_path(decoded: &str) -> bool {
+    if decoded.starts_with(['/', '\\']) {
+        return true;
+    }
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    Path::new(decoded).is_absolute()
+}
+
+/// Copy `source` into `dest_dir` (overwriting an existing file вЂ” this
+/// is an explicit user import) and, for `.gltf`, also copy every
+/// contained `buffers[].uri` / `images[].uri` dependency preserving
+/// its package-relative location. `.glb` copies alone.
+///
+/// External-dependency policy: (A) a dependency that, after
+/// percent-decoding and canonicalization (symlinks resolved),
+/// resolves inside the glTF file's package root (its directory) is
+/// copied to that same relative location under `dest_dir`; and
+/// (B) a dependency that is an absolute path, is missing, or
+/// resolves outside the package root is an explicit `Err` naming
+/// the URI. Dependencies are never silently skipped (except
+/// `data:` URIs, whose bytes are inline), so a successful copy
+/// never leaves a silently missing dependency behind. Any copy
+/// error aborts with `Err` and no registration has happened; an
+/// error after the main copy also removes every file copied so far
+/// (best effort) so no partial closure is left behind.
+pub(crate) fn copy_import_closure(source: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        format!(
+            "failed to create import directory {}: {e}",
+            dest_dir.display()
+        )
+    })?;
+    let file_name = source
+        .file_name()
+        .ok_or_else(|| format!("source path {} has no file name", source.display()))?;
+    let dest = dest_dir.join(file_name);
+    fs::copy(source, &dest).map_err(|e| {
+        format!(
+            "failed to copy {} to {}: {e}",
+            source.display(),
+            dest.display()
+        )
+    })?;
+    let mut copied: Vec<PathBuf> = vec![dest.clone()];
+
+    if extension_of(source) == "gltf" {
+        let result: Result<(), String> = (|| {
+            let text = fs::read_to_string(&dest)
+                .map_err(|e| format!("failed to read copied glTF {}: {e}", dest.display()))?;
+            let document: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("failed to parse {} as JSON: {e}", dest.display()))?;
+            let mut uris: Vec<String> = Vec::new();
+            for section in ["buffers", "images"] {
+                if let Some(entries) = document.get(section).and_then(|v| v.as_array()) {
+                    for entry in entries {
+                        if let Some(uri) = entry.get("uri").and_then(|v| v.as_str()) {
+                            let uri = uri.trim();
+                            // `data:` URIs carry their bytes inline
+                            // and are skipped, as before; every other
+                            // external URI is validated below and
+                            // errors explicitly when it cannot be
+                            // copied from inside the package root.
+                            if !uri.is_empty()
+                                && !uri.to_ascii_lowercase().starts_with("data:")
+                                && !uris.iter().any(|u| u == uri)
+                            {
+                                uris.push(uri.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let source_dir = source.parent().unwrap_or_else(|| Path::new(""));
+            let gltf_dir: &Path = if source_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                source_dir
+            };
+            let gltf_dir_canonical = fs::canonicalize(gltf_dir).map_err(|e| {
+                format!(
+                    "failed to resolve glTF directory {}: {e}",
+                    gltf_dir.display()
+                )
+            })?;
+            for uri in uris {
+                let decoded = percent_decode_uri(&uri);
+                if is_absolute_uri_path(&decoded) {
+                    return Err(format!(
+                        "external dependency '{uri}' is an absolute path outside the import package"
+                    ));
+                }
+                let candidate = gltf_dir.join(&decoded);
+                let candidate_canonical = fs::canonicalize(&candidate).map_err(|_| {
+                    format!(
+                        "external dependency '{uri}' not found relative to {}",
+                        gltf_dir.display()
+                    )
+                })?;
+                let dest_rel = candidate_canonical
+                    .strip_prefix(&gltf_dir_canonical)
+                    .map_err(|_| {
+                        format!(
+                            "external dependency '{uri}' resolves outside the import package root"
+                        )
+                    })?;
+                let dst = dest_dir.join(dest_rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "failed to create dependency directory {}: {e}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                copied.push(dst.clone());
+                fs::copy(&candidate_canonical, &dst).map_err(|e| {
+                    format!(
+                        "failed to copy dependency '{uri}' ({} -> {}): {e}",
+                        candidate_canonical.display(),
+                        dst.display()
+                    )
+                })?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for path in &copied {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+    }
+
+    Ok(dest)
+}
+
+/// Import (or reimport) a model file into `registry` through the
+/// production pipeline: the source is relativized against the project
+/// directory, the registry round-trips through `ImportPipeline`
+/// (whose reimport is transactional) and is always put back, and the
+/// pipeline result вЂ” diagnostics included вЂ” is returned.
+/// Legacy test-only wrapper: relativize against CWD and import with
+/// no explicit project root. Production code calls
+/// [`import_model_file_at`] with `Some(&project_paths.project_root)`.
+#[cfg(test)]
+pub(crate) fn import_model_file(
+    registry: &mut crate::asset_database::AssetRegistry,
+    storage: crate::asset_storage::AssetStorage,
+    source: &Path,
+) -> Result<crate::asset_importer::ImportResult, String> {
+    let relative = crate::commands::project_relative_path(source);
+    import_model_file_impl(registry, storage, &relative, None)
+}
+
+/// Production import/reimport anchored at the selected project root:
+/// the source is absolutized against `project_root` for parsing and
+/// the pipeline's root-aware matcher never falls back to process CWD.
+fn import_model_file_at(
+    registry: &mut crate::asset_database::AssetRegistry,
+    storage: crate::asset_storage::AssetStorage,
+    source: &Path,
+    project_root: &Path,
+) -> Result<crate::asset_importer::ImportResult, String> {
+    import_model_file_impl(registry, storage, source, Some(project_root))
+}
+
+fn import_model_file_impl(
+    registry: &mut crate::asset_database::AssetRegistry,
+    storage: crate::asset_storage::AssetStorage,
+    source: &Path,
+    project_root: Option<&Path>,
+) -> Result<crate::asset_importer::ImportResult, String> {
+    let relative = project_root
+        .map(|root| {
+            if source.is_absolute() {
+                source.to_path_buf()
+            } else {
+                root.join(source)
+            }
+        })
+        .unwrap_or_else(|| source.to_path_buf());
+    let mut pipeline =
+        crate::asset_importer::ImportPipeline::new(std::mem::take(registry), storage);
+    if let Some(root) = project_root {
+        pipeline = pipeline.with_project_root(root.to_path_buf());
+    }
+    pipeline.register_importer(Box::new(crate::gltf_importer::GltfImporter));
+    let result = pipeline.reimport_file(&relative);
+    *registry = pipeline.asset_registry;
+    result.map_err(|e| e.to_string())
+}
+
+/// Return the model root for `source`, importing it only when it is
+/// not already imported with its payloads present. An already
+/// imported root (`Loaded`, with `MeshData`/`MaterialData`/
+/// `TextureData` present for every Mesh/Material/Texture root
+/// dependency) is returned as `(root, None)` without touching the
+/// importer; otherwise the file is imported/reimported through
+/// [`import_model_file`] and `(asset_id, Some(result))` is returned.
+pub(crate) fn ensure_model_root_imported(
+    registry: &mut crate::asset_database::AssetRegistry,
+    storage: crate::asset_storage::AssetStorage,
+    source: &Path,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> Result<
+    (
+        crate::asset_database::AssetId,
+        Option<crate::asset_importer::ImportResult>,
+    ),
+    String,
+> {
+    use crate::asset_database::{AssetLoadState, AssetType, RootMatch, match_model_roots_at};
+
+    let project_root = project_paths.project_root.clone();
+    let rel = crate::commands::project_relative_path_with_root(source, &project_root);
+    let existing_root = match match_model_roots_at(Some(&project_root), registry, &rel) {
+        RootMatch::Unique(root) => Some(root),
+        RootMatch::Ambiguous(candidates) => {
+            return Err(format!(
+                "ambiguous source match for '{}': {} Model root candidate(s): {}",
+                rel.display(),
+                candidates.len(),
+                candidates
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        RootMatch::None => None,
+    };
+    if let Some(root) = existing_root {
+        let ready = registry
+            .get(root)
+            .is_some_and(|meta| meta.load_state == AssetLoadState::Loaded)
+            && registry.get_dependencies(root).iter().all(|dep| {
+                match registry.get(*dep).map(|meta| meta.asset_type) {
+                    Some(AssetType::Mesh) => registry.get_data::<MeshData>(*dep).is_some(),
+                    Some(AssetType::Material) => registry.get_data::<MaterialData>(*dep).is_some(),
+                    Some(AssetType::Texture) => registry.get_data::<TextureData>(*dep).is_some(),
+                    _ => true,
+                }
+            });
+        if ready {
+            return Ok((root, None));
+        }
+    }
+    let result = import_model_file_at(registry, storage, &rel, &project_root)?;
+    Ok((result.asset_id, Some(result)))
+}
+
+/// `{root}` plus the transitive closure of its `dependencies`
+/// (cycle-guarded), restricted to registered assets and sorted by id.
+fn imported_dependency_closure(
+    registry: &crate::asset_database::AssetRegistry,
+    root: crate::asset_database::AssetId,
+) -> Vec<crate::asset_database::AssetId> {
+    use crate::asset_database::AssetId;
+    let mut visited: std::collections::HashSet<AssetId> = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(meta) = registry.get(id) {
+            stack.extend(meta.dependencies.iter().copied());
+        }
+    }
+    let mut ids: Vec<AssetId> = visited
+        .into_iter()
+        .filter(|id| registry.contains(*id))
+        .collect();
+    ids.sort_by_key(|id| id.0.as_u128());
+    ids
+}
+
+/// Diagnostic for a rename/delete resolving to several Model roots.
+/// Resolution is validated before anything is removed or
+/// re-registered, so an ambiguous file mutates nothing here (the
+/// filesystem rename/delete in the calling wrapper has already
+/// happened; the registry simply stays at the old source).
+fn ambiguous_imported_source_message(
+    source: &Path,
+    candidates: &[crate::asset_database::AssetId],
+) -> String {
+    format!(
+        "ambiguous source match for '{}': {} Model root candidate(s): {}",
+        source.display(),
+        candidates.len(),
+        candidates
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Rewrite a normalized source under directory `dir_norm` to the
+/// corresponding position under `new_norm`, preserving the remainder
+/// below the directory. Matches a whole-string directory prefix, a
+/// `/`-boundary occurrence of the directory inside a longer (e.g.
+/// legacy-absolute) source, or a `/`-boundary suffix of an absolute
+/// directory query aligning with a relative registered source.
+/// Returns `None` when the source is not at/under the directory.
+fn dir_source_rewrite(source_norm: &str, dir_norm: &str, new_norm: &str) -> Option<String> {
+    if dir_norm.is_empty() || source_norm.is_empty() {
+        return None;
+    }
+    if source_norm == dir_norm {
+        return Some(new_norm.to_string());
+    }
+    if let Some(rest) = source_norm
+        .strip_prefix(dir_norm)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        return Some(format!("{new_norm}/{rest}"));
+    }
+    let needle = format!("/{dir_norm}/");
+    if let Some(pos) = source_norm.find(&needle) {
+        let rest = &source_norm[pos + needle.len()..];
+        let new_is_absolute =
+            new_norm.starts_with('/') || new_norm.as_bytes().get(1) == Some(&b':');
+        return Some(if new_is_absolute {
+            format!("{new_norm}/{rest}")
+        } else {
+            format!("{}/{new_norm}/{rest}", &source_norm[..pos])
+        });
+    }
+    for (idx, _) in dir_norm.match_indices('/') {
+        let suffix = &dir_norm[idx + 1..];
+        if suffix.is_empty() {
+            continue;
+        }
+        if let Some(rest) = source_norm
+            .strip_prefix(suffix)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return Some(format!("{new_norm}/{rest}"));
+        }
+    }
+    None
+}
+
+/// Whether a normalized source is the directory itself or under it
+/// (see [`dir_source_rewrite`]).
+fn source_under_dir(source_norm: &str, dir_norm: &str) -> bool {
+    dir_source_rewrite(source_norm, dir_norm, dir_norm).is_some()
+}
+
+/// Re-point `ids` at `new_sources` (falling back to `new`), capturing
+/// and re-linking every dependency edge touching the set because
+/// `AssetRegistry::remove` strips edges on the other assets. Returns
+/// the number of ids processed.
+fn apply_imported_source_rewrite(
+    registry: &mut crate::asset_database::AssetRegistry,
+    ids: &[crate::asset_database::AssetId],
+    new_sources: &std::collections::HashMap<crate::asset_database::AssetId, PathBuf>,
+    new: &Path,
+) -> usize {
+    use crate::asset_database::AssetId;
+    use std::collections::HashSet;
+
+    let renamed: HashSet<AssetId> = ids.iter().copied().collect();
+    let mut edges: Vec<(AssetId, AssetId)> = Vec::new();
+    for (id, meta) in registry.iter() {
+        for dep in &meta.dependencies {
+            if renamed.contains(id) || renamed.contains(dep) {
+                edges.push((*id, *dep));
+            }
+        }
+    }
+
+    let count = ids.len();
+    for id in ids {
+        if let Some(mut stored) = registry.remove(*id) {
+            stored.metadata.source_path = new_sources
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| new.to_path_buf());
+            // P5.2.5.1: the rename only changes the (multi-owner)
+            // source path, never the unique internal path, so this
+            // cannot conflict in practice. `try_register` keeps that
+            // guarantee structural: on the unreachable conflict the
+            // record is restored under its previous metadata instead
+            // of staying registered without its internal mapping.
+            let previous_metadata = stored.metadata.clone();
+            if let Err(conflict) = registry.try_register(stored.metadata, stored.data) {
+                tracing::error!(
+                    asset_id = %id,
+                    error = %conflict,
+                    "rename re-registration conflicted; restoring the previous record"
+                );
+                let _ = registry.try_register(previous_metadata, None);
+            }
+        }
+    }
+    for (asset, dependency) in edges {
+        registry.add_dependency(asset, dependency);
+    }
+    count
+}
+
+#[derive(Clone)]
+struct LiveSceneRefRewrite {
+    entity: Entity,
+    mesh: bool,
+    asset_id: crate::asset_database::AssetId,
+    old_reference: String,
+}
+
+fn collect_live_scene_ref_rewrites(
+    world: &World,
+    registry: &crate::asset_database::AssetRegistry,
+    old: &Path,
+    project_root: &Path,
+) -> Vec<LiveSceneRefRewrite> {
+    let root_match = crate::asset_database::match_model_roots_at(Some(project_root), registry, old);
+    let closure = match root_match {
+        crate::asset_database::RootMatch::Unique(root) => {
+            imported_dependency_closure(registry, root)
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+        }
+        _ => std::collections::HashSet::new(),
+    };
+    let old_norm = crate::asset_database::normalize_source_path(&old.to_string_lossy())
+        .trim_end_matches('/')
+        .to_string();
+    let is_affected = |id: crate::asset_database::AssetId| {
+        let Some(meta) = registry.get(id) else {
+            return false;
+        };
+        if closure.contains(&id) {
+            return true;
+        }
+        let source =
+            crate::asset_database::normalize_source_path(&meta.source_path.to_string_lossy());
+        source_under_dir(&source, &old_norm)
+    };
+    let mut rewrites = Vec::new();
+    for entity in world.iter_entities() {
+        if let Some(mf) = entity.get::<crate::core::components::MeshFilter>()
+            && let crate::renderer::RefResolution::Resolved { id, .. } =
+                crate::renderer::resolve_ref_at(registry, &mf.mesh_path, false, Some(project_root))
+            && is_affected(id)
+        {
+            rewrites.push(LiveSceneRefRewrite {
+                entity: entity.id(),
+                mesh: true,
+                asset_id: id,
+                old_reference: mf.mesh_path.clone(),
+            });
+        }
+        if let Some(mr) = entity.get::<crate::core::components::MeshRenderer>()
+            && let crate::renderer::RefResolution::Resolved { id, .. } =
+                crate::renderer::resolve_ref_at(
+                    registry,
+                    &mr.material_path,
+                    true,
+                    Some(project_root),
+                )
+            && is_affected(id)
+        {
+            rewrites.push(LiveSceneRefRewrite {
+                entity: entity.id(),
+                mesh: false,
+                asset_id: id,
+                old_reference: mr.material_path.clone(),
+            });
+        }
+    }
+    rewrites
+}
+
+fn preflight_live_scene_ref_rewrites(
+    registry: &crate::asset_database::AssetRegistry,
+    project_paths: &crate::project_paths::ProjectPaths,
+    rewrites: &[LiveSceneRefRewrite],
+) -> Result<Vec<(LiveSceneRefRewrite, String)>, String> {
+    let mut replacements = Vec::with_capacity(rewrites.len());
+    for rewrite in rewrites {
+        let Some(reference) = crate::commands::canonical_ref_for_asset_in_project(
+            registry,
+            rewrite.asset_id,
+            !rewrite.mesh,
+            project_paths,
+        ) else {
+            return Err(format!(
+                "could not canonicalize renamed asset {}",
+                rewrite.asset_id
+            ));
+        };
+        let resolved = crate::renderer::resolve_ref_at(
+            registry,
+            &reference,
+            !rewrite.mesh,
+            Some(&project_paths.project_root),
+        );
+        if !matches!(
+            resolved,
+            crate::renderer::RefResolution::Resolved { id, .. }
+                if id == rewrite.asset_id
+        ) && !matches!(resolved, crate::renderer::RefResolution::Pending)
+        {
+            return Err(format!(
+                "canonical reference '{}' does not resolve to renamed asset {}",
+                reference, rewrite.asset_id
+            ));
+        }
+        replacements.push((rewrite.clone(), reference));
+    }
+    Ok(replacements)
+}
+
+fn apply_live_scene_ref_rewrites(
+    world: &mut World,
+    replacements: &[(LiveSceneRefRewrite, String)],
+) -> Result<usize, String> {
+    for (rewrite, _) in replacements {
+        let Some(entity) = world.get_entity(rewrite.entity).ok() else {
+            return Err(format!(
+                "scene entity {:?} disappeared during rename",
+                rewrite.entity
+            ));
+        };
+        let present = if rewrite.mesh {
+            entity
+                .get::<crate::core::components::MeshFilter>()
+                .is_some()
+        } else {
+            entity
+                .get::<crate::core::components::MeshRenderer>()
+                .is_some()
+        };
+        if !present {
+            return Err(format!(
+                "scene reference component disappeared for {:?}",
+                rewrite.entity
+            ));
+        }
+    }
+    let mut count = 0;
+    for (rewrite, reference) in replacements {
+        let Some(mut entity) = world.get_entity_mut(rewrite.entity).ok() else {
+            continue;
+        };
+        if rewrite.mesh {
+            if let Some(mut filter) = entity.get_mut::<crate::core::components::MeshFilter>() {
+                filter.mesh_path = reference.clone();
+                count += 1;
+            }
+        } else if let Some(mut renderer) = entity.get_mut::<crate::core::components::MeshRenderer>()
+        {
+            renderer.material_path = reference.clone();
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn rollback_rename_transaction(
+    world: &mut World,
+    asset_database: &mut crate::asset_database::AssetDatabase,
+    old_path: &Path,
+    new_path: &Path,
+    replacements: &[(LiveSceneRefRewrite, String)],
+    asset_context_load_failed: bool,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> Result<(), String> {
+    let old_references: Vec<_> = replacements
+        .iter()
+        .map(|(rewrite, _)| (rewrite.clone(), rewrite.old_reference.clone()))
+        .collect();
+    apply_live_scene_ref_rewrites(world, &old_references)?;
+    rename_imported_source_in_project(
+        &mut asset_database.registry,
+        new_path,
+        old_path,
+        project_paths,
+    )
+    .map_err(|error| format!("registry rollback failed: {error}"))?;
+    #[cfg(test)]
+    if FAIL_NEXT_RENAME_ROLLBACK.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err("injected filesystem rollback failure".into());
+    }
+    fs::rename(new_path, old_path)
+        .map_err(|error| format!("filesystem rollback failed: {error}"))?;
+    if !save_asset_database(asset_database, asset_context_load_failed, project_paths) {
+        return Err("database rollback persistence failed".into());
+    }
+    Ok(())
+}
+
+/// Point every registry asset imported from `old` at `new` instead
+/// (after the file itself was renamed on disk).
+///
+/// Resolution (P5.2.1): a file path resolves through the unified
+/// tiered matcher вЂ” `Unique(root)` rewrites the whole dependency
+/// closure of the root (every sub-asset, regardless of its stored
+/// source form) to `new`; `Ambiguous` is an error and mutates
+/// nothing. When no Model root matches `old` as a file, `old` is
+/// treated as a directory: every Model root at/under it (normalized
+/// prefix semantics, extended to legacy-absolute registrations)
+/// contributes its closure, plus any other asset stored under `old`,
+/// with each source rewritten preserving the remainder below `old`.
+/// Dependency edges touching the renamed set are re-linked after the
+/// remove/register round-trip. Returns the number of updated assets
+/// (`0` when nothing was imported from `old`).
+pub(crate) fn rename_imported_source_in_project(
+    registry: &mut crate::asset_database::AssetRegistry,
+    old: &Path,
+    new: &Path,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> Result<usize, String> {
+    rename_imported_source_impl(registry, old, new, Some(&project_paths.project_root))
+}
+
+#[cfg(test)]
+pub(crate) fn rename_imported_source(
+    registry: &mut crate::asset_database::AssetRegistry,
+    old: &Path,
+    new: &Path,
+) -> Result<usize, String> {
+    rename_imported_source_impl(registry, old, new, None)
+}
+
+fn rename_imported_source_impl(
+    registry: &mut crate::asset_database::AssetRegistry,
+    old: &Path,
+    new: &Path,
+    project_root: Option<&Path>,
+) -> Result<usize, String> {
+    use crate::asset_database::{
+        AssetType, RootMatch, match_model_roots_at, normalize_source_path,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let (ids, new_sources) = match match_model_roots_at(project_root, registry, old) {
+        RootMatch::Ambiguous(candidates) => {
+            return Err(ambiguous_imported_source_message(old, &candidates));
+        }
+        RootMatch::Unique(root) => {
+            let ids = imported_dependency_closure(registry, root);
+            let mut new_sources: HashMap<crate::asset_database::AssetId, PathBuf> = HashMap::new();
+            for id in &ids {
+                new_sources.insert(*id, new.to_path_buf());
+            }
+            (ids, new_sources)
+        }
+        RootMatch::None => {
+            let old_norm = normalize_source_path(&old.to_string_lossy())
+                .trim_end_matches('/')
+                .to_string();
+            let new_norm = normalize_source_path(&new.to_string_lossy())
+                .trim_end_matches('/')
+                .to_string();
+            if old_norm.is_empty() {
+                return Ok(0);
+            }
+            let mut affected: HashSet<crate::asset_database::AssetId> = HashSet::new();
+            // Closure member -> its root's rewritten source (fallback
+            // for members whose stored form does not dir-match).
+            let mut closure_root_source: HashMap<crate::asset_database::AssetId, PathBuf> =
+                HashMap::new();
+            for root in registry.get_by_type(AssetType::Model) {
+                let Some(meta) = registry.get(root) else {
+                    continue;
+                };
+                let root_norm = normalize_source_path(&meta.source_path.to_string_lossy());
+                let Some(rewritten) = dir_source_rewrite(&root_norm, &old_norm, &new_norm) else {
+                    continue;
+                };
+                for id in imported_dependency_closure(registry, root) {
+                    closure_root_source
+                        .entry(id)
+                        .or_insert_with(|| PathBuf::from(rewritten.clone()));
+                    affected.insert(id);
+                }
+            }
+            for (id, meta) in registry.iter() {
+                let meta_norm = normalize_source_path(&meta.source_path.to_string_lossy());
+                if source_under_dir(&meta_norm, &old_norm) {
+                    affected.insert(*id);
+                }
+            }
+            if affected.is_empty() {
+                return Ok(0);
+            }
+            let mut ids: Vec<crate::asset_database::AssetId> = affected.into_iter().collect();
+            ids.sort_by_key(|id| id.0.as_u128());
+            let mut new_sources: HashMap<crate::asset_database::AssetId, PathBuf> = HashMap::new();
+            for id in &ids {
+                let meta_norm = registry
+                    .get(*id)
+                    .map(|meta| normalize_source_path(&meta.source_path.to_string_lossy()))
+                    .unwrap_or_default();
+                if let Some(rewritten) = dir_source_rewrite(&meta_norm, &old_norm, &new_norm) {
+                    new_sources.insert(*id, PathBuf::from(rewritten));
+                } else if let Some(root_source) = closure_root_source.get(id) {
+                    new_sources.insert(*id, root_source.clone());
+                }
+            }
+            (ids, new_sources)
+        }
+    };
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(apply_imported_source_rewrite(
+        registry,
+        &ids,
+        &new_sources,
+        new,
+    ))
+}
+
+/// Remove every registry asset imported from `source` вЂ” for a file,
+/// the dependency closure of its uniquely resolved Model root; for a
+/// folder, every Model root at/under it (plus other assets stored
+/// under it) and their closures вЂ” plus stored payloads (best
+/// effort). An ambiguous file resolution is an error and removes
+/// nothing. Live scene ref strings are NOT rewritten вЂ” they simply
+/// become unresolved. Returns the number of removed registry assets.
+pub(crate) fn delete_imported_source(
+    registry: &mut crate::asset_database::AssetRegistry,
+    storage: &mut crate::asset_storage::AssetStorage,
+    source: &Path,
+) -> Result<usize, String> {
+    use crate::asset_database::{
+        AssetType, RootMatch, match_model_roots_at, normalize_source_path,
+    };
+    use std::collections::HashSet;
+
+    let project_root = storage.project_root().to_path_buf();
+    let ids: Vec<crate::asset_database::AssetId> =
+        match match_model_roots_at(Some(&project_root), registry, source) {
+            RootMatch::Ambiguous(candidates) => {
+                return Err(ambiguous_imported_source_message(source, &candidates));
+            }
+            RootMatch::Unique(root) => imported_dependency_closure(registry, root),
+            RootMatch::None => {
+                let source_norm = normalize_source_path(&source.to_string_lossy())
+                    .trim_end_matches('/')
+                    .to_string();
+                if source_norm.is_empty() {
+                    return Ok(0);
+                }
+                let mut affected: HashSet<crate::asset_database::AssetId> = HashSet::new();
+                for root in registry.get_by_type(AssetType::Model) {
+                    let Some(meta) = registry.get(root) else {
+                        continue;
+                    };
+                    let root_norm = normalize_source_path(&meta.source_path.to_string_lossy());
+                    if source_under_dir(&root_norm, &source_norm) {
+                        affected.extend(imported_dependency_closure(registry, root));
+                    }
+                }
+                for (id, meta) in registry.iter() {
+                    let meta_norm = normalize_source_path(&meta.source_path.to_string_lossy());
+                    if source_under_dir(&meta_norm, &source_norm) {
+                        affected.insert(*id);
+                    }
+                }
+                let mut ids: Vec<crate::asset_database::AssetId> = affected.into_iter().collect();
+                ids.sort_by_key(|id| id.0.as_u128());
+                ids
+            }
+        };
+    let count = ids.len();
+    for id in &ids {
+        registry.remove(*id);
+    }
+    for id in &ids {
+        let _ = storage.remove_asset(*id);
+    }
+    Ok(count)
+}
+
+/// Spawn a registered model root's hierarchy into `world` as one
+/// undoable command, anchored to `project_paths`. Returns the spawned
+/// entity count.
+pub(crate) fn instantiate_model_from_root_in_project(
+    world: &mut World,
+    history: &mut HistoryManager,
+    registry: &crate::asset_database::AssetRegistry,
+    root_id: crate::asset_database::AssetId,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> Result<usize, String> {
+    instantiate_model_from_root_impl(world, history, registry, root_id, Some(project_paths))
+}
+
+#[cfg(test)]
+pub(crate) fn instantiate_model_from_root(
+    world: &mut World,
+    history: &mut HistoryManager,
+    registry: &crate::asset_database::AssetRegistry,
+    root_id: crate::asset_database::AssetId,
+) -> Result<usize, String> {
+    instantiate_model_from_root_impl(world, history, registry, root_id, None)
+}
+
+fn instantiate_model_from_root_impl(
+    world: &mut World,
+    history: &mut HistoryManager,
+    registry: &crate::asset_database::AssetRegistry,
+    root_id: crate::asset_database::AssetId,
+    project_paths: Option<&crate::project_paths::ProjectPaths>,
+) -> Result<usize, String> {
+    let build = match project_paths {
+        Some(paths) => {
+            crate::commands::build_hierarchy_from_registry_in_project(registry, root_id, paths)?
+        }
+        None => {
+            #[cfg(test)]
+            {
+                crate::commands::build_hierarchy_from_registry(registry, root_id)?
+            }
+            #[cfg(not(test))]
+            {
+                return Err("missing project root context for hierarchy build".to_string());
+            }
+        }
+    };
+    let model_name = registry
+        .get(root_id)
+        .map(|meta| {
+            meta.source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| meta.name.clone())
+        })
+        .unwrap_or_else(|| "Model".to_string());
+    for diagnostic in &build.diagnostics {
+        tracing::warn!(%diagnostic, root_id=%root_id, "model hierarchy diagnostic");
+    }
+    let count = build.nodes.len();
+    let cmd = crate::commands::SpawnModelHierarchyCommand::new(model_name, build.nodes);
+    history.push(Box::new(cmd), world);
+    Ok(count)
+}
+
+/// Inspector resolution state for one ref slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SlotStatus {
+    Resolved {
+        id: crate::asset_database::AssetId,
+        revision: u64,
+    },
+    Builtin(String),
+    Pending,
+    Missing,
+    Invalid,
+    Ambiguous {
+        count: usize,
+    },
+    Unsupported,
+}
+
+fn slot_status_from(resolution: &crate::renderer::RefResolution) -> SlotStatus {
+    use crate::renderer::RefResolution;
+    match resolution {
+        RefResolution::Resolved { id, revision } => SlotStatus::Resolved {
+            id: *id,
+            revision: *revision,
+        },
+        RefResolution::Builtin(name) => SlotStatus::Builtin(name.clone()),
+        RefResolution::Pending => SlotStatus::Pending,
+        RefResolution::Missing => SlotStatus::Missing,
+        RefResolution::Invalid => SlotStatus::Invalid,
+        RefResolution::Ambiguous { candidates } => SlotStatus::Ambiguous {
+            count: candidates.len(),
+        },
+        RefResolution::Unsupported => SlotStatus::Unsupported,
+    }
+}
+
+impl SlotStatus {
+    fn label(&self) -> String {
+        match self {
+            SlotStatus::Resolved { id, revision } => format!("Resolved ({id} rev {revision})"),
+            SlotStatus::Builtin(name) => format!("Builtin ({name})"),
+            SlotStatus::Pending => "Pending".to_string(),
+            SlotStatus::Missing => "Missing".to_string(),
+            SlotStatus::Invalid => "Invalid".to_string(),
+            SlotStatus::Ambiguous { count } => format!("Ambiguous ({count} candidates)"),
+            SlotStatus::Unsupported => "Unsupported".to_string(),
+        }
+    }
+}
+
+/// Material facts shown in the inspector for the selected entity.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InspectorMaterialInfo {
+    pub name: String,
+    pub material_ref: String,
+    pub alpha_mode: crate::gltf_importer::AlphaMode,
+    pub double_sided: bool,
+    pub alpha_cutoff: f32,
+    pub base_color_factor: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive_factor: [f32; 3],
+    pub textures: [Option<String>; 5],
+    pub blend_warning: bool,
+}
+
+/// Full inspector status for one entity's mesh/material refs. The
+/// material slot mirrors runtime sync: an empty explicit ref falls
+/// through to the resolved mesh payload's material.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InspectorStatus {
+    pub mesh: SlotStatus,
+    pub material: SlotStatus,
+    pub material_info: Option<InspectorMaterialInfo>,
+    pub imported_material_ref: Option<String>,
+}
+
+fn inspector_material_info(
+    registry: &crate::asset_database::AssetRegistry,
+    data: &crate::gltf_importer::MaterialData,
+    material_ref: &str,
+) -> InspectorMaterialInfo {
+    use crate::gltf_importer::{AlphaMode, TextureData, TextureRef};
+    fn texture_name(
+        registry: &crate::asset_database::AssetRegistry,
+        tex_ref: &Option<TextureRef>,
+    ) -> Option<String> {
+        let tex_ref = tex_ref.as_ref()?;
+        let name = registry
+            .get(tex_ref.texture_id)
+            .map(|meta| meta.name.clone())
+            .or_else(|| {
+                registry
+                    .get_data::<TextureData>(tex_ref.texture_id)
+                    .map(|data| data.name.clone())
+            })
+            .unwrap_or_else(|| tex_ref.texture_id.to_string());
+        Some(if tex_ref.tex_coord != 0 {
+            format!("{name} (ignored @coord {})", tex_ref.tex_coord)
+        } else {
+            name
+        })
+    }
+    InspectorMaterialInfo {
+        name: data.name.clone(),
+        material_ref: material_ref.to_string(),
+        alpha_mode: data.alpha_mode,
+        double_sided: data.double_sided,
+        alpha_cutoff: data.alpha_cutoff,
+        base_color_factor: data.base_color_factor,
+        metallic: data.metallic_factor,
+        roughness: data.roughness_factor,
+        emissive_factor: data.emissive_factor,
+        textures: [
+            texture_name(registry, &data.base_color_texture),
+            texture_name(registry, &data.metallic_roughness_texture),
+            texture_name(registry, &data.normal_texture),
+            texture_name(registry, &data.occlusion_texture),
+            texture_name(registry, &data.emissive_texture),
+        ],
+        blend_warning: data.alpha_mode == AlphaMode::Blend,
+    }
+}
+
+/// Resolve one entity's refs for the inspector, anchored to
+/// `project_paths` (never reads CWD).
+pub(crate) fn build_inspector_status_in_project(
+    registry: &crate::asset_database::AssetRegistry,
+    mesh_ref: &str,
+    material_ref: &str,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> InspectorStatus {
+    build_inspector_status_impl(registry, mesh_ref, material_ref, Some(project_paths))
+}
+
+#[cfg(test)]
+pub(crate) fn build_inspector_status(
+    registry: &crate::asset_database::AssetRegistry,
+    mesh_ref: &str,
+    material_ref: &str,
+) -> InspectorStatus {
+    build_inspector_status_impl(registry, mesh_ref, material_ref, None)
+}
+
+fn build_inspector_status_impl(
+    registry: &crate::asset_database::AssetRegistry,
+    mesh_ref: &str,
+    material_ref: &str,
+    project_paths: Option<&crate::project_paths::ProjectPaths>,
+) -> InspectorStatus {
+    use crate::gltf_importer::{MaterialData, MeshData};
+
+    let project_root = project_paths.map(|p| p.project_root.as_path());
+    let mesh_resolution = crate::renderer::resolve_ref_at(registry, mesh_ref, false, project_root);
+    let mesh_status = slot_status_from(&mesh_resolution);
+    let mesh_payload_material = match &mesh_resolution {
+        crate::renderer::RefResolution::Resolved { id, .. } => registry
+            .get_data::<MeshData>(*id)
+            .and_then(|data| data.material),
+        _ => None,
+    };
+
+    let (material_status, material_info) = if material_ref.trim().is_empty() {
+        // Fall through to the mesh payload's material, mirroring sync.
+        match mesh_payload_material {
+            Some(material_id) => {
+                let revision = registry.get(material_id).map(|meta| meta.revision);
+                match registry.get_data::<MaterialData>(material_id) {
+                    Some(data) => {
+                        let effective_ref = match project_paths {
+                            Some(paths) => crate::commands::canonical_ref_for_asset_in_project(
+                                registry,
+                                material_id,
+                                true,
+                                paths,
+                            ),
+                            None => {
+                                #[cfg(test)]
+                                {
+                                    crate::commands::canonical_ref_for_asset(
+                                        registry,
+                                        material_id,
+                                        true,
+                                    )
+                                }
+                                #[cfg(not(test))]
+                                {
+                                    None
+                                }
+                            }
+                        }
+                        .unwrap_or_default();
+                        (
+                            SlotStatus::Resolved {
+                                id: material_id,
+                                revision: revision.unwrap_or(0),
+                            },
+                            Some(inspector_material_info(registry, data, &effective_ref)),
+                        )
+                    }
+                    None => (
+                        if revision.is_some() {
+                            SlotStatus::Pending
+                        } else {
+                            SlotStatus::Missing
+                        },
+                        None,
+                    ),
+                }
+            }
+            None => (SlotStatus::Missing, None),
+        }
+    } else {
+        let resolution =
+            crate::renderer::resolve_ref_at(registry, material_ref, true, project_root);
+        match &resolution {
+            crate::renderer::RefResolution::Resolved { id, revision } => (
+                SlotStatus::Resolved {
+                    id: *id,
+                    revision: *revision,
+                },
+                registry
+                    .get_data::<MaterialData>(*id)
+                    .map(|data| inspector_material_info(registry, data, material_ref)),
+            ),
+            crate::renderer::RefResolution::Builtin(name) => (
+                SlotStatus::Builtin(name.clone()),
+                crate::renderer::builtin_material_data(name)
+                    .map(|data| inspector_material_info(registry, &data, material_ref)),
+            ),
+            other => (slot_status_from(other), None),
+        }
+    };
+
+    let imported_material_ref = match project_paths {
+        Some(paths) => {
+            crate::commands::imported_material_ref_for_mesh_in_project(registry, mesh_ref, paths)
+        }
+        None => {
+            #[cfg(test)]
+            {
+                crate::commands::imported_material_ref_for_mesh(registry, mesh_ref)
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        }
+    };
+    InspectorStatus {
+        mesh: mesh_status,
+        material: material_status,
+        material_info,
+        imported_material_ref,
+    }
+}
+
+/// One scene ref that does not resolve (or could not be canonicalized)
+/// at save/load time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RefDiagnostic {
+    pub entity_name: String,
+    pub slot: &'static str,
+    pub raw_ref: String,
+    pub status: String,
+}
+
+fn ref_status_string(resolution: &crate::renderer::RefResolution) -> String {
+    match resolution {
+        crate::renderer::RefResolution::Ambiguous { candidates } => {
+            format!("Ambiguous {{ count: {} }}", candidates.len())
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// Diagnostics for every non-empty scene mesh/material ref that does
+/// not resolve to `Resolved`/`Builtin`. Empty material refs are the
+/// valid mesh-payload fallthrough and are skipped, as are empty mesh
+/// refs. Purely per-string: no fallthrough logic here.
+/// Root-aware variant of scene ref diagnostics (never reads CWD).
+pub(crate) fn collect_scene_ref_diagnostics_in_project(
+    scene: &Scene,
+    registry: &crate::asset_database::AssetRegistry,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> Vec<RefDiagnostic> {
+    collect_scene_ref_diagnostics_impl(scene, registry, Some(&project_paths.project_root))
+}
+
+#[cfg(test)]
+pub(crate) fn collect_scene_ref_diagnostics(
+    scene: &Scene,
+    registry: &crate::asset_database::AssetRegistry,
+) -> Vec<RefDiagnostic> {
+    collect_scene_ref_diagnostics_impl(scene, registry, None)
+}
+
+fn collect_scene_ref_diagnostics_impl(
+    scene: &Scene,
+    registry: &crate::asset_database::AssetRegistry,
+    project_root: Option<&Path>,
+) -> Vec<RefDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for entity in &scene.entities {
+        if let Some(mf) = &entity.components.mesh_filter
+            && !mf.mesh_path.trim().is_empty()
+        {
+            let resolution =
+                crate::renderer::resolve_ref_at(registry, &mf.mesh_path, false, project_root);
+            if !matches!(
+                resolution,
+                crate::renderer::RefResolution::Resolved { .. }
+                    | crate::renderer::RefResolution::Builtin(_)
+            ) {
+                diagnostics.push(RefDiagnostic {
+                    entity_name: entity.name.clone(),
+                    slot: "mesh_path",
+                    raw_ref: mf.mesh_path.clone(),
+                    status: ref_status_string(&resolution),
+                });
+            }
+        }
+        if let Some(mr) = &entity.components.mesh_renderer
+            && !mr.material_path.trim().is_empty()
+        {
+            let resolution =
+                crate::renderer::resolve_ref_at(registry, &mr.material_path, true, project_root);
+            if !matches!(
+                resolution,
+                crate::renderer::RefResolution::Resolved { .. }
+                    | crate::renderer::RefResolution::Builtin(_)
+            ) {
+                diagnostics.push(RefDiagnostic {
+                    entity_name: entity.name.clone(),
+                    slot: "material_path",
+                    raw_ref: mr.material_path.clone(),
+                    status: ref_status_string(&resolution),
+                });
+            }
+        }
+    }
+    diagnostics
+}
+
+/// Rewrite every resolvable non-empty scene ref to its canonical
+/// inverse-probed form (only when the probe lands on the same asset
+/// id the ref resolved to вЂ” no string is ever invented). Builtins are
+/// left verbatim; anything else is left in place and reported.
+/// Root-aware scene ref canonicalization anchored to `project_paths`.
+pub(crate) fn canonicalize_scene_refs_in_project(
+    scene: &mut Scene,
+    registry: &crate::asset_database::AssetRegistry,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> Vec<RefDiagnostic> {
+    canonicalize_scene_refs_impl(scene, registry, Some(project_paths))
+}
+
+#[cfg(test)]
+pub(crate) fn canonicalize_scene_refs(
+    scene: &mut Scene,
+    registry: &crate::asset_database::AssetRegistry,
+) -> Vec<RefDiagnostic> {
+    canonicalize_scene_refs_impl(scene, registry, None)
+}
+
+fn canonicalize_scene_refs_impl(
+    scene: &mut Scene,
+    registry: &crate::asset_database::AssetRegistry,
+    project_paths: Option<&crate::project_paths::ProjectPaths>,
+) -> Vec<RefDiagnostic> {
+    use crate::renderer::RefResolution;
+    let project_root = project_paths.map(|p| p.project_root.as_path());
+    let mut diagnostics = Vec::new();
+    for entity in &mut scene.entities {
+        if let Some(mesh_path) = entity
+            .components
+            .mesh_filter
+            .as_ref()
+            .map(|mf| mf.mesh_path.clone())
+            && !mesh_path.trim().is_empty()
+        {
+            match crate::renderer::resolve_ref_at(registry, &mesh_path, false, project_root) {
+                RefResolution::Resolved { id, .. } => {
+                    let canonical = match project_paths {
+                        Some(paths) => crate::commands::canonical_ref_for_asset_in_project(
+                            registry, id, false, paths,
+                        ),
+                        None => {
+                            #[cfg(test)]
+                            {
+                                crate::commands::canonical_ref_for_asset(registry, id, false)
+                            }
+                            #[cfg(not(test))]
+                            {
+                                None
+                            }
+                        }
+                    };
+                    match canonical {
+                        Some(canonical) => {
+                            if let Some(mf) = entity.components.mesh_filter.as_mut() {
+                                mf.mesh_path = canonical;
+                            }
+                        }
+                        None => diagnostics.push(RefDiagnostic {
+                            entity_name: entity.name.clone(),
+                            slot: "mesh_path",
+                            raw_ref: mesh_path,
+                            status: "Resolved (canonical probe failed)".to_string(),
+                        }),
+                    }
+                }
+                RefResolution::Builtin(_) => {}
+                other => diagnostics.push(RefDiagnostic {
+                    entity_name: entity.name.clone(),
+                    slot: "mesh_path",
+                    raw_ref: mesh_path,
+                    status: ref_status_string(&other),
+                }),
+            }
+        }
+        if let Some(material_path) = entity
+            .components
+            .mesh_renderer
+            .as_ref()
+            .map(|mr| mr.material_path.clone())
+            && !material_path.trim().is_empty()
+        {
+            match crate::renderer::resolve_ref_at(registry, &material_path, true, project_root) {
+                RefResolution::Resolved { id, .. } => {
+                    let canonical = match project_paths {
+                        Some(paths) => crate::commands::canonical_ref_for_asset_in_project(
+                            registry, id, true, paths,
+                        ),
+                        None => {
+                            #[cfg(test)]
+                            {
+                                crate::commands::canonical_ref_for_asset(registry, id, true)
+                            }
+                            #[cfg(not(test))]
+                            {
+                                None
+                            }
+                        }
+                    };
+                    match canonical {
+                        Some(canonical) => {
+                            if let Some(mr) = entity.components.mesh_renderer.as_mut() {
+                                mr.material_path = canonical;
+                            }
+                        }
+                        None => diagnostics.push(RefDiagnostic {
+                            entity_name: entity.name.clone(),
+                            slot: "material_path",
+                            raw_ref: material_path,
+                            status: "Resolved (canonical probe failed)".to_string(),
+                        }),
+                    }
+                }
+                RefResolution::Builtin(_) => {}
+                other => diagnostics.push(RefDiagnostic {
+                    entity_name: entity.name.clone(),
+                    slot: "material_path",
+                    raw_ref: material_path,
+                    status: ref_status_string(&other),
+                }),
+            }
+        }
+    }
+    diagnostics
 }
 
 pub struct Editor {
@@ -478,6 +1903,7 @@ pub struct Editor {
     pub log_filter: String,
     pub log: Vec<(String, String)>,
     pub scene_path: PathBuf,
+    pub project_paths: crate::project_paths::ProjectPaths,
     pub view_mode: ViewMode,
     pub orbit_target: Vec3,
     pub orbit_distance: f32,
@@ -505,6 +1931,9 @@ pub struct Editor {
     pub renderer_last_requested_msaa: u32,
     /// Last effective MSAA actually used by the renderer.
     pub renderer_last_effective_msaa: u32,
+    /// Present mode the surface is actually configured with (copied
+    /// from the renderer each frame by the app for diagnostics).
+    pub renderer_present_mode: String,
     pub camera_fov: f32,
     pub mouse_sensitivity: f32,
     pub perf_selected_tab: usize,
@@ -526,7 +1955,9 @@ pub struct Editor {
     pub open_asset_pending: Option<PathBuf>,
     pub pending_instantiate_model: Option<PathBuf>,
     pub pending_reimport_asset: Option<PathBuf>,
-    pub asset_database: crate::asset_database::AssetDatabase,
+    // The project asset database lives in `EngineApp` (loaded once,
+    // before the editor exists) and is threaded through `draw` as
+    // `&mut AssetDatabase`; the editor never owns a second copy.
 
     // Feedback & Notifications
     pub notifications: NotificationManager,
@@ -551,6 +1982,8 @@ pub struct Editor {
     pub pending_scene_sync: Option<(String, Scene, Vec<Entity>)>,
     /// `SceneManager` key of the currently loaded/saved scene, if any.
     pub manager_scene_key: Option<String>,
+    /// Set by application-level shortcuts and consumed by the UI workflow.
+    pub reload_requested: bool,
     /// Transform captured at gizmo drag start, so the whole gesture commits as
     /// a single undoable command.
     pub gizmo_drag_start_transform: Option<Transform>,
@@ -579,7 +2012,12 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        window: &Window,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        project_paths: &crate::project_paths::ProjectPaths,
+    ) -> Self {
         let context = Context::default();
         apply_feedback_styles(&context);
         let platform = egui_winit::State::new(
@@ -592,7 +2030,7 @@ impl Editor {
         );
         let renderer =
             egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
-        let layout = std::fs::read_to_string("editor-layout.ron")
+        let layout = std::fs::read_to_string(&project_paths.editor_layout_path)
             .ok()
             .and_then(|s| ron::from_str::<LayoutSettings>(&s).ok())
             .unwrap_or_default();
@@ -618,9 +2056,9 @@ impl Editor {
             dirty: false,
             world_modified_this_frame: false,
             filter: String::new(),
-            content_root: PathBuf::from("assets"),
-            content_dir: PathBuf::from("assets"),
-            content_history: vec![PathBuf::from("assets")],
+            content_root: project_paths.assets_root.clone(),
+            content_dir: project_paths.assets_root.clone(),
+            content_history: vec![project_paths.assets_root.clone()],
             history_index: 0,
             content_list_view: true,
             content_type_filter: "All types".into(),
@@ -628,7 +2066,8 @@ impl Editor {
             renaming: None,
             log_filter: String::new(),
             log: vec![("INFO".into(), "Editor session started".into())],
-            scene_path: PathBuf::from("assets/scenes/editor.ron"),
+            scene_path: project_paths.default_scene_path.clone(),
+            project_paths: project_paths.clone(),
             view_mode: layout.view_mode,
             orbit_target: Vec3::ZERO,
             orbit_distance: 8.0,
@@ -646,7 +2085,7 @@ impl Editor {
                     .settings()
                     .msaa_samples
             }),
-            graphics_vsync: true,
+            graphics_vsync: layout.graphics_vsync,
             graphics_shadows: layout.graphics_shadows.unwrap_or_else(|| {
                 shadow_quality_label(
                     layout
@@ -665,6 +2104,7 @@ impl Editor {
             shadow_sampling_enabled: false,
             renderer_last_requested_msaa: 0,
             renderer_last_effective_msaa: 0,
+            renderer_present_mode: String::new(),
             camera_fov: 75.0,
             mouse_sensitivity: 1.0,
             perf_selected_tab: 0,
@@ -684,9 +2124,6 @@ impl Editor {
             open_asset_pending: None,
             pending_instantiate_model: None,
             pending_reimport_asset: None,
-            asset_database: crate::asset_database::AssetDatabase::load_or_create(&PathBuf::from(
-                "assets/asset_database.ron",
-            )),
             notifications: NotificationManager::default(),
             confirm_dialog: None,
             gizmo_interaction: None,
@@ -698,6 +2135,7 @@ impl Editor {
             content_browser_hovered: false,
             pending_scene_sync: None,
             manager_scene_key: None,
+            reload_requested: false,
             viewport_texture_id: None,
             viewport_texture_size: (0, 0),
             viewport_texture_generation: 0,
@@ -1020,10 +2458,18 @@ impl Editor {
         renderer: &mut crate::renderer::Renderer,
         world: &mut World,
         frame_snapshot: &crate::renderer::RenderSnapshot,
+        asset_database: &crate::asset_database::AssetDatabase,
     ) -> Option<ViewportTextureState> {
         // Make imported MeshFilter/MeshRenderer entities visible to the
-        // snapshot collector before the viewport pass runs.
-        let synced = renderer.sync_world_renderables(world);
+        // snapshot collector before the viewport pass runs. The app
+        // already synced once per frame before its snapshot; this
+        // second call is the idempotent safety net for entities the
+        // UI pass spawned or edited after that snapshot.
+        let synced = renderer.sync_world_renderables(
+            world,
+            Some(&asset_database.registry),
+            &self.project_paths,
+        );
         // Re-extracting costs a full transform propagation plus a world scan, so
         // it only happens when the world may differ from the snapshot taken at
         // frame start: the UI pass (gizmo drag, panel edits, undo) changed it,
@@ -1093,55 +2539,99 @@ impl Editor {
         })
     }
 
-    /// Reimport `path` through the import pipeline, preserving its AssetId and
-    /// bumping its revision, then invalidate the GPU copy so the next frame
-    /// uploads the updated data. Returns the preserved (or newly assigned) id.
+    /// Reimport `path` through [`import_model_file`] (preserving the
+    /// root AssetId, bumping its revision), invalidate the GPU copies
+    /// of the root and its dependencies, forget path-keyed meshes for
+    /// the source, and persist the database through the gated save.
+    /// Returns the full pipeline result (diagnostics included). On
+    /// import error nothing is saved and the registry keeps its
+    /// pre-import state (transactional restore in the pipeline). If
+    /// the import succeeded but the gated database save did not run,
+    /// this returns `Err` instead (the in-memory registry still holds
+    /// the imported assets; only persistence failed).
     fn reimport_asset_path(
         &mut self,
         path: &std::path::Path,
         renderer: &mut crate::renderer::Renderer,
-    ) -> Result<crate::asset_database::AssetId, String> {
-        let storage = crate::asset_storage::AssetStorage::new(
-            crate::asset_storage::AssetStorageConfig::default(),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut pipeline = crate::asset_importer::ImportPipeline::new(
-            std::mem::take(&mut self.asset_database.registry),
+        asset_database: &mut crate::asset_database::AssetDatabase,
+        asset_context_load_failed: bool,
+    ) -> Result<crate::asset_importer::ImportResult, String> {
+        let storage = crate::asset_storage::AssetStorage::new(self.project_paths.storage_config())
+            .map_err(|e| e.to_string())?;
+        let result = import_model_file_at(
+            &mut asset_database.registry,
             storage,
-        );
-        pipeline.register_importer(Box::new(crate::gltf_importer::GltfImporter));
+            path,
+            &self.project_paths.project_root,
+        )?;
 
-        let result = pipeline.reimport_file(path);
-        let asset_id = pipeline.asset_registry.find_by_source_path(path);
-        self.asset_database.registry = pipeline.asset_registry;
-        let result = result.map_err(|e| e.to_string())?;
-
-        let asset_id = asset_id.unwrap_or(result.asset_id);
-        renderer.invalidate_asset(asset_id);
-        renderer.forget_meshes_for_source(path);
+        renderer.invalidate_asset(result.asset_id);
         for dependency in &result.dependencies {
             renderer.invalidate_asset(*dependency);
         }
+        let relative = self.project_paths.project_relative(path);
+        renderer.forget_meshes_for_source(&relative);
 
-        let _ = self
-            .asset_database
-            .save_to_file(&PathBuf::from("assets/asset_database.ron"));
-        Ok(asset_id)
+        let saved = save_asset_database(
+            asset_database,
+            asset_context_load_failed,
+            &self.project_paths,
+        );
+        if !saved {
+            self.log.push((
+                "WARN".into(),
+                "Asset database NOT saved (load failed or IO error)".into(),
+            ));
+            return Err(format!(
+                "imported {} but database save failed: asset database NOT saved \
+                 (load failed or IO error); registry changes are in memory only",
+                path.display()
+            ));
+        }
+        Ok(result)
     }
 
     /// Drain a queued reimport once per frame, now that the renderer is in scope.
-    fn process_pending_reimport(&mut self, renderer: &mut crate::renderer::Renderer) {
+    /// This drain is deliberately NOT panel-gated: imports queued from
+    /// the Content Browser toolbar complete even if the panel closes.
+    fn process_pending_reimport(
+        &mut self,
+        renderer: &mut crate::renderer::Renderer,
+        asset_database: &mut crate::asset_database::AssetDatabase,
+        asset_context_load_failed: bool,
+    ) {
         let Some(path) = self.pending_reimport_asset.take() else {
             return;
         };
-        match self.reimport_asset_path(&path, renderer) {
-            Ok(asset_id) => {
-                self.log_info(&format!("Reimported asset {} ({asset_id})", path.display()));
+        match self.reimport_asset_path(&path, renderer, asset_database, asset_context_load_failed) {
+            Ok(result) => {
+                for diagnostic in &result.diagnostics {
+                    self.log.push((
+                        "WARN".into(),
+                        format!(
+                            "Import diagnostic [{:?}]: {}",
+                            diagnostic.kind, diagnostic.message
+                        ),
+                    ));
+                }
+                for warning in &result.warnings {
+                    self.log
+                        .push(("WARN".into(), format!("Import warning: {warning}")));
+                }
+                self.log_info(&format!(
+                    "Reimported asset {} ({}) with {} diagnostic(s), {} warning(s)",
+                    path.display(),
+                    result.asset_id,
+                    result.diagnostics.len(),
+                    result.warnings.len()
+                ));
                 self.notifications.success(
                     "Asset Reimported",
                     format!(
-                        "Reimported {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
+                        "Reimported {} ({} diagnostic(s), {} warning(s))",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        result.diagnostics.len(),
+                        result.warnings.len()
                     ),
                 );
             }
@@ -1164,6 +2654,8 @@ impl Editor {
         _history: (),
         fps: f32,
         render_snapshot: &crate::renderer::RenderSnapshot,
+        asset_database: &mut crate::asset_database::AssetDatabase,
+        asset_context_load_failed: bool,
     ) {
         // The viewport image is drawn during `draw_ui`, but the scene pass runs
         // after it so it uses the camera and panel size produced by this
@@ -1177,19 +2669,33 @@ impl Editor {
                 width: self.viewport_texture_size.0,
                 height: self.viewport_texture_size.1,
             });
-        self.process_pending_reimport(renderer);
+        self.process_pending_reimport(renderer, asset_database, asset_context_load_failed);
+
+        if self.reload_requested {
+            self.reload_requested = false;
+            self.prompt_reload_scene(world, &asset_database.registry);
+        }
 
         self.viewport_panel_drawn = false;
         self.performance_panel_drawn = false;
         let input = self.platform.as_mut().unwrap().take_egui_input(window);
         let context = self.context.clone();
         let output = context.run(input, |ctx| {
-            self.draw_ui(ctx, world, perf, fps, viewport_state, &*renderer)
+            self.draw_ui(
+                ctx,
+                world,
+                perf,
+                fps,
+                viewport_state,
+                renderer,
+                asset_database,
+                asset_context_load_failed,
+            )
         });
         // Re-render at the size and camera the viewport panel reported this
         // frame. `draw_ui` only needs the stable texture id.
         if self.viewport_panel_drawn {
-            let _ = self.prepare_viewport_texture(renderer, world, render_snapshot);
+            let _ = self.prepare_viewport_texture(renderer, world, render_snapshot, asset_database);
         }
         let device = &renderer.device;
         let queue = &renderer.queue;
@@ -1264,7 +2770,9 @@ impl Editor {
         perf: &mut crate::performance::PerformanceMonitor,
         fps: f32,
         viewport_state: Option<ViewportTextureState>,
-        renderer: &crate::renderer::Renderer,
+        renderer: &mut crate::renderer::Renderer,
+        asset_database: &mut crate::asset_database::AssetDatabase,
+        asset_context_load_failed: bool,
     ) {
         // Reset before the UI can mutate the world; the viewport pass reads it.
         self.world_modified_this_frame = false;
@@ -1336,37 +2844,126 @@ impl Editor {
         // in the Asset Preview panel, which runs outside the world-consuming code path).
         if let Some(path) = self.open_asset_pending.take() {
             self.current_workspace = WorkspacePreset::LevelEditing;
-            self.load_scene_from_path(world, &path);
+            self.load_scene_from_path(world, &path, &asset_database.registry);
         }
 
-        // Process pending model instantiation requests
+        // Process pending model instantiation requests: ensure the
+        // model is imported into the registry FIRST (importing only
+        // when not already imported, diagnostics surfaced on import),
+        // then build the hierarchy from the registered root.
+        // Unsupported formats and import failures spawn nothing.
         if let Some(path) = self.pending_instantiate_model.take() {
-            match crate::commands::build_model_hierarchy(&path) {
-                Ok(nodes) => {
-                    let model_name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Model")
-                        .to_string();
-                    let count = nodes.len();
-                    let cmd =
-                        crate::commands::SpawnModelHierarchyCommand::new(model_name.clone(), nodes);
-                    self.history.push(Box::new(cmd), world);
-                    self.mark_dirty();
-                    self.log_info(&format!(
-                        "Instantiated model '{model_name}' ({count} entities)"
-                    ));
-                    self.notifications.success(
-                        "Model Instantiated",
-                        format!("Added '{model_name}' with {count} node(s) to scene"),
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_string();
+            match import_support(&ext) {
+                ImportSupport::Unsupported => {
+                    let message = format!(
+                        "unsupported model format '.{ext}': only glTF/GLB models can be added to the scene"
                     );
+                    self.log.push(("ERROR".into(), message.clone()));
+                    self.notifications.error("Instantiation Failed", message);
                 }
-                Err(err) => {
-                    self.log.push((
-                        "ERROR".into(),
-                        format!("Failed to instantiate model: {err}"),
-                    ));
-                    self.notifications.error("Instantiation Failed", err);
+                ImportSupport::Supported => {
+                    let storage = crate::asset_storage::AssetStorage::new(
+                        self.project_paths.storage_config(),
+                    );
+                    match storage {
+                        Err(error) => {
+                            let message = format!("failed to open asset storage: {error}");
+                            self.log.push(("ERROR".into(), message.clone()));
+                            self.notifications.error("Instantiation Failed", message);
+                        }
+                        Ok(storage) => {
+                            match ensure_model_root_imported(
+                                &mut asset_database.registry,
+                                storage,
+                                &path,
+                                &self.project_paths,
+                            ) {
+                                Err(err) => {
+                                    self.log.push((
+                                        "ERROR".into(),
+                                        format!(
+                                            "Failed to import model before instantiation: {err}"
+                                        ),
+                                    ));
+                                    self.notifications.error("Instantiation Failed", err);
+                                }
+                                Ok((root_id, imported)) => {
+                                    if let Some(result) = &imported {
+                                        for diagnostic in &result.diagnostics {
+                                            self.log.push((
+                                                "WARN".into(),
+                                                format!(
+                                                    "Import diagnostic [{:?}]: {}",
+                                                    diagnostic.kind, diagnostic.message
+                                                ),
+                                            ));
+                                        }
+                                        for warning in &result.warnings {
+                                            self.log.push((
+                                                "WARN".into(),
+                                                format!("Import warning: {warning}"),
+                                            ));
+                                        }
+                                        renderer.invalidate_asset(result.asset_id);
+                                        for dependency in &result.dependencies {
+                                            renderer.invalidate_asset(*dependency);
+                                        }
+                                        let relative = self.project_paths.project_relative(&path);
+                                        renderer.forget_meshes_for_source(&relative);
+                                        let saved = save_asset_database(
+                                            asset_database,
+                                            asset_context_load_failed,
+                                            &self.project_paths,
+                                        );
+                                        if !saved {
+                                            self.log.push((
+                                                "WARN".into(),
+                                                "Asset database NOT saved (load failed or IO error)"
+                                                    .into(),
+                                            ));
+                                        }
+                                    }
+                                    match instantiate_model_from_root_in_project(
+                                        world,
+                                        &mut self.history,
+                                        &asset_database.registry,
+                                        root_id,
+                                        &self.project_paths,
+                                    ) {
+                                        Ok(count) => {
+                                            self.mark_dirty();
+                                            let model_name = path
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("Model")
+                                                .to_string();
+                                            self.log_info(&format!(
+                                                "Instantiated model '{model_name}' ({count} entities)"
+                                            ));
+                                            self.notifications.success(
+                                                "Model Instantiated",
+                                                format!(
+                                                    "Added '{model_name}' with {count} entity(ies) to scene"
+                                                ),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            self.log.push((
+                                                "ERROR".into(),
+                                                format!("Failed to instantiate model: {err}"),
+                                            ));
+                                            self.notifications.error("Instantiation Failed", err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1409,7 +3006,7 @@ impl Editor {
                         .engine_tooltip("Save Scene", "Save current scene to disk", Some("Ctrl+S"))
                         .clicked()
                     {
-                        self.save_scene(world);
+                        self.save_scene(world, &asset_database.registry);
                     }
                     // Play controls
                     if ui
@@ -1490,14 +3087,14 @@ impl Editor {
                                         .button(format!("{} Save Scene  (Ctrl+S)", Icons::SAVE))
                                         .clicked()
                                     {
-                                        self.save_scene(world);
+                                        self.save_scene(world, &asset_database.registry);
                                         ui.close();
                                     }
                                     if ui
                                         .button(format!("{} Reload Scene", Icons::REFRESH))
                                         .clicked()
                                     {
-                                        self.prompt_reload_scene(world);
+                                        self.prompt_reload_scene(world, &asset_database.registry);
                                         ui.close();
                                     }
                                     if ui
@@ -1507,9 +3104,8 @@ impl Editor {
                                         ))
                                         .clicked()
                                     {
-                                        let pbr_path = std::path::Path::new(
-                                            "assets/scenes/pbr_validation.ron",
-                                        );
+                                        let pbr_path =
+                                            self.project_paths.pbr_validation_scene_path.clone();
                                         if !pbr_path.exists() {
                                             // If the file does not exist on disk yet, write the default validation scene
                                             if let Ok(ron_str) =
@@ -1518,10 +3114,14 @@ impl Editor {
                                                 if let Some(parent) = pbr_path.parent() {
                                                     let _ = std::fs::create_dir_all(parent);
                                                 }
-                                                let _ = std::fs::write(pbr_path, ron_str);
+                                                let _ = std::fs::write(&pbr_path, ron_str);
                                             }
                                         }
-                                        self.load_scene_from_path(world, pbr_path);
+                                        self.load_scene_from_path(
+                                            world,
+                                            &pbr_path,
+                                            &asset_database.registry,
+                                        );
                                         self.log_info("Loaded PBR Validation Scene");
                                         ui.close();
                                     }
@@ -1851,7 +3451,7 @@ impl Editor {
                         )
                         .clicked()
                     {
-                        self.save_scene(world);
+                        self.save_scene(world, &asset_database.registry);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -1955,7 +3555,7 @@ impl Editor {
                         )
                         .clicked()
                     {
-                        self.save_scene(world);
+                        self.save_scene(world, &asset_database.registry);
                     }
                     ui.separator();
                     // Undo/Redo buttons with icons
@@ -2297,7 +3897,7 @@ impl Editor {
                             let btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(format!("вњ• {err_count} errors"))
+                                        RichText::new(format!("РІСљвЂў {err_count} errors"))
                                             .size(11.0)
                                             .color(Color32::WHITE),
                                     )
@@ -2317,7 +3917,7 @@ impl Editor {
                             let btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(format!("вљ  {warn_count} warnings"))
+                                        RichText::new(format!("РІС™В  {warn_count} warnings"))
                                             .size(11.0)
                                             .color(Color32::BLACK),
                                     )
@@ -2378,7 +3978,7 @@ impl Editor {
                         actions.push(DockAction::Open(EditorTab::History));
                     }
                     if i.key_pressed(Key::S) {
-                        self.save_scene(world);
+                        self.save_scene(world, &asset_database.registry);
                     }
                     if i.key_pressed(Key::A) {
                         self.select_all(world);
@@ -2451,6 +4051,8 @@ impl Editor {
                 actions: &mut actions,
                 viewport_state,
                 renderer,
+                asset_database,
+                asset_context_load_failed,
             };
             DockArea::new(&mut dock_state)
                 .style(editor_dock_style(ctx))
@@ -2536,6 +4138,68 @@ impl Editor {
                                             "INFO".into(),
                                             format!("Deleted resource: {name}"),
                                         ));
+                                        // Drop registry/imported-source
+                                        // registrations for the deleted
+                                        // file; live scene refs to it
+                                        // are left untouched (unresolved).
+                                        match crate::asset_storage::AssetStorage::new(
+                                            self.project_paths.storage_config(),
+                                        ) {
+                                            Ok(mut storage) => {
+                                                let removed = match delete_imported_source(
+                                                    &mut asset_database.registry,
+                                                    &mut storage,
+                                                    &path,
+                                                ) {
+                                                    Ok(count) => count,
+                                                    Err(e) => {
+                                                        self.log.push((
+                                                            "ERROR".into(),
+                                                            format!(
+                                                                "Failed to remove imported-source registrations for '{}': {e}",
+                                                                path.display()
+                                                            ),
+                                                        ));
+                                                        0
+                                                    }
+                                                };
+                                                if removed > 0 {
+                                                    let saved = save_asset_database(
+                                                        asset_database,
+                                                        asset_context_load_failed,
+                                                        &self.project_paths,
+                                                    );
+                                                    if !saved {
+                                                        self.log.push((
+                                                            "WARN".into(),
+                                                            "Asset database NOT saved (load failed or IO error)".into(),
+                                                        ));
+                                                    }
+                                                    self.log.push((
+                                                        "WARN".into(),
+                                                        format!(
+                                                            "Deleted imported source '{}': scene refs to {} will be unresolved ({removed} asset(s) removed){}",
+                                                            path.display(),
+                                                            path.display(),
+                                                            if saved {
+                                                                ""
+                                                            } else {
+                                                                " (registry changes NOT persisted)"
+                                                            }
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                            Err(error) => {
+                                                self.log.push((
+                                                    "WARN".into(),
+                                                    format!(
+                                                        "Deleted '{}' but could not open asset storage to clean imported payloads: {error}",
+                                                        path.display()
+                                                    ),
+                                                ));
+                                            }
+                                        }
                                         self.notifications.warning(
                                             "Resource Deleted",
                                             format!("Permanently deleted '{name}'"),
@@ -2553,23 +4217,39 @@ impl Editor {
                         close_dialog = true;
                     }
                     DialogResult::SaveAndProceed => {
-                        self.save_scene(world);
-                        if let ConfirmDialog::UnsavedChanges { action } = dialog {
-                            match action {
-                                PendingAction::LoadScene => self.load_scene(world),
-                                PendingAction::NewScene => self.new_scene(world),
-                                PendingAction::ResetLayout => {
-                                    self.dock_state =
-                                        Some(self.current_workspace.create_dock_state());
+                        let saved = self.save_scene(world, &asset_database.registry);
+                        if saved {
+                            if let ConfirmDialog::UnsavedChanges { action } = dialog {
+                                match action {
+                                    PendingAction::LoadScene => {
+                                        self.load_scene(world, &asset_database.registry)
+                                    }
+                                    PendingAction::NewScene => self.new_scene(world),
+                                    PendingAction::ResetLayout => {
+                                        self.dock_state =
+                                            Some(self.current_workspace.create_dock_state());
+                                    }
                                 }
                             }
+                            close_dialog = true;
+                        } else {
+                            self.log.push((
+                                "WARN".into(),
+                                "Reload cancelled because the scene could not be saved".into(),
+                            ));
+                            self.notifications.warning(
+                                "Reload Cancelled",
+                                "The scene was not reloaded because saving failed",
+                            );
+                            self.confirm_dialog = Some(dialog);
                         }
-                        close_dialog = true;
                     }
                     DialogResult::DiscardAndProceed => {
                         if let ConfirmDialog::UnsavedChanges { action } = dialog {
                             match action {
-                                PendingAction::LoadScene => self.load_scene(world),
+                                PendingAction::LoadScene => {
+                                    self.load_scene(world, &asset_database.registry)
+                                }
                                 PendingAction::NewScene => self.new_scene(world),
                                 PendingAction::ResetLayout => {
                                     self.dock_state =
@@ -2605,6 +4285,132 @@ impl Editor {
     }
 
     pub fn duplicate_selected(&mut self, world: &mut World) {
+        let selected = if !self.selected_entities.is_empty() {
+            self.selected_entities.iter().copied().collect::<Vec<_>>()
+        } else if let Some(entity) = self.selected {
+            vec![entity]
+        } else {
+            return;
+        };
+        let selected_set: std::collections::HashSet<Entity> = selected.iter().copied().collect();
+        let roots: Vec<Entity> = selected
+            .iter()
+            .copied()
+            .filter(|entity| {
+                let mut parent = world
+                    .get::<crate::transform::Parent>(*entity)
+                    .map(|value| value.0);
+                while let Some(candidate) = parent {
+                    if selected_set.contains(&candidate) {
+                        return false;
+                    }
+                    parent = world
+                        .get::<crate::transform::Parent>(candidate)
+                        .map(|value| value.0);
+                }
+                true
+            })
+            .collect();
+        let mut ordered = Vec::new();
+        fn collect_subtree(world: &mut World, entity: Entity, ordered: &mut Vec<Entity>) {
+            if ordered.contains(&entity) {
+                return;
+            }
+            ordered.push(entity);
+            let children: Vec<Entity> = world
+                .query::<(Entity, &crate::transform::Parent)>()
+                .iter(world)
+                .filter_map(|(candidate, parent)| (parent.0 == entity).then_some(candidate))
+                .collect();
+            for child in children {
+                collect_subtree(world, child, ordered);
+            }
+        }
+        for root in roots {
+            collect_subtree(world, root, &mut ordered);
+        }
+        if ordered.is_empty() {
+            return;
+        }
+        let indices: std::collections::HashMap<Entity, usize> = ordered
+            .iter()
+            .enumerate()
+            .map(|(index, entity)| (*entity, index))
+            .collect();
+        let nodes = ordered
+            .iter()
+            .map(|entity| {
+                let transform = world.get::<Transform>(*entity).copied().unwrap_or_default();
+                let name = world
+                    .get::<Name>(*entity)
+                    .map(|value| value.0.clone())
+                    .unwrap_or_else(|| "Entity".into());
+                let parent_index = world
+                    .get::<crate::transform::Parent>(*entity)
+                    .and_then(|parent| indices.get(&parent.0).copied());
+                crate::commands::ModelNodeDesc {
+                    name: format!("{name} Copy"),
+                    uid: crate::core::uid::Uid::new(),
+                    transform,
+                    parent_index,
+                    external_parent: world
+                        .get::<crate::transform::Parent>(*entity)
+                        .and_then(|parent| (!indices.contains_key(&parent.0)).then_some(parent.0)),
+                    visible: world
+                        .get::<crate::core::components::Visible>(*entity)
+                        .is_none_or(|value| value.0),
+                    locked: world
+                        .get::<crate::core::components::Locked>(*entity)
+                        .is_some_and(|value| value.0),
+                    group: world
+                        .get::<crate::core::components::FolderGroup>(*entity)
+                        .map(|value| value.0.clone()),
+                    components: crate::scene::SerializedComponents {
+                        custom: Default::default(),
+                        mesh_filter: world
+                            .get::<crate::core::components::MeshFilter>(*entity)
+                            .cloned(),
+                        mesh_renderer: world
+                            .get::<crate::core::components::MeshRenderer>(*entity)
+                            .cloned(),
+                        camera: world.get::<crate::camera::Camera3D>(*entity).copied(),
+                        light: world
+                            .get::<crate::core::components::Light>(*entity)
+                            .copied(),
+                    },
+                }
+            })
+            .collect();
+        let command = crate::commands::SpawnModelHierarchyCommand::new("Selection", nodes);
+        self.history.push(Box::new(command), world);
+        let Some(command) = self.history.last_undo_command().and_then(|command| {
+            command
+                .as_any()
+                .downcast_ref::<crate::commands::SpawnModelHierarchyCommand>()
+        }) else {
+            self.log.push((
+                "ERROR".into(),
+                "Duplicate failed to create an undoable command".into(),
+            ));
+            self.notifications.error(
+                "Duplicate Failed",
+                "The selected hierarchy could not be duplicated",
+            );
+            return;
+        };
+        let new_entities = command.spawned_entities().to_vec();
+        self.selected_entities = new_entities.iter().copied().collect();
+        self.selected = new_entities.first().copied();
+        self.mark_dirty();
+        self.status = format!("Duplicated {} entities", new_entities.len());
+        self.notifications.info(
+            "Actor Duplicated",
+            format!("Duplicated {} entity/entities", new_entities.len()),
+        );
+    }
+
+    /* legacy duplicate implementation removed */
+    /*
         let targets = if !self.selected_entities.is_empty() {
             self.selected_entities.iter().copied().collect::<Vec<_>>()
         } else if let Some(e) = self.selected {
@@ -2626,19 +4432,55 @@ impl Editor {
                 .unwrap_or_else(|| "Default".into());
             let visible = world.get::<Visible>(e).copied().unwrap_or_default();
             let locked = world.get::<Locked>(e).copied().unwrap_or_default();
+            // Clone the full component set so duplicates keep their
+            // mesh/material/camera/light and hierarchy position
+            // (previously only transform/name/group survived and the
+            // copy rendered as a fallback cube under a shared Uid).
+            let mesh_filter = world.get::<crate::core::components::MeshFilter>(e).cloned();
+            let mesh_renderer = world
+                .get::<crate::core::components::MeshRenderer>(e)
+                .cloned();
+            let camera = world.get::<crate::camera::Camera3D>(e).copied();
+            let light = world.get::<crate::core::components::Light>(e).copied();
+            let parent = world.get::<crate::transform::Parent>(e).copied();
 
             let mut offset_transform = transform;
             offset_transform.translation += Vec3::new(1.0, 0.0, 1.0);
 
+            let uid = crate::core::uid::Uid::new();
             let new_e = world
                 .spawn((
                     Name(name),
+                    uid,
                     offset_transform,
                     FolderGroup(group),
                     visible,
                     locked,
                 ))
                 .id();
+            {
+                let mut cmd = world.entity_mut(new_e);
+                if let Some(component) = mesh_filter {
+                    cmd.insert(component);
+                }
+                if let Some(component) = mesh_renderer {
+                    cmd.insert(component);
+                }
+                if let Some(component) = camera {
+                    cmd.insert(component);
+                }
+                if let Some(component) = light {
+                    cmd.insert(component);
+                }
+                if let Some(component) = parent {
+                    cmd.insert(component);
+                }
+            }
+            if let Some(mut registry) =
+                world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            {
+                let _ = registry.register(uid, new_e);
+            }
             new_entities.push(new_e);
         }
 
@@ -2654,6 +4496,7 @@ impl Editor {
             format!("Duplicated {} entity/entities", new_entities.len()),
         );
     }
+    */
 
     fn draw_viewport(
         &mut self,
@@ -3346,6 +5189,15 @@ impl Editor {
                 egui::Stroke::new(1.0_f32, Color32::from_rgb(200, 200, 200)),
             );
         }
+
+        // Viewport drag & drop: accept the same `PathBuf` payload the
+        // Content Browser publishes. Releasing over the image queues
+        // the model for instantiation вЂ” the exact pending path the CB
+        // context menu uses. (The CB's own internal file-move drag is
+        // unaffected: its drop zone lives in the CB panel.)
+        if let Some(payload) = response.dnd_release_payload::<PathBuf>() {
+            self.pending_instantiate_model = Some(payload.as_ref().clone());
+        }
     }
 
     fn draw_output_log(&mut self, ui: &mut egui::Ui) {
@@ -3397,7 +5249,7 @@ impl Editor {
             );
             if !self.log_filter.is_empty()
                 && ui
-                    .small_button("Г—")
+                    .small_button("Р“вЂ”")
                     .engine_tooltip("Clear Search", "Clear the log search filter", None)
                     .clicked()
             {
@@ -3465,11 +5317,16 @@ impl Editor {
     }
 
     /// Open an asset: scenes load into the Scene Editor; others select for preview.
-    pub fn open_asset(&mut self, world: &mut World, path: &std::path::Path) {
+    pub fn open_asset(
+        &mut self,
+        world: &mut World,
+        path: &std::path::Path,
+        registry: &crate::asset_database::AssetRegistry,
+    ) {
         let kind = classify(path);
         match kind {
             AssetKind::Scene => {
-                self.load_scene_from_path(world, path);
+                self.load_scene_from_path(world, path, registry);
                 self.log_info("Loaded scene from Content Browser");
             }
             AssetKind::Folder => {
@@ -3487,125 +5344,224 @@ impl Editor {
     }
 
     /// Load a scene file from a specific path into the world.
-    pub fn load_scene_from_path(&mut self, world: &mut World, path: &Path) {
-        match std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| Scene::from_ron(&s).ok())
+    /// Unresolved mesh/material refs are logged as WARN diagnostics
+    /// but never block the load.
+    pub fn load_scene_from_path(
+        &mut self,
+        world: &mut World,
+        path: &Path,
+        registry: &crate::asset_database::AssetRegistry,
+    ) {
+        let scene = match std::fs::read_to_string(path) {
+            Ok(source) => match Scene::from_ron_validated(&source) {
+                Ok(scene) => scene,
+                Err(error) => {
+                    let message = format!("Failed to load scene '{}': {error}", path.display());
+                    self.status = message.clone();
+                    self.log.push(("ERROR".into(), message.clone()));
+                    self.notifications.error("Scene Load Failed", message);
+                    return;
+                }
+            },
+            Err(error) => {
+                let message = format!("Failed to read scene '{}': {error}", path.display());
+                self.status = message.clone();
+                self.log.push(("ERROR".into(), message.clone()));
+                self.notifications.error("Scene Load Failed", message);
+                return;
+            }
+        };
+        // Validation and parsing are complete before any live-world mutation.
         {
-            Some(scene) => {
-                let entities: Vec<Entity> = world
-                    .query_filtered::<Entity, (
-                        bevy_ecs::query::With<Transform>,
-                        bevy_ecs::query::With<Name>,
-                    )>()
-                    .iter(world)
-                    .collect();
-                for e in entities {
-                    if let Some(uid) = world.get::<crate::core::uid::Uid>(e).copied() {
-                        if let Some(mut registry) =
+            for diagnostic in
+                collect_scene_ref_diagnostics_in_project(&scene, registry, &self.project_paths)
+            {
+                self.log.push((
+                    "WARN".into(),
+                    format!(
+                        "Scene ref diagnostic on '{}' ({}): {:?} -> {}",
+                        diagnostic.entity_name,
+                        diagnostic.slot,
+                        diagnostic.raw_ref,
+                        diagnostic.status
+                    ),
+                ));
+                tracing::warn!(
+                    entity = %diagnostic.entity_name,
+                    slot = diagnostic.slot,
+                    raw_ref = %diagnostic.raw_ref,
+                    status = %diagnostic.status,
+                    "unresolved scene ref on load"
+                );
+            }
+            let entities: Vec<Entity> = world
+                .query_filtered::<Entity, (
+                    bevy_ecs::query::With<Transform>,
+                    bevy_ecs::query::With<Name>,
+                )>()
+                .iter(world)
+                .collect();
+            if let Some(conflict) = scene.entities.iter().enumerate().find_map(|(index, item)| {
+                item.uid.and_then(|uid| {
+                    world
+                        .get_resource::<crate::core::resources::PersistentIdRegistry>()
+                        .and_then(|ids| ids.resolve(uid))
+                        .filter(|entity| !entities.contains(entity))
+                        .map(|entity| {
+                            format!("entity {index} UID {uid} is already registered by {entity:?}")
+                        })
+                })
+            }) {
+                self.status = format!("Scene load rejected: {conflict}");
+                self.log.push(("ERROR".into(), self.status.clone()));
+                self.notifications
+                    .error("Scene Load Failed", self.status.clone());
+                return;
+            }
+            // Keep the old entities alive while the replacement is staged. Their
+            // registry entries are released only after the collision preflight above.
+            let old_uids: Vec<(Entity, crate::core::uid::Uid)> = entities
+                .iter()
+                .filter_map(|entity| {
+                    world
+                        .get::<crate::core::uid::Uid>(*entity)
+                        .copied()
+                        .map(|uid| (*entity, uid))
+                })
+                .collect();
+            if let Some(mut persistent_ids) =
+                world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            {
+                for (_, uid) in &old_uids {
+                    persistent_ids.unregister(*uid);
+                }
+            }
+            let count = scene.entities.len();
+            let mut spawned_entities = Vec::with_capacity(count);
+            let mut spawned_uids = Vec::with_capacity(count);
+
+            for item in &scene.entities {
+                let mut t = Transform::from_translation(Vec3::from_array(item.translation));
+                t.rotation = glam::Quat::from_array(item.rotation);
+                t.scale = Vec3::from_array(item.scale);
+                let uid = item.uid.unwrap_or_else(crate::core::uid::Uid::new);
+
+                let mut entity_cmds = world.spawn((
+                    Name(item.name.clone()),
+                    t,
+                    uid,
+                    crate::core::components::Visible(item.visible),
+                    crate::core::components::Locked(item.locked),
+                ));
+
+                if let Some(ref folder) = item.folder {
+                    entity_cmds.insert(crate::core::components::FolderGroup(folder.clone()));
+                }
+                if let Some(ref mf) = item.components.mesh_filter {
+                    entity_cmds.insert(mf.clone());
+                }
+                if let Some(ref mr) = item.components.mesh_renderer {
+                    entity_cmds.insert(mr.clone());
+                }
+                if let Some(cam) = item.components.camera {
+                    entity_cmds.insert(cam);
+                }
+                if let Some(light) = item.components.light {
+                    entity_cmds.insert(light);
+                }
+
+                let entity = entity_cmds.id();
+                spawned_entities.push(entity);
+                spawned_uids.push(uid);
+
+                if let Some(mut persistent_ids) =
+                    world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+                {
+                    if persistent_ids.register(uid, entity).is_err() {
+                        drop(persistent_ids);
+                        for (spawned, spawned_uid) in spawned_entities
+                            .iter()
+                            .copied()
+                            .zip(spawned_uids.iter().copied())
+                            .rev()
+                        {
+                            if let Some(mut ids) = world
+                                .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+                            {
+                                ids.unregister(spawned_uid);
+                            }
+                            let _ = world.despawn(spawned);
+                        }
+                        if let Some(mut ids) =
                             world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
                         {
-                            registry.unregister(uid);
+                            for (old_entity, old_uid) in &old_uids {
+                                let _ = ids.register(*old_uid, *old_entity);
+                            }
                         }
-                    }
-                    let _ = world.despawn(e);
-                }
-                let count = scene.entities.len();
-                let mut spawned_entities = Vec::with_capacity(count);
-                let mut spawned_uids = Vec::with_capacity(count);
-
-                for item in &scene.entities {
-                    let mut t = Transform::from_translation(Vec3::from_array(item.translation));
-                    t.rotation = glam::Quat::from_array(item.rotation);
-                    t.scale = Vec3::from_array(item.scale);
-                    let uid = item.uid.unwrap_or_else(crate::core::uid::Uid::new);
-
-                    let mut entity_cmds = world.spawn((
-                        Name(item.name.clone()),
-                        t,
-                        uid,
-                        crate::core::components::Visible(item.visible),
-                        crate::core::components::Locked(item.locked),
-                    ));
-
-                    if let Some(ref folder) = item.folder {
-                        entity_cmds.insert(crate::core::components::FolderGroup(folder.clone()));
-                    }
-                    if let Some(ref mf) = item.components.mesh_filter {
-                        entity_cmds.insert(mf.clone());
-                    }
-                    if let Some(ref mr) = item.components.mesh_renderer {
-                        entity_cmds.insert(mr.clone());
-                    }
-                    if let Some(cam) = item.components.camera {
-                        entity_cmds.insert(cam);
-                    }
-                    if let Some(light) = item.components.light {
-                        entity_cmds.insert(light);
-                    }
-
-                    let entity = entity_cmds.id();
-                    spawned_entities.push(entity);
-                    spawned_uids.push(uid);
-
-                    if let Some(mut registry) =
-                        world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
-                    {
-                        let _ = registry.register(uid, entity);
+                        let message = format!(
+                            "Scene load rejected: persistent UID {uid} could not be registered"
+                        );
+                        self.status = message.clone();
+                        self.log.push(("ERROR".into(), message.clone()));
+                        self.notifications.error("Scene Load Failed", message);
+                        return;
                     }
                 }
-
-                // Restore parent-child hierarchy
-                for (idx, item) in scene.entities.iter().enumerate() {
-                    if let Some(parent_idx) = item.parent {
-                        if parent_idx < spawned_entities.len() {
-                            let child_entity = spawned_entities[idx];
-                            let parent_entity = spawned_entities[parent_idx];
-                            world
-                                .entity_mut(child_entity)
-                                .insert(crate::transform::Parent(parent_entity));
-                        }
-                    }
-                }
-
-                // The scene replaced the world, so re-extract even when the new
-                // scene has no renderables and sync reports nothing inserted.
-                self.mark_world_modified();
-                self.dirty = false;
-                self.status = "Loaded".into();
-                self.log
-                    .push(("INFO".into(), format!("Loaded scene with {count} actor(s)")));
-                self.notifications.info(
-                    "Scene Reloaded",
-                    format!(
-                        "Restored {count} actor(s) from {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                );
-                // Register the loaded scene with the SceneManager (via
-                // App, which owns it) so Play snapshots/restores exactly
-                // this scene instead of the startup scene. The stashed
-                // scene's UIDs are patched to the ones actually spawned
-                // (missing UIDs got fresh ones above).
-                let key = path.to_string_lossy().into_owned();
-                let mut registered_scene = scene.clone();
-                for (entity, uid) in registered_scene
-                    .entities
-                    .iter_mut()
-                    .zip(spawned_uids.iter())
-                {
-                    entity.uid = Some(*uid);
-                }
-                self.manager_scene_key = Some(key.clone());
-                self.pending_scene_sync = Some((key, registered_scene, spawned_entities.clone()));
-
-                // Clear undo/redo history on scene load
-                self.history.clear();
             }
-            None => {
-                self.status = "Scene load failed".into();
-                self.log.push(("ERROR".into(), self.status.clone()));
+
+            // Restore parent-child hierarchy
+            for (idx, item) in scene.entities.iter().enumerate() {
+                if let Some(parent_idx) = item.parent {
+                    if parent_idx < spawned_entities.len() {
+                        let child_entity = spawned_entities[idx];
+                        let parent_entity = spawned_entities[parent_idx];
+                        world
+                            .entity_mut(child_entity)
+                            .insert(crate::transform::Parent(parent_entity));
+                    }
+                }
             }
+
+            // Commit the replacement only after every new UID registered and
+            // all hierarchy links were restored successfully.
+            for (old_entity, _) in old_uids {
+                let _ = world.despawn(old_entity);
+            }
+
+            // The scene replaced the world, so re-extract even when the new
+            // scene has no renderables and sync reports nothing inserted.
+            self.mark_world_modified();
+            self.dirty = false;
+            self.status = "Loaded".into();
+            self.log
+                .push(("INFO".into(), format!("Loaded scene with {count} actor(s)")));
+            self.notifications.info(
+                "Scene Reloaded",
+                format!(
+                    "Restored {count} actor(s) from {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            );
+            // Register the loaded scene with the SceneManager (via
+            // App, which owns it) so Play snapshots/restores exactly
+            // this scene instead of the startup scene. The stashed
+            // scene's UIDs are patched to the ones actually spawned
+            // (missing UIDs got fresh ones above).
+            let key = path.to_string_lossy().into_owned();
+            let mut registered_scene = scene.clone();
+            for (entity, uid) in registered_scene
+                .entities
+                .iter_mut()
+                .zip(spawned_uids.iter())
+            {
+                entity.uid = Some(*uid);
+            }
+            self.manager_scene_key = Some(key.clone());
+            self.pending_scene_sync = Some((key, registered_scene, spawned_entities.clone()));
+
+            // Clear undo/redo history on scene load
+            self.history.clear();
         }
     }
 
@@ -3872,7 +5828,7 @@ impl Editor {
                 ui.label(RichText::new(name).size(20.0).color(Color32::WHITE));
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(format!("{count} asset(s) В· {entries} entries"))
+                    RichText::new(format!("{count} asset(s) Р’В· {entries} entries"))
                         .color(Color32::from_rgb(140, 155, 170)),
                 );
                 ui.add_space(20.0);
@@ -4515,6 +6471,31 @@ impl Editor {
         });
 
         ui.checkbox(&mut self.graphics_vsync, "Vertical Sync (V-Sync)");
+        ui.label(
+            RichText::new(
+                "Off: frame rate is not capped by the monitor refresh rate; may cause screen tearing.",
+            )
+            .color(Color32::from_rgb(140, 140, 140)),
+        );
+        if !self.renderer_present_mode.is_empty() {
+            let fallback = !self.graphics_vsync
+                && (self.renderer_present_mode == "Fifo"
+                    || self.renderer_present_mode == "Mailbox");
+            let text = if fallback {
+                format!(
+                    "Present mode: {} (VSync OFF requested вЂ” no Immediate mode; see log)",
+                    self.renderer_present_mode
+                )
+            } else {
+                format!("Present mode: {}", self.renderer_present_mode)
+            };
+            let color = if fallback {
+                Color32::from_rgb(220, 180, 80)
+            } else {
+                Color32::from_rgb(140, 140, 140)
+            };
+            ui.label(RichText::new(text).color(color));
+        }
         ui.checkbox(&mut self.wireframe, "Wireframe Rendering Mode");
 
         ui.add_space(8.0);
@@ -4564,8 +6545,20 @@ impl Editor {
             self.orbit_distance = 8.0;
         }
     }
-    fn draw_content_browser(&mut self, ui: &mut egui::Ui, world: &mut World) {
-        crate::content_browser::draw_content_browser(self, ui, world);
+    fn draw_content_browser(
+        &mut self,
+        ui: &mut egui::Ui,
+        world: &mut World,
+        asset_database: &mut crate::asset_database::AssetDatabase,
+        asset_context_load_failed: bool,
+    ) {
+        crate::content_browser::draw_content_browser(
+            self,
+            ui,
+            world,
+            asset_database,
+            asset_context_load_failed,
+        );
     }
 
     pub fn navigate_content(&mut self, path: PathBuf) {
@@ -4596,12 +6589,15 @@ impl Editor {
         let is_model = ext == "gltf" || ext == "glb" || ext == "obj";
 
         if is_model && ui.button(format!("{} Add to Scene", Icons::ADD)).clicked() {
+            // Instantiation imports into the registry first (in the
+            // `draw_ui` drain) and then builds from the registered
+            // root вЂ” no separate reimport queue is needed here.
             self.pending_instantiate_model = Some(path.to_path_buf());
             ui.close();
         }
 
         if !path.is_dir() && ui.button(format!("{} Reimport", Icons::REFRESH)).clicked() {
-            self.pending_reimport_asset = Some(path.to_path_buf());
+            self.pending_reimport_asset = Some(self.project_paths.project_relative(path));
             ui.close();
         }
 
@@ -4632,7 +6628,7 @@ impl Editor {
             ui.close();
         }
         if ui
-            .button(format!("{} Import File…", Icons::IMPORT))
+            .button(format!("{} Import FileвЂ¦", Icons::IMPORT))
             .clicked()
         {
             let target = if path.is_dir() {
@@ -4640,7 +6636,7 @@ impl Editor {
             } else {
                 path.parent().unwrap_or(path).to_path_buf()
             };
-            self.import_dummy_resource(&target);
+            self.import_model_from_disk(&target);
             ui.close();
         }
         if ui.button("Show in Explorer").clicked() {
@@ -4685,7 +6681,16 @@ impl Editor {
     }
 
     /// Commit the in-progress rename (or cancel when `None` name is empty).
-    pub fn commit_rename(&mut self, apply: bool) {
+    /// After a successful filesystem rename, imported-source
+    /// registrations pointing at the old path are repointed and the
+    /// database is saved through the gated save.
+    pub fn commit_rename(
+        &mut self,
+        apply: bool,
+        world: &mut World,
+        asset_database: &mut crate::asset_database::AssetDatabase,
+        asset_context_load_failed: bool,
+    ) {
         let Some((path, new_name)) = self.renaming.take() else {
             return;
         };
@@ -4716,20 +6721,142 @@ impl Editor {
             ));
             return;
         }
+        let live_rewrites = collect_live_scene_ref_rewrites(
+            world,
+            &asset_database.registry,
+            &path,
+            &self.project_paths.project_root,
+        );
+        let mut staged_registry = asset_database.registry.clone_for_resolution();
+        let staged_count = match rename_imported_source_in_project(
+            &mut staged_registry,
+            &path,
+            &target,
+            &self.project_paths,
+        ) {
+            Ok(count) => count,
+            Err(error) => {
+                self.log.push((
+                    "ERROR".into(),
+                    format!("Rename preflight failed; no changes made: {error}"),
+                ));
+                return;
+            }
+        };
+        let staged_replacements = if staged_count == 0 {
+            Vec::new()
+        } else {
+            match preflight_live_scene_ref_rewrites(
+                &staged_registry,
+                &self.project_paths,
+                &live_rewrites,
+            ) {
+                Ok(replacements) => replacements,
+                Err(error) => {
+                    self.log.push((
+                        "ERROR".into(),
+                        format!("Rename preflight failed; no changes made: {error}"),
+                    ));
+                    return;
+                }
+            }
+        };
         if let Err(e) = fs::rename(&path, &target) {
             self.log
                 .push(("ERROR".into(), format!("Rename failed: {e}")));
         } else {
-            if self.content_selected.as_ref() == Some(&path) {
-                self.content_selected = Some(target.clone());
+            match rename_imported_source_in_project(
+                &mut asset_database.registry,
+                &path,
+                &target,
+                &self.project_paths,
+            ) {
+                Ok(0) => {}
+                Ok(count) => {
+                    if let Err(error) = apply_live_scene_ref_rewrites(world, &staged_replacements) {
+                        let rollback = rollback_rename_transaction(
+                            world,
+                            asset_database,
+                            &path,
+                            &target,
+                            &staged_replacements,
+                            asset_context_load_failed,
+                            &self.project_paths,
+                        );
+                        if let Err(rollback_error) = rollback {
+                            self.log.push((
+                                "ERROR".into(),
+                                format!(
+                                    "Rename rollback was incomplete; manual recovery is required: {rollback_error}"
+                                ),
+                            ));
+                        }
+                        self.log.push((
+                            "ERROR".into(),
+                            format!(
+                                "Scene references were not rewritten; rename rolled back: {error}"
+                            ),
+                        ));
+                        return;
+                    }
+                    let saved = save_asset_database(
+                        asset_database,
+                        asset_context_load_failed,
+                        &self.project_paths,
+                    );
+                    if !saved {
+                        let rollback = rollback_rename_transaction(
+                            world,
+                            asset_database,
+                            &path,
+                            &target,
+                            &staged_replacements,
+                            asset_context_load_failed,
+                            &self.project_paths,
+                        );
+                        if let Err(rollback_error) = rollback {
+                            self.log.push((
+                                "ERROR".into(),
+                                format!(
+                                    "Rename rollback was incomplete; manual recovery is required: {rollback_error}"
+                                ),
+                            ));
+                        }
+                        self.log.push((
+                            "WARN".into(),
+                            "Asset database save failed; compensating rename rollback attempted"
+                                .into(),
+                        ));
+                        return;
+                    }
+                    if self.content_selected.as_ref() == Some(&path) {
+                        self.content_selected = Some(target.clone());
+                    }
+                    if !staged_replacements.is_empty() {
+                        self.mark_dirty();
+                    }
+                    self.log.push((
+                        "INFO".into(),
+                        format!(
+                            "Updated {count} imported asset source(s) to '{}'",
+                            target.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    let rollback = fs::rename(&target, &path);
+                    if rollback.is_err() {
+                        self.log.push((
+                            "ERROR".into(),
+                            "Registry update failed and filesystem rollback was incomplete; manual recovery is required".into(),
+                        ));
+                    }
+                    self.log.push((
+                        "ERROR".into(),
+                        format!("Failed to update imported sources after rename; rolled back: {e}"),
+                    ));
+                }
             }
-            self.log.push((
-                "INFO".into(),
-                format!(
-                    "Renamed '{}'",
-                    target.file_name().unwrap_or_default().to_string_lossy()
-                ),
-            ));
         }
     }
     pub fn duplicate_content(&mut self, path: &Path) {
@@ -4750,15 +6877,83 @@ impl Editor {
                 .push(("ERROR".into(), format!("Duplicate failed: {e}")));
         }
     }
-    pub fn delete_content(&mut self, path: &Path) {
+    pub fn delete_content(
+        &mut self,
+        path: &Path,
+        asset_database: &mut crate::asset_database::AssetDatabase,
+        asset_context_load_failed: bool,
+    ) {
         let result = if path.is_dir() {
             fs::remove_dir_all(path)
         } else {
             fs::remove_file(path)
         };
-        if let Err(e) = result {
-            self.log
-                .push(("ERROR".into(), format!("Delete failed: {e}")));
+        match result {
+            Err(e) => {
+                self.log
+                    .push(("ERROR".into(), format!("Delete failed: {e}")));
+            }
+            Ok(()) => {
+                // Drop imported-source registrations for the deleted
+                // file; live scene refs to it are left in place and
+                // simply become unresolved.
+                match crate::asset_storage::AssetStorage::new(self.project_paths.storage_config()) {
+                    Ok(mut storage) => {
+                        let removed = match delete_imported_source(
+                            &mut asset_database.registry,
+                            &mut storage,
+                            path,
+                        ) {
+                            Ok(count) => count,
+                            Err(e) => {
+                                self.log.push((
+                                    "ERROR".into(),
+                                    format!(
+                                        "Failed to remove imported-source registrations for '{}': {e}",
+                                        path.display()
+                                    ),
+                                ));
+                                0
+                            }
+                        };
+                        if removed > 0 {
+                            let saved = save_asset_database(
+                                asset_database,
+                                asset_context_load_failed,
+                                &self.project_paths,
+                            );
+                            if !saved {
+                                self.log.push((
+                                    "WARN".into(),
+                                    "Asset database NOT saved (load failed or IO error)".into(),
+                                ));
+                            }
+                            self.log.push((
+                                "WARN".into(),
+                                format!(
+                                    "Deleted imported source '{}': scene refs to {} will be unresolved ({removed} asset(s) removed){}",
+                                    path.display(),
+                                    path.display(),
+                                    if saved {
+                                        ""
+                                    } else {
+                                        " (registry changes NOT persisted)"
+                                    }
+                                ),
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        self.log.push((
+                            "WARN".into(),
+                            format!(
+                                "Deleted '{}' but could not open asset storage to clean imported payloads: {error}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
         }
         if self.content_selected.as_deref() == Some(path) {
             self.content_selected = None;
@@ -4851,10 +7046,10 @@ impl Editor {
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Search actorsвЂ¦")
+                    .hint_text("Search actorsРІР‚В¦")
                     .desired_width(f32::INFINITY),
             );
-            if !self.filter.is_empty() && ui.small_button("Г—").clicked() {
+            if !self.filter.is_empty() && ui.small_button("Р“вЂ”").clicked() {
                 self.filter.clear();
             }
         });
@@ -5078,7 +7273,12 @@ impl Editor {
         }
     }
 
-    fn draw_details(&mut self, ui: &mut egui::Ui, world: &mut World) {
+    fn draw_details(
+        &mut self,
+        ui: &mut egui::Ui,
+        world: &mut World,
+        registry: &crate::asset_database::AssetRegistry,
+    ) {
         ui.heading("DETAILS");
         ui.separator();
 
@@ -5279,7 +7479,7 @@ impl Editor {
                                 .add(
                                     egui::DragValue::new(&mut rx)
                                         .prefix("X ")
-                                        .suffix("°")
+                                        .suffix("В°")
                                         .speed(0.5),
                                 )
                                 .changed();
@@ -5287,7 +7487,7 @@ impl Editor {
                                 .add(
                                     egui::DragValue::new(&mut ry)
                                         .prefix("Y ")
-                                        .suffix("°")
+                                        .suffix("В°")
                                         .speed(0.5),
                                 )
                                 .changed();
@@ -5295,7 +7495,7 @@ impl Editor {
                                 .add(
                                     egui::DragValue::new(&mut rz)
                                         .prefix("Z ")
-                                        .suffix("°")
+                                        .suffix("В°")
                                         .speed(0.5),
                                 )
                                 .changed();
@@ -5508,6 +7708,165 @@ impl Editor {
                 });
             });
 
+            // --- Mesh / Material inspector (RE-005 Phase 4) ---
+            {
+                let mesh_filter = world
+                    .get::<crate::core::components::MeshFilter>(entity)
+                    .cloned();
+                let mesh_renderer = world
+                    .get::<crate::core::components::MeshRenderer>(entity)
+                    .cloned();
+                if mesh_filter.is_some() || mesh_renderer.is_some() {
+                    let mesh_ref = mesh_filter
+                        .as_ref()
+                        .map(|f| f.mesh_path.clone())
+                        .unwrap_or_default();
+                    let material_ref = mesh_renderer
+                        .as_ref()
+                        .map(|r| r.material_path.clone())
+                        .unwrap_or_default();
+                    let status = build_inspector_status_in_project(
+                        registry,
+                        &mesh_ref,
+                        &material_ref,
+                        &self.project_paths,
+                    );
+                    let mut chosen_material: Option<String> = None;
+                    ui.collapsing("Mesh & Material", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Mesh:");
+                            ui.label(if mesh_filter.is_some() {
+                                mesh_ref.clone()
+                            } else {
+                                "\u{2014}".to_string()
+                            });
+                            ui.label(status.mesh.label());
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Material:");
+                            ui.label(if mesh_renderer.is_some() {
+                                if material_ref.is_empty() {
+                                    "(mesh material)".to_string()
+                                } else {
+                                    material_ref.clone()
+                                }
+                            } else {
+                                "\u{2014} (no MeshRenderer)".to_string()
+                            });
+                            ui.label(status.material.label());
+                        });
+                        if let Some(info) = &status.material_info {
+                            ui.label(format!("Material: {} ({})", info.name, info.material_ref));
+                            ui.label(format!("Alpha mode: {:?}", info.alpha_mode));
+                            ui.label(format!(
+                                "Double-sided: {}",
+                                if info.double_sided { "yes" } else { "no" }
+                            ));
+                            if matches!(info.alpha_mode, crate::gltf_importer::AlphaMode::Mask) {
+                                ui.label(format!("Alpha cutoff: {}", info.alpha_cutoff));
+                            }
+                            ui.label(format!(
+                                "Base color: {:?}  metallic: {:.3}  roughness: {:.3}",
+                                info.base_color_factor, info.metallic, info.roughness
+                            ));
+                            ui.label(format!("Emissive: {:?}", info.emissive_factor));
+                            for (label, tex) in [
+                                "Base color",
+                                "Metallic-roughness",
+                                "Normal",
+                                "Occlusion",
+                                "Emissive",
+                            ]
+                            .iter()
+                            .zip(info.textures.iter())
+                            {
+                                ui.label(format!(
+                                    "{label} texture: {}",
+                                    tex.as_deref().unwrap_or("\u{2014}")
+                                ));
+                            }
+                            if info.blend_warning {
+                                ui.label(
+                                    RichText::new(
+                                        "Blend: no transparent sorting; casts solid shadow",
+                                    )
+                                    .color(Color32::from_rgb(255, 200, 70)),
+                                );
+                            }
+                        }
+                        if let Some(renderer_comp) = &mesh_renderer {
+                            ui.label(format!(
+                                "Cast shadows: {} \u{00b7} Receive shadows: {}",
+                                if renderer_comp.cast_shadows {
+                                    "yes"
+                                } else {
+                                    "no"
+                                },
+                                if renderer_comp.receive_shadows {
+                                    "yes"
+                                } else {
+                                    "no"
+                                }
+                            ));
+                            egui::ComboBox::from_id_salt("inspector_material")
+                                .selected_text(if material_ref.is_empty() {
+                                    "(mesh material)".to_string()
+                                } else {
+                                    material_ref.clone()
+                                })
+                                .show_ui(ui, |ui| {
+                                    for (label, reference) in
+                                        crate::commands::list_assignable_materials_in_project(
+                                            registry,
+                                            &self.project_paths,
+                                        )
+                                    {
+                                        if ui.selectable_label(false, label).clicked() {
+                                            chosen_material = Some(reference);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            let reset_target = status
+                                .imported_material_ref
+                                .clone()
+                                .filter(|reference| reference != &material_ref);
+                            if ui
+                                .add_enabled(
+                                    reset_target.is_some(),
+                                    egui::Button::new("Reset to imported material"),
+                                )
+                                .clicked()
+                            {
+                                if let Some(target) = reset_target {
+                                    chosen_material = Some(target);
+                                }
+                            }
+                        } else if mesh_filter.is_some() {
+                            if ui.button("Add MeshRenderer").clicked() {
+                                use crate::commands::{AddComponentCommand, AddableComponent};
+                                let cmd = AddComponentCommand::new(
+                                    entity,
+                                    AddableComponent::MeshRenderer(
+                                        crate::core::components::MeshRenderer::default(),
+                                    ),
+                                );
+                                self.history.push(Box::new(cmd), world);
+                                self.mark_dirty();
+                            }
+                        }
+                    });
+                    if let Some(reference) = chosen_material {
+                        if let Some(cmd) = crate::commands::SetMeshRendererMaterialCommand::new(
+                            world, entity, reference,
+                        ) {
+                            self.history.push(Box::new(cmd), world);
+                            self.mark_dirty();
+                        }
+                    }
+                }
+            }
+
             ui.separator();
             if ui.button("Delete Actor").clicked() {
                 self.prompt_delete_selected(world);
@@ -5582,11 +7941,15 @@ impl Editor {
     pub fn prompt_delete_resource(&mut self, path: PathBuf) {
         self.confirm_dialog = Some(ConfirmDialog::delete_content(path));
     }
-    pub fn prompt_reload_scene(&mut self, world: &mut World) {
+    pub fn prompt_reload_scene(
+        &mut self,
+        world: &mut World,
+        registry: &crate::asset_database::AssetRegistry,
+    ) {
         if self.dirty {
             self.confirm_dialog = Some(ConfirmDialog::unsaved_changes(PendingAction::LoadScene));
         } else {
-            self.load_scene(world);
+            self.load_scene(world, registry);
         }
     }
     pub fn new_scene(&mut self, world: &mut World) {
@@ -5614,60 +7977,51 @@ impl Editor {
         // Clear undo/redo history on new scene
         self.history.clear();
     }
-    pub fn import_dummy_resource(&mut self, target_dir: &Path) {
-        // Pick a real file from disk and copy it into the content folder.
-        if let Some(file) = rfd::FileDialog::new().pick_file() {
-            let file_name = file
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "imported_asset".into());
-            let dest = target_dir.join(&file_name);
-            match std::fs::copy(&file, &dest) {
-                Ok(_) => {
-                    self.content_selected = Some(dest.clone());
-                    // Register into asset database
-                    let ext = dest
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    let asset_type = match ext.as_str() {
-                        "gltf" | "glb" | "obj" => crate::asset_database::AssetType::Mesh,
-                        "png" | "jpg" | "jpeg" => crate::asset_database::AssetType::Texture,
-                        "mat" | "ron" => crate::asset_database::AssetType::Material,
-                        _ => crate::asset_database::AssetType::Other,
-                    };
-                    let asset_id = crate::asset_database::AssetId::new();
-                    let mut metadata = crate::asset_database::AssetMetadata::new(
-                        asset_id,
-                        file_name.clone(),
-                        asset_type,
-                        dest.clone(),
-                        crate::asset_importer::ImportPipeline::generate_internal_path(
-                            asset_id, asset_type,
-                        ),
-                    );
-                    metadata.load_state = crate::asset_database::AssetLoadState::Loaded;
-                    self.asset_database.registry.register(metadata, None);
-                    let _ = self
-                        .asset_database
-                        .save_to_file(&PathBuf::from("assets/asset_database.ron"));
-
-                    self.status = format!("Imported '{file_name}'");
-                    self.log.push((
-                        "INFO".into(),
-                        format!("Imported resource: {file_name} -> {}", target_dir.display()),
-                    ));
-                    self.notifications.success(
-                        "Resource Imported",
-                        format!("Copied and registered '{file_name}' into asset database"),
-                    );
-                }
-                Err(e) => {
-                    self.status = format!("Import failed: {e}");
-                    self.log.push(("ERROR".into(), self.status.clone()));
-                    self.notifications.error("Import Failed", format!("{e}"));
-                }
+    /// Real import: pick a file from disk, reject unsupported formats
+    /// without copying or registering anything, copy supported
+    /// glTF/GLB files (plus glTF binary/image dependencies) into
+    /// `target_dir`, and queue the destination for the reimport drain
+    /// at the head of `Editor::draw` (which registers the model root
+    /// and sub-assets through the production pipeline).
+    pub fn import_model_from_disk(&mut self, target_dir: &Path) {
+        let Some(file) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        if import_support(&ext) == ImportSupport::Unsupported {
+            let message =
+                format!("unsupported import format '.{ext}': only glTF/GLB models can be imported");
+            self.status = message.clone();
+            self.log.push(("ERROR".into(), message.clone()));
+            self.notifications.error("Import Failed", message);
+            return;
+        }
+        match copy_import_closure(&file, target_dir) {
+            Ok(dest) => {
+                self.content_selected = Some(dest.clone());
+                self.pending_reimport_asset = Some(dest.clone());
+                let file_name = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "imported_asset".to_string());
+                self.status = format!("Importing '{file_name}'");
+                self.log.push((
+                    "INFO".into(),
+                    format!(
+                        "Imported resource: {} -> {} (queued for import)",
+                        file.display(),
+                        target_dir.display()
+                    ),
+                ));
+            }
+            Err(e) => {
+                self.status = format!("Import failed: {e}");
+                self.log.push(("ERROR".into(), self.status.clone()));
+                self.notifications.error("Import Failed", format!("{e}"));
             }
         }
     }
@@ -5756,8 +8110,33 @@ impl Editor {
         (scene, entity_ids)
     }
 
-    fn save_scene(&mut self, world: &mut World) {
-        let (scene, entity_ids) = Self::serialize_live_scene(world);
+    fn save_scene(
+        &mut self,
+        world: &mut World,
+        registry: &crate::asset_database::AssetRegistry,
+    ) -> bool {
+        let (mut scene, entity_ids) = Self::serialize_live_scene(world);
+        // Canonicalize resolvable refs (only to the same asset id)
+        // and surface everything else as diagnostics; unresolved
+        // refs are written back verbatim.
+        for diagnostic in
+            canonicalize_scene_refs_in_project(&mut scene, registry, &self.project_paths)
+        {
+            self.log.push((
+                "WARN".into(),
+                format!(
+                    "Scene ref diagnostic on '{}' ({}): {:?} -> {}",
+                    diagnostic.entity_name, diagnostic.slot, diagnostic.raw_ref, diagnostic.status
+                ),
+            ));
+            tracing::warn!(
+                entity = %diagnostic.entity_name,
+                slot = diagnostic.slot,
+                raw_ref = %diagnostic.raw_ref,
+                status = %diagnostic.status,
+                "scene ref not canonicalized on save"
+            );
+        }
         if let Some(parent) = self.scene_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -5791,16 +8170,18 @@ impl Editor {
                     .unwrap_or_else(|| self.scene_path.to_string_lossy().into_owned());
                 self.manager_scene_key = Some(key.clone());
                 self.pending_scene_sync = Some((key, scene, entity_ids));
+                true
             }
             Err(e) => {
                 self.status = format!("Save failed: {e}");
                 self.log.push(("ERROR".into(), self.status.clone()));
                 self.notifications.error("Save Failed", format!("{e}"));
+                false
             }
         }
     }
-    fn load_scene(&mut self, world: &mut World) {
-        self.load_scene_from_path(world, &self.scene_path.clone());
+    fn load_scene(&mut self, world: &mut World, registry: &crate::asset_database::AssetRegistry) {
+        self.load_scene_from_path(world, &self.scene_path.clone(), registry);
     }
     fn save_layout(&self) {
         let state = LayoutSettings {
@@ -5810,6 +8191,7 @@ impl Editor {
                 .render_overrides()
                 .shadow_quality
                 .map(|quality| shadow_quality_label(quality).to_string()),
+            graphics_vsync: self.graphics_vsync,
             workspace_preset: self.current_workspace,
             dock_state: self.dock_state.clone(),
             show_viewport: true,
@@ -5829,7 +8211,9 @@ impl Editor {
             log_height: 145.0,
         };
         if let Ok(s) = ron::to_string(&state) {
-            let _ = std::fs::write("editor-layout.ron", s);
+            if let Err(error) = std::fs::write(&self.project_paths.editor_layout_path, s) {
+                tracing::warn!(?error, "failed to save editor layout");
+            }
         }
     }
     /// True when the Performance Monitor panel was drawn on the last UI pass.
@@ -5934,7 +8318,7 @@ impl Editor {
         let fps_values = perf.windowed_fps(window_secs);
         let ft_values = perf.windowed_frame_time(window_secs);
 
-        // ── Top panel: headline metrics (includes Memory + Entity count). ──
+        // в”Ђв”Ђ Top panel: headline metrics (includes Memory + Entity count). в”Ђв”Ђ
         Self::draw_perf_metrics_row(ui, perf);
 
         ui.add_space(8.0);
@@ -5969,7 +8353,7 @@ impl Editor {
             return;
         }
 
-        // ── Center: the two live graphs. Frame Time gets more space. ──────
+        // в”Ђв”Ђ Center: the two live graphs. Frame Time gets more space. в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
         if editor.perf_show_fps_graph {
             let mut fps_config =
                 PerfGraphConfig::new("fps", "fps").with_target(perf.target_fps, "target fps");
@@ -6050,7 +8434,7 @@ impl Editor {
         ui.separator();
         ui.add_space(2.0);
 
-        // ── Bottom panel: controls. ────────────────────────────────────────
+        // в”Ђв”Ђ Bottom panel: controls. в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
         Self::draw_perf_controls_row(ui, perf, editor);
     }
 
@@ -6343,7 +8727,7 @@ impl Editor {
                     });
                 if gpu.shadow_ms.is_none() {
                     // The reason is frame-aligned metadata captured
-                    // with this snapshot's GPU result — never the
+                    // with this snapshot's GPU result вЂ” never the
                     // renderer's current shadow state, which may
                     // already belong to a later frame.
                     let text = match gpu.shadow_not_measured {
@@ -6374,7 +8758,7 @@ impl Editor {
             if ui.button("Latest").clicked() {
                 perf.selected_snapshot_index = None;
             }
-            if snap.index > 0 && ui.button("◀ Older").clicked() {
+            if snap.index > 0 && ui.button("в—Ђ Older").clicked() {
                 let prev = perf
                     .snapshots()
                     .iter()
@@ -6386,7 +8770,7 @@ impl Editor {
                 }
             }
             let has_newer = perf.snapshots().iter().any(|s| s.index > snap.index);
-            if has_newer && ui.button("Newer ▶").clicked() {
+            if has_newer && ui.button("Newer в–¶").clicked() {
                 let next = perf
                     .snapshots()
                     .iter()
@@ -6398,7 +8782,7 @@ impl Editor {
             }
         });
         ui.label(format!(
-            "{} · {:.2} ms · CPU {:.2} ms · GPU S{} V{} F{} P{}",
+            "{} В· {:.2} ms В· CPU {:.2} ms В· GPU S{} V{} F{} P{}",
             snap.mode.label(),
             snap.frame_time_ms,
             snap.cpu_frame_time_ms,
@@ -6686,10 +9070,10 @@ impl Editor {
             });
     }
 
-    /// Format an optional GPU pass duration: `—` for a missing
+    /// Format an optional GPU pass duration: `вЂ”` for a missing
     /// measurement (never a fabricated zero), else milliseconds.
     fn format_gpu_ms(value: Option<f64>) -> String {
-        value.map_or("—".to_string(), |v| format!("{v:.3} ms"))
+        value.map_or("вЂ”".to_string(), |v| format!("{v:.3} ms"))
     }
 
     fn format_bytes(bytes: u64) -> String {
@@ -6824,7 +9208,7 @@ impl Editor {
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("▼ Current")
+                            RichText::new("в–ј Current")
                                 .size(10.0)
                                 .color(Color32::from_rgb(100, 200, 100))
                                 .strong(),
@@ -6887,6 +9271,10 @@ pub struct EditorTabViewer<'a> {
     pub viewport_state: Option<ViewportTextureState>,
     /// Shared renderer access for viewport picking (mesh bounds lookup).
     pub renderer: &'a crate::renderer::Renderer,
+    /// Project asset database (owned by the app, threaded through
+    /// `Editor::draw`) for registry-aware panels.
+    pub asset_database: &'a mut crate::asset_database::AssetDatabase,
+    pub asset_context_load_failed: bool,
 }
 
 impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
@@ -6914,8 +9302,16 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
                     .draw_viewport(ui, self.world, self.viewport_state, self.renderer)
             }
             EditorTab::WorldOutliner => self.editor.draw_world_outliner(ui, self.world),
-            EditorTab::Details => self.editor.draw_details(ui, self.world),
-            EditorTab::ContentBrowser => self.editor.draw_content_browser(ui, self.world),
+            EditorTab::Details => {
+                self.editor
+                    .draw_details(ui, self.world, &self.asset_database.registry)
+            }
+            EditorTab::ContentBrowser => self.editor.draw_content_browser(
+                ui,
+                self.world,
+                self.asset_database,
+                self.asset_context_load_failed,
+            ),
             EditorTab::AssetPreview => self.editor.draw_asset_preview(ui),
             EditorTab::AssetDetails => self.editor.draw_asset_details(ui),
             EditorTab::OutputLog => self.editor.draw_output_log(ui),
@@ -7088,6 +9484,25 @@ mod tests {
         );
         assert_eq!(restored.graphics_msaa, Some(1));
         assert_eq!(restored.graphics_shadows, Some("Ultra".into()));
+    }
+
+    #[test]
+    fn layout_round_trip_restores_vsync_preference() {
+        let saved = LayoutSettings {
+            graphics_vsync: false,
+            ..LayoutSettings::default()
+        };
+        let encoded = ron::to_string(&saved).expect("layout settings serialize");
+        let restored: LayoutSettings =
+            ron::from_str(&encoded).expect("layout settings deserialize");
+        assert!(!restored.graphics_vsync);
+    }
+
+    #[test]
+    fn old_layout_without_vsync_field_defaults_to_enabled() {
+        let legacy = r#"(workspace_preset:LevelEditing,dock_state:None,show_outliner:true,show_details:true,show_content:true,show_log:true,grid:true,wireframe:false,show_gizmos:true,show_collision:false,active_tool:0,view_mode:Perspective,content_width:220.0,outliner_width:245.0,details_width:285.0,log_height:145.0)"#;
+        let restored: LayoutSettings = ron::from_str(legacy).expect("old layout still loads");
+        assert!(restored.graphics_vsync);
     }
 
     #[test]
@@ -7642,6 +10057,21 @@ mod tests {
     }
 
     #[test]
+    fn import_support_and_gated_save() {
+        assert_eq!(import_support("gltf"), ImportSupport::Supported);
+        assert_eq!(import_support("GLB"), ImportSupport::Supported);
+        assert_eq!(import_support(".glb"), ImportSupport::Supported);
+        assert_eq!(import_support("obj"), ImportSupport::Unsupported);
+        assert_eq!(import_support(""), ImportSupport::Unsupported);
+        // A failed initial load blocks saving outright (no clobber).
+        let db = crate::asset_database::AssetDatabase::default();
+        let paths =
+            crate::project_paths::ProjectPaths::from_root(&std::env::current_dir().unwrap())
+                .unwrap();
+        assert!(!save_asset_database(&db, true, &paths));
+    }
+
+    #[test]
     fn selection_is_empty_checks_both_stores() {
         let mut world = World::new();
         let one = world.spawn((Transform::default(),)).id();
@@ -7652,5 +10082,1782 @@ mod tests {
         with_one.insert(one);
         assert!(!selection_is_empty(None, &with_one));
         assert!(!selection_is_empty(Some(one), &with_one));
+    }
+
+    // --- RE-005 Phase 4: import seams / inspector / scene refs
+    // (Agent F) ----------------------------------------------------
+
+    use crate::asset_database::{
+        AssetId, AssetMetadata, AssetRegistry, AssetType, CanonicalAssetRef, RootMatch,
+        derive_sub_asset_id, match_model_roots, normalize_source_path,
+    };
+
+    fn p4_import_two_mesh(temp: &std::path::Path) -> (AssetRegistry, AssetId, std::path::PathBuf) {
+        let path = crate::test_support::write_two_mesh_gltf(temp);
+        let (registry, result) = crate::test_support::import_via_editor(temp, &path);
+        (registry, result.asset_id, path)
+    }
+
+    #[test]
+    fn import_model_file_two_mesh_gltf_end_to_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_gltf(temp.path());
+        let mut registry = AssetRegistry::new();
+        let result = import_model_file(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+        )
+        .expect("external gltf must import via editor seam");
+        let root = result.asset_id;
+        assert_eq!(result.asset_type, AssetType::Model);
+        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        let _ = result.diagnostics.len(); // surfaced diagnostics (count >= 0)
+        assert_eq!(
+            registry.get(root).map(|m| m.asset_type),
+            Some(AssetType::Model)
+        );
+        for id in [
+            derive_sub_asset_id(root, "mesh", 0, Some(0)),
+            derive_sub_asset_id(root, "mesh", 0, Some(1)),
+            derive_sub_asset_id(root, "mesh", 1, Some(0)),
+            derive_sub_asset_id(root, "material", 0, None),
+            derive_sub_asset_id(root, "material", 1, None),
+            derive_sub_asset_id(root, "material", 2, None),
+            derive_sub_asset_id(root, "texture", 0, None),
+            derive_sub_asset_id(root, "node", 0, None),
+            derive_sub_asset_id(root, "node", 1, None),
+            derive_sub_asset_id(root, "node", 2, None),
+            derive_sub_asset_id(root, "scene", 0, None),
+        ] {
+            assert!(
+                registry.contains(id),
+                "derived sub-asset {id} must register"
+            );
+        }
+
+        let len_after_first = registry.len();
+        let second = import_model_file(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+        )
+        .expect("reimport via editor seam must succeed");
+        assert_eq!(second.asset_id, root, "second import keeps the root id");
+        assert_eq!(
+            registry.len(),
+            len_after_first,
+            "reimport adds no duplicates"
+        );
+    }
+
+    #[test]
+    fn import_model_file_glb_end_to_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_glb(temp.path());
+        let mut registry = AssetRegistry::new();
+        let result = import_model_file(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+        )
+        .expect("glb must import");
+        let root = result.asset_id;
+        assert_eq!(
+            registry.get(root).map(|m| m.asset_type),
+            Some(AssetType::Model)
+        );
+        assert!(registry.contains(derive_sub_asset_id(root, "mesh", 0, Some(0))));
+        assert!(registry.contains(derive_sub_asset_id(root, "texture", 0, None)));
+    }
+
+    #[test]
+    fn import_model_file_data_uri_buffer_imports() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_data_uri_gltf(temp.path());
+        let mut registry = AssetRegistry::new();
+        let result = import_model_file(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+        )
+        .expect("data-uri gltf must import");
+        let root = result.asset_id;
+        assert!(registry.contains(derive_sub_asset_id(root, "mesh", 0, Some(0))));
+        assert!(registry.contains(derive_sub_asset_id(root, "material", 0, None)));
+    }
+
+    #[test]
+    fn import_model_file_corrupt_gltf_errors_and_registers_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("corrupt.gltf");
+        std::fs::write(&path, b"this is not a gltf document").unwrap();
+        let mut registry = AssetRegistry::new();
+        let result = import_model_file(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+        );
+        assert!(result.is_err(), "corrupt gltf must error");
+        assert!(registry.is_empty(), "failed import registers nothing");
+    }
+
+    #[test]
+    fn import_model_file_obj_errors_and_registers_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("car.obj");
+        std::fs::write(&path, "v 0.0 0.0 0.0\n").unwrap();
+        let mut registry = AssetRegistry::new();
+        let result = import_model_file(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+        );
+        assert!(result.is_err(), ".obj has no importer and must error");
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn copy_import_closure_copies_external_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let source = crate::test_support::write_two_mesh_gltf(&src_dir);
+
+        let dest = copy_import_closure(&source, &dest_dir).expect("closure copy must succeed");
+        assert_eq!(dest, dest_dir.join("hierarchy.gltf"));
+        assert!(dest.is_file());
+        assert_eq!(
+            std::fs::read(dest_dir.join("data.bin")).unwrap(),
+            std::fs::read(src_dir.join("data.bin")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(dest_dir.join("tex.png")).unwrap(),
+            std::fs::read(src_dir.join("tex.png")).unwrap()
+        );
+    }
+
+    #[test]
+    fn copy_import_closure_data_uri_copies_only_gltf() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let source = crate::test_support::write_two_mesh_data_uri_gltf(&src_dir);
+
+        let dest = copy_import_closure(&source, &dest_dir).expect("copy must succeed");
+        assert_eq!(dest, dest_dir.join("datauri.gltf"));
+        let names: Vec<String> = std::fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["datauri.gltf"],
+            "data-uri fixture has no external deps"
+        );
+    }
+
+    #[test]
+    fn rename_imported_source_updates_registry_and_resolves_new_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut registry, root, old_path) = p4_import_two_mesh(temp.path());
+        let old_source = registry.get(root).expect("root meta").source_path.clone();
+        let affected: Vec<AssetId> = registry
+            .iter()
+            .filter(|(_, m)| m.source_path == old_source)
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(!affected.is_empty());
+
+        let new_path = temp.path().join("renamed.gltf");
+        std::fs::rename(&old_path, &new_path).unwrap();
+        let count = rename_imported_source(&mut registry, &old_source, &new_path)
+            .expect("rename must succeed");
+        assert_eq!(count, affected.len());
+        assert!(count > 0);
+        for id in &affected {
+            assert_eq!(
+                registry.get(*id).map(|m| m.source_path.clone()),
+                Some(new_path.clone()),
+                "asset {id} must point at the new source"
+            );
+        }
+        assert_eq!(
+            match_model_roots(&registry, &new_path),
+            RootMatch::Unique(root)
+        );
+        assert_eq!(
+            match_model_roots(&registry, &old_source),
+            RootMatch::None,
+            "old source must no longer resolve to a root"
+        );
+    }
+
+    #[test]
+    fn rename_transaction_rolls_back_after_injected_database_save_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let (registry, root, old_path) = p4_import_two_mesh(temp.path());
+        let paths = crate::project_paths::ProjectPaths::from_root(temp.path()).unwrap();
+        let old_ref = old_path.to_string_lossy().into_owned();
+        let new_path = temp.path().join("renamed.gltf");
+        std::fs::rename(&old_path, &new_path).unwrap();
+
+        let mut database = crate::asset_database::AssetDatabase::new();
+        database.registry = registry;
+        let mut world = World::new();
+        let entity = world
+            .spawn(crate::core::components::MeshFilter {
+                mesh_path: old_ref.clone(),
+            })
+            .id();
+        let rewrite = LiveSceneRefRewrite {
+            entity,
+            mesh: true,
+            asset_id: root,
+            old_reference: old_ref.clone(),
+        };
+        let staged = vec![(rewrite, new_path.to_string_lossy().into_owned())];
+        rename_imported_source_in_project(&mut database.registry, &old_path, &new_path, &paths)
+            .expect("registry rename");
+        apply_live_scene_ref_rewrites(&mut world, &staged).expect("live rewrite");
+        fail_next_asset_database_save();
+        assert!(!save_asset_database(&database, false, &paths));
+
+        rollback_rename_transaction(
+            &mut world,
+            &mut database,
+            &old_path,
+            &new_path,
+            &staged,
+            false,
+            &paths,
+        )
+        .expect("compensating rollback must succeed");
+
+        assert!(old_path.is_file());
+        assert!(!new_path.exists());
+        assert_eq!(database.registry.get(root).unwrap().source_path, old_path);
+        assert_eq!(database.registry.get(root).unwrap().id, root);
+        assert_eq!(
+            world
+                .get::<crate::core::components::MeshFilter>(entity)
+                .unwrap()
+                .mesh_path,
+            old_ref
+        );
+    }
+
+    #[test]
+    fn rename_transaction_reports_injected_filesystem_rollback_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let (registry, root, old_path) = p4_import_two_mesh(temp.path());
+        let paths = crate::project_paths::ProjectPaths::from_root(temp.path()).unwrap();
+        let old_ref = old_path.to_string_lossy().into_owned();
+        let new_path = temp.path().join("renamed.gltf");
+        std::fs::rename(&old_path, &new_path).unwrap();
+        let mut database = crate::asset_database::AssetDatabase::new();
+        database.registry = registry;
+        let mut world = World::new();
+        let entity = world
+            .spawn(crate::core::components::MeshFilter {
+                mesh_path: old_ref.clone(),
+            })
+            .id();
+        let rewrite = LiveSceneRefRewrite {
+            entity,
+            mesh: true,
+            asset_id: root,
+            old_reference: old_ref.clone(),
+        };
+        let staged = vec![(rewrite, old_ref.clone())];
+        rename_imported_source_in_project(&mut database.registry, &old_path, &new_path, &paths)
+            .expect("registry rename");
+        apply_live_scene_ref_rewrites(&mut world, &staged).expect("live rewrite");
+        fail_next_rename_rollback();
+        let error = rollback_rename_transaction(
+            &mut world,
+            &mut database,
+            &old_path,
+            &new_path,
+            &staged,
+            false,
+            &paths,
+        )
+        .expect_err("injected rollback failure must be visible");
+        assert!(error.contains("injected filesystem rollback failure"));
+        assert!(new_path.exists());
+        assert!(!old_path.exists());
+        assert_eq!(
+            world
+                .get::<crate::core::components::MeshFilter>(entity)
+                .unwrap()
+                .mesh_path,
+            old_ref
+        );
+    }
+
+    #[test]
+    fn delete_imported_source_removes_registry_assets() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut registry, root, _path) = p4_import_two_mesh(temp.path());
+        let old_source = registry.get(root).expect("root meta").source_path.clone();
+        let affected: Vec<AssetId> = registry
+            .iter()
+            .filter(|(_, m)| m.source_path == old_source)
+            .map(|(id, _)| *id)
+            .collect();
+        let len_before = registry.len();
+
+        let mut storage = crate::test_support::temp_storage(temp.path());
+        let count = delete_imported_source(&mut registry, &mut storage, &old_source)
+            .expect("delete must succeed");
+        assert_eq!(count, affected.len());
+        assert_eq!(registry.len(), len_before - count);
+        for id in &affected {
+            assert!(!registry.contains(*id), "asset {id} must be removed");
+        }
+        assert_eq!(match_model_roots(&registry, &old_source), RootMatch::None);
+    }
+
+    // --- Inspector status ------------------------------------------
+
+    fn p4_register_asset(
+        registry: &mut AssetRegistry,
+        id: AssetId,
+        name: &str,
+        ty: AssetType,
+        source: &std::path::Path,
+        revision: u64,
+        data: Option<Box<dyn crate::assets::AssetData>>,
+    ) {
+        let mut meta = AssetMetadata::new(
+            id,
+            name.to_string(),
+            ty,
+            source.to_path_buf(),
+            std::path::PathBuf::from(format!("imported/{id}.bin")),
+        );
+        meta.revision = revision;
+        registry.register(meta, data);
+    }
+
+    fn p4_mesh_data(name: &str, material: Option<AssetId>) -> crate::gltf_importer::MeshData {
+        use crate::gltf_importer::{MeshBounds, MeshData, MeshVertex, PrimitiveType};
+        MeshData {
+            vertices: vec![MeshVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                tex_coords: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            }],
+            indices: vec![0, 1, 2],
+            primitive_type: PrimitiveType::Triangles,
+            bounds: MeshBounds {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 1.0, 0.0],
+            },
+            name: name.to_string(),
+            material,
+        }
+    }
+
+    fn p4_material_data(
+        name: &str,
+        alpha_mode: crate::gltf_importer::AlphaMode,
+        cutoff: f32,
+        double_sided: bool,
+        base_texture: Option<AssetId>,
+        normal_texture: Option<AssetId>,
+    ) -> crate::gltf_importer::MaterialData {
+        use crate::gltf_importer::{MaterialData, TextureRef};
+        MaterialData {
+            name: name.to_string(),
+            base_color_factor: [0.1, 0.2, 0.3, 0.4],
+            metallic_factor: 0.7,
+            roughness_factor: 0.3,
+            base_color_texture: base_texture.map(|texture_id| TextureRef {
+                texture_id,
+                tex_coord: 0,
+            }),
+            metallic_roughness_texture: None,
+            normal_texture: normal_texture.map(|texture_id| TextureRef {
+                texture_id,
+                tex_coord: 0,
+            }),
+            occlusion_texture: None,
+            emissive_texture: None,
+            emissive_factor: [0.1, 0.2, 0.3],
+            alpha_mode,
+            alpha_cutoff: cutoff,
+            double_sided,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+        }
+    }
+
+    struct P4InspectorFixture {
+        registry: AssetRegistry,
+        source: String,
+        root: AssetId,
+        mesh_id: AssetId,
+        mat_mask: AssetId,
+        mat_blend: AssetId,
+        pending_mesh: AssetId,
+        pending_mat: AssetId,
+    }
+
+    fn p4_inspector_fixture() -> P4InspectorFixture {
+        use crate::gltf_importer::{AlphaMode, TextureData, TextureFormat, TextureSemantic};
+        let source = "assets/models/inspector.glb";
+        let source_path = std::path::Path::new(source);
+        let root = AssetId::from_u64(900);
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_mask = derive_sub_asset_id(root, "material", 0, None);
+        let mat_blend = derive_sub_asset_id(root, "material", 1, None);
+        let pending_mesh = derive_sub_asset_id(root, "mesh", 1, Some(0));
+        let pending_mat = derive_sub_asset_id(root, "material", 2, None);
+        let tex_base = derive_sub_asset_id(root, "texture", 0, None);
+        let tex_normal = derive_sub_asset_id(root, "texture", 1, None);
+
+        let mut registry = AssetRegistry::new();
+        p4_register_asset(
+            &mut registry,
+            root,
+            "inspector",
+            AssetType::Model,
+            source_path,
+            1,
+            None,
+        );
+        let texture = |name: &str| {
+            Box::new(TextureData {
+                name: name.to_string(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8,
+                data: vec![255, 0, 0, 255],
+                is_srgb: true,
+                sampler: crate::gltf_importer::TextureSamplerSettings::default(),
+                semantic: Some(TextureSemantic::Color),
+            }) as Box<dyn crate::assets::AssetData>
+        };
+        p4_register_asset(
+            &mut registry,
+            tex_base,
+            "BaseTex",
+            AssetType::Texture,
+            source_path,
+            2,
+            Some(texture("BaseTex")),
+        );
+        p4_register_asset(
+            &mut registry,
+            tex_normal,
+            "NormalTex",
+            AssetType::Texture,
+            source_path,
+            2,
+            Some(texture("NormalTex")),
+        );
+        p4_register_asset(
+            &mut registry,
+            mat_mask,
+            "MaskMat",
+            AssetType::Material,
+            source_path,
+            5,
+            Some(Box::new(p4_material_data(
+                "MaskMat",
+                AlphaMode::Mask,
+                0.25,
+                true,
+                Some(tex_base),
+                Some(tex_normal),
+            ))),
+        );
+        p4_register_asset(
+            &mut registry,
+            mat_blend,
+            "BlendMat",
+            AssetType::Material,
+            source_path,
+            7,
+            Some(Box::new(p4_material_data(
+                "BlendMat",
+                AlphaMode::Blend,
+                0.5,
+                false,
+                None,
+                None,
+            ))),
+        );
+        p4_register_asset(
+            &mut registry,
+            mesh_id,
+            "InspectorMesh",
+            AssetType::Mesh,
+            source_path,
+            3,
+            Some(Box::new(p4_mesh_data("InspectorMesh", Some(mat_mask)))),
+        );
+        p4_register_asset(
+            &mut registry,
+            pending_mesh,
+            "PendingMesh",
+            AssetType::Mesh,
+            source_path,
+            4,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            pending_mat,
+            "PendingMat",
+            AssetType::Material,
+            source_path,
+            6,
+            None,
+        );
+        // Bare-name ambiguity candidates (metadata only is enough:
+        // Ambiguous is decided before payload checks).
+        p4_register_asset(
+            &mut registry,
+            AssetId::from_u64(9101),
+            "DupMesh",
+            AssetType::Mesh,
+            source_path,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            AssetId::from_u64(9102),
+            "DupMesh",
+            AssetType::Mesh,
+            source_path,
+            1,
+            None,
+        );
+        for dep in [
+            mesh_id,
+            mat_mask,
+            mat_blend,
+            pending_mesh,
+            pending_mat,
+            tex_base,
+            tex_normal,
+        ] {
+            registry.add_dependency(root, dep);
+        }
+        P4InspectorFixture {
+            registry,
+            source: source.to_string(),
+            root,
+            mesh_id,
+            mat_mask,
+            mat_blend,
+            pending_mesh,
+            pending_mat,
+        }
+    }
+
+    #[test]
+    fn inspector_status_resolved_mask_material() {
+        use crate::gltf_importer::AlphaMode;
+        let fx = p4_inspector_fixture();
+        let mesh_ref = CanonicalAssetRef::mesh_ref(&fx.source, 0, 0);
+        let mat_ref = CanonicalAssetRef::material_ref(&fx.source, 0);
+        let status = build_inspector_status(&fx.registry, &mesh_ref, &mat_ref);
+        assert_eq!(
+            status.mesh,
+            SlotStatus::Resolved {
+                id: fx.mesh_id,
+                revision: 3
+            }
+        );
+        assert_eq!(
+            status.material,
+            SlotStatus::Resolved {
+                id: fx.mat_mask,
+                revision: 5
+            }
+        );
+        let info = status
+            .material_info
+            .expect("resolved material must have info");
+        assert_eq!(info.name, "MaskMat");
+        assert_eq!(info.material_ref, mat_ref);
+        assert_eq!(info.alpha_mode, AlphaMode::Mask);
+        assert_eq!(info.alpha_cutoff, 0.25);
+        assert!(info.double_sided);
+        assert_eq!(info.base_color_factor, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(info.metallic, 0.7);
+        assert_eq!(info.roughness, 0.3);
+        assert_eq!(info.emissive_factor, [0.1, 0.2, 0.3]);
+        assert_eq!(info.textures[0].as_deref(), Some("BaseTex"));
+        assert_eq!(info.textures[2].as_deref(), Some("NormalTex"));
+        assert_eq!(info.textures[1], None);
+        assert!(!info.blend_warning, "Mask must not warn");
+        assert_eq!(
+            status.imported_material_ref.as_deref(),
+            Some(mat_ref.as_str())
+        );
+    }
+
+    #[test]
+    fn inspector_status_blend_material_warns() {
+        use crate::gltf_importer::AlphaMode;
+        let fx = p4_inspector_fixture();
+        let mesh_ref = CanonicalAssetRef::mesh_ref(&fx.source, 0, 0);
+        let mat_ref = CanonicalAssetRef::material_ref(&fx.source, 1);
+        let status = build_inspector_status(&fx.registry, &mesh_ref, &mat_ref);
+        assert_eq!(
+            status.material,
+            SlotStatus::Resolved {
+                id: fx.mat_blend,
+                revision: 7
+            }
+        );
+        let info = status.material_info.expect("blend info");
+        assert_eq!(info.alpha_mode, AlphaMode::Blend);
+        assert!(
+            info.blend_warning,
+            "Blend must warn (documented limitation)"
+        );
+    }
+
+    #[test]
+    fn inspector_status_missing_and_pending() {
+        let fx = p4_inspector_fixture();
+        let missing_mesh = CanonicalAssetRef::mesh_ref("assets/models/nope.glb", 0, 0);
+        let missing_mat = CanonicalAssetRef::material_ref("assets/models/nope.glb", 0);
+        let status = build_inspector_status(&fx.registry, &missing_mesh, &missing_mat);
+        assert_eq!(status.mesh, SlotStatus::Missing);
+        assert_eq!(status.material, SlotStatus::Missing);
+        assert!(status.material_info.is_none());
+
+        let pending_mesh = CanonicalAssetRef::mesh_ref(&fx.source, 1, 0);
+        assert_eq!(
+            fx.pending_mesh,
+            derive_sub_asset_id(fx.root, "mesh", 1, Some(0))
+        );
+        let status = build_inspector_status(&fx.registry, &pending_mesh, "builtin/red");
+        assert_eq!(
+            status.mesh,
+            SlotStatus::Pending,
+            "metadata-only mesh is Pending"
+        );
+
+        let mesh_ref = CanonicalAssetRef::mesh_ref(&fx.source, 0, 0);
+        let pending_mat = CanonicalAssetRef::material_ref(&fx.source, 2);
+        assert_eq!(
+            fx.pending_mat,
+            derive_sub_asset_id(fx.root, "material", 2, None)
+        );
+        let status = build_inspector_status(&fx.registry, &mesh_ref, &pending_mat);
+        assert_eq!(
+            status.material,
+            SlotStatus::Pending,
+            "metadata-only material is Pending"
+        );
+        assert!(status.material_info.is_none());
+    }
+
+    #[test]
+    fn inspector_status_ambiguous_and_unsupported_obj() {
+        let fx = p4_inspector_fixture();
+        let status = build_inspector_status(&fx.registry, "DupMesh", "builtin/red");
+        assert_eq!(status.mesh, SlotStatus::Ambiguous { count: 2 });
+
+        let status = build_inspector_status(&fx.registry, "assets/models/car.obj", "builtin/red");
+        assert_eq!(status.mesh, SlotStatus::Unsupported);
+    }
+
+    #[test]
+    fn inspector_status_empty_material_falls_through_to_mesh_payload() {
+        let fx = p4_inspector_fixture();
+        let mesh_ref = CanonicalAssetRef::mesh_ref(&fx.source, 0, 0);
+        let status = build_inspector_status(&fx.registry, &mesh_ref, "");
+        assert_eq!(
+            status.material,
+            SlotStatus::Resolved {
+                id: fx.mat_mask,
+                revision: 5
+            },
+            "empty material ref resolves via MeshData.material"
+        );
+        let info = status.material_info.expect("fallthrough info");
+        assert_eq!(info.name, "MaskMat");
+        let canonical = CanonicalAssetRef::material_ref(&fx.source, 0);
+        assert_eq!(info.material_ref, canonical);
+        assert_eq!(
+            status.imported_material_ref.as_deref(),
+            Some(canonical.as_str())
+        );
+    }
+
+    #[test]
+    fn inspector_status_builtin_materials() {
+        use crate::gltf_importer::AlphaMode;
+        let fx = p4_inspector_fixture();
+
+        let status =
+            build_inspector_status(&fx.registry, "builtin/sphere", "builtin/pbr_alpha_mask");
+        assert_eq!(status.mesh, SlotStatus::Builtin("sphere".to_string()));
+        assert_eq!(
+            status.material,
+            SlotStatus::Builtin("pbr_alpha_mask".to_string())
+        );
+        let info = status
+            .material_info
+            .expect("pbr_alpha_mask has builtin data");
+        assert_eq!(info.name, "pbr_alpha_mask");
+        assert_eq!(info.alpha_mode, AlphaMode::Mask);
+        assert_eq!(info.alpha_cutoff, 0.5);
+        assert!(!info.double_sided);
+        assert_eq!(status.imported_material_ref, None);
+
+        // Landed behavior: legacy builtin/color has no PBR data, so
+        // the slot is Builtin with no material info.
+        let status = build_inspector_status(&fx.registry, "builtin/cube", "builtin/color");
+        assert_eq!(status.mesh, SlotStatus::Builtin("cube".to_string()));
+        assert_eq!(status.material, SlotStatus::Builtin("color".to_string()));
+        assert!(status.material_info.is_none());
+    }
+
+    // --- Scene ref canonicalization -------------------------------
+
+    fn p4_scene_entity(
+        name: &str,
+        mesh_ref: &str,
+        material_ref: &str,
+    ) -> crate::scene::SceneEntity {
+        crate::scene::SceneEntity {
+            name: name.to_string(),
+            uid: Some(crate::core::uid::Uid::new()),
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            parent: None,
+            visible: true,
+            locked: false,
+            folder: None,
+            components: crate::scene::SerializedComponents {
+                mesh_filter: Some(crate::core::components::MeshFilter {
+                    mesh_path: mesh_ref.to_string(),
+                }),
+                mesh_renderer: Some(crate::core::components::MeshRenderer {
+                    material_path: material_ref.to_string(),
+                    cast_shadows: true,
+                    receive_shadows: true,
+                }),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn canonicalize_and_collect_scene_ref_diagnostics() {
+        use crate::renderer::{RefResolution, resolve_ref};
+
+        let temp = crate::test_support::temp_dir_in_project();
+        let abs_source = temp.path().join("model.gltf");
+        let rel_source = crate::commands::project_relative_path(&abs_source);
+        let rel_str = normalize_source_path(&rel_source.to_string_lossy());
+        let abs_str = normalize_source_path(&abs_source.to_string_lossy());
+        let abs_temp_str = normalize_source_path(&temp.path().to_string_lossy());
+
+        let root = AssetId::from_u64(1200);
+        let mesh0 = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat0 = derive_sub_asset_id(root, "material", 0, None);
+        let mut registry = AssetRegistry::new();
+        p4_register_asset(
+            &mut registry,
+            root,
+            "model",
+            AssetType::Model,
+            &rel_source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            mat0,
+            "UniqueMat",
+            AssetType::Material,
+            &rel_source,
+            5,
+            Some(Box::new(p4_material_data(
+                "UniqueMat",
+                crate::gltf_importer::AlphaMode::Opaque,
+                0.5,
+                false,
+                None,
+                None,
+            ))),
+        );
+        p4_register_asset(
+            &mut registry,
+            mesh0,
+            "Mesh0",
+            AssetType::Mesh,
+            &rel_source,
+            3,
+            Some(Box::new(p4_mesh_data("Mesh0", Some(mat0)))),
+        );
+        p4_register_asset(
+            &mut registry,
+            AssetId::from_u64(1201),
+            "DupMat",
+            AssetType::Material,
+            &rel_source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            AssetId::from_u64(1202),
+            "DupMat",
+            AssetType::Material,
+            &rel_source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            AssetId::from_u64(1203),
+            "DupMesh",
+            AssetType::Mesh,
+            &rel_source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            AssetId::from_u64(1204),
+            "DupMesh",
+            AssetType::Mesh,
+            &rel_source,
+            1,
+            None,
+        );
+        registry.add_dependency(root, mesh0);
+        registry.add_dependency(root, mat0);
+
+        let abs_mesh = CanonicalAssetRef::mesh_ref(&abs_str, 0, 0);
+        let abs_mat = CanonicalAssetRef::material_ref(&abs_str, 0);
+        let legacy_mesh = format!("{rel_str}:mesh_0");
+        let missing_mesh = CanonicalAssetRef::mesh_ref("assets/models/nope.glb", 0, 0);
+        let missing_mat = CanonicalAssetRef::material_ref("assets/models/nope.glb", 0);
+
+        let pre_mesh_resolution = resolve_ref(&registry, &abs_mesh, false);
+        let pre_mat_resolution = resolve_ref(&registry, &abs_mat, true);
+        assert!(matches!(
+            pre_mesh_resolution,
+            RefResolution::Resolved { .. }
+        ));
+        assert!(matches!(pre_mat_resolution, RefResolution::Resolved { .. }));
+
+        let mut scene = Scene::new();
+        scene.entities = vec![
+            p4_scene_entity("abs_refs", &abs_mesh, &abs_mat),
+            p4_scene_entity("legacy_and_bare", &legacy_mesh, "UniqueMat"),
+            p4_scene_entity("bare_ambig", "DupMesh", "DupMat"),
+            p4_scene_entity("builtin_refs", "builtin/sphere", "builtin/pbr_alpha_mask"),
+            p4_scene_entity("missing_refs", &missing_mesh, &missing_mat),
+        ];
+        let pre_scene = scene.clone();
+
+        let diagnostics = canonicalize_scene_refs(&mut scene, &registry);
+        let by_name = |name: &str| scene.entities.iter().find(|e| e.name == name).unwrap();
+
+        let canonical_mesh = CanonicalAssetRef::mesh_ref(&rel_str, 0, 0);
+        let canonical_mat = CanonicalAssetRef::material_ref(&rel_str, 0);
+        for name in ["abs_refs", "legacy_and_bare"] {
+            let entity = by_name(name);
+            let mf = entity.components.mesh_filter.as_ref().unwrap();
+            let mr = entity.components.mesh_renderer.as_ref().unwrap();
+            assert_eq!(mf.mesh_path, canonical_mesh, "{name} mesh canonicalized");
+            assert_eq!(
+                mr.material_path, canonical_mat,
+                "{name} material canonicalized"
+            );
+            assert!(
+                !mf.mesh_path.contains(&abs_temp_str),
+                "no absolute temp path"
+            );
+            assert!(!mr.material_path.contains(&abs_temp_str));
+            assert_eq!(
+                resolve_ref(&registry, &mf.mesh_path, false),
+                pre_mesh_resolution
+            );
+            assert_eq!(
+                resolve_ref(&registry, &mr.material_path, true),
+                pre_mat_resolution
+            );
+        }
+
+        let ambig = by_name("bare_ambig");
+        assert_eq!(
+            ambig.components.mesh_filter.as_ref().unwrap().mesh_path,
+            "DupMesh"
+        );
+        assert_eq!(
+            ambig
+                .components
+                .mesh_renderer
+                .as_ref()
+                .unwrap()
+                .material_path,
+            "DupMat"
+        );
+
+        let builtin = by_name("builtin_refs");
+        assert_eq!(
+            builtin.components.mesh_filter.as_ref().unwrap().mesh_path,
+            "builtin/sphere"
+        );
+        assert_eq!(
+            builtin
+                .components
+                .mesh_renderer
+                .as_ref()
+                .unwrap()
+                .material_path,
+            "builtin/pbr_alpha_mask"
+        );
+
+        let missing = by_name("missing_refs");
+        assert_eq!(
+            missing.components.mesh_filter.as_ref().unwrap().mesh_path,
+            missing_mesh
+        );
+        assert_eq!(
+            missing
+                .components
+                .mesh_renderer
+                .as_ref()
+                .unwrap()
+                .material_path,
+            missing_mat
+        );
+
+        // Diagnostics: ambiguous (mesh+material) and missing
+        // (mesh+material) only; builtins and resolvable refs are quiet.
+        assert_eq!(diagnostics.len(), 4, "diagnostics: {diagnostics:?}");
+        assert!(diagnostics.iter().any(|d| d.entity_name == "bare_ambig"
+            && d.slot == "mesh_path"
+            && d.status.contains("Ambiguous")));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.entity_name == "missing_refs" && d.slot == "mesh_path")
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.entity_name == "missing_refs" && d.slot == "material_path")
+        );
+
+        let collected = collect_scene_ref_diagnostics(&pre_scene, &registry);
+        assert_eq!(
+            collected.len(),
+            4,
+            "collector reports the same 4: {collected:?}"
+        );
+        assert!(
+            collected
+                .iter()
+                .all(|d| d.entity_name == "bare_ambig" || d.entity_name == "missing_refs")
+        );
+    }
+
+    // --- Save/reopen roundtrip ------------------------------------
+
+    #[derive(Default)]
+    struct P4FakeUploader {
+        uploaded_mesh: std::collections::HashMap<AssetId, u64>,
+        uploaded_material: std::collections::HashMap<AssetId, u64>,
+        uploaded_texture: std::collections::HashMap<AssetId, u64>,
+    }
+
+    impl crate::renderer::RenderableUploader for P4FakeUploader {
+        fn upload_mesh(
+            &mut self,
+            id: AssetId,
+            revision: u64,
+            _data: &crate::gltf_importer::MeshData,
+        ) -> crate::assets::Handle<crate::renderer::MeshAsset> {
+            self.uploaded_mesh.insert(id, revision);
+            crate::assets::Handle::new(id)
+        }
+        fn upload_material(
+            &mut self,
+            id: AssetId,
+            revision: u64,
+            _data: &crate::gltf_importer::MaterialData,
+        ) -> crate::assets::Handle<crate::renderer::MaterialAsset> {
+            self.uploaded_material.insert(id, revision);
+            crate::assets::Handle::new(id)
+        }
+        fn upload_texture(
+            &mut self,
+            id: AssetId,
+            revision: u64,
+            _data: &crate::gltf_importer::TextureData,
+        ) -> Result<crate::assets::Handle<crate::renderer::TextureAsset>, String> {
+            self.uploaded_texture.insert(id, revision);
+            Ok(crate::assets::Handle::new(id))
+        }
+        fn mesh_handle(
+            &self,
+            id: AssetId,
+        ) -> Option<crate::assets::Handle<crate::renderer::MeshAsset>> {
+            self.uploaded_mesh
+                .contains_key(&id)
+                .then(|| crate::assets::Handle::new(id))
+        }
+        fn material_handle(
+            &self,
+            id: AssetId,
+        ) -> Option<crate::assets::Handle<crate::renderer::MaterialAsset>> {
+            self.uploaded_material
+                .contains_key(&id)
+                .then(|| crate::assets::Handle::new(id))
+        }
+        fn builtin_mesh(
+            &self,
+            name: &str,
+        ) -> Option<crate::assets::Handle<crate::renderer::MeshAsset>> {
+            match name {
+                "cube" => Some(crate::assets::Handle::from_id(9201)),
+                "sphere" => Some(crate::assets::Handle::from_id(9202)),
+                _ => None,
+            }
+        }
+        fn builtin_material(
+            &self,
+            name: &str,
+        ) -> Option<crate::assets::Handle<crate::renderer::MaterialAsset>> {
+            match name {
+                "color" => Some(crate::assets::Handle::from_id(9300)),
+                "red" => Some(crate::assets::Handle::from_id(9301)),
+                _ => None,
+            }
+        }
+        fn fallback_mesh(&self) -> crate::assets::Handle<crate::renderer::MeshAsset> {
+            crate::assets::Handle::from_id(9100)
+        }
+        fn fallback_material(&self) -> crate::assets::Handle<crate::renderer::MaterialAsset> {
+            crate::assets::Handle::from_id(9101)
+        }
+        fn is_up_to_date(&self, id: AssetId, revision: u64) -> bool {
+            self.uploaded_mesh.get(&id) == Some(&revision)
+                || self.uploaded_material.get(&id) == Some(&revision)
+                || self.uploaded_texture.get(&id) == Some(&revision)
+        }
+        fn register_mesh_alias(
+            &mut self,
+            _key: &str,
+            _handle: crate::assets::Handle<crate::renderer::MeshAsset>,
+        ) {
+        }
+        fn register_material_alias(
+            &mut self,
+            _key: &str,
+            _handle: crate::assets::Handle<crate::renderer::MaterialAsset>,
+        ) {
+        }
+    }
+
+    #[test]
+    fn scene_save_reopen_roundtrip_preserves_refs_and_material_ids() {
+        use crate::renderer::{RefResolution, resolve_ref, sync_renderables_with};
+
+        let temp = crate::test_support::temp_dir_in_project();
+        let (registry, root, _path) = p4_import_two_mesh(temp.path());
+
+        let mut world = World::new();
+        world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        let mut history = HistoryManager::default();
+        let count = instantiate_model_from_root(&mut world, &mut history, &registry, root)
+            .expect("instantiate must succeed");
+        assert_eq!(count, 8);
+
+        let (mut scene, _ids) = Editor::serialize_live_scene(&mut world);
+        let mut pre_pairs: Vec<(String, String)> = scene
+            .entities
+            .iter()
+            .filter_map(|e| {
+                Some((
+                    e.components.mesh_filter.as_ref()?.mesh_path.clone(),
+                    e.components.mesh_renderer.as_ref()?.material_path.clone(),
+                ))
+            })
+            .collect();
+        pre_pairs.sort();
+        assert_eq!(pre_pairs.len(), 4, "four primitive leaves");
+
+        let diagnostics = canonicalize_scene_refs(&mut scene, &registry);
+        assert!(
+            diagnostics.is_empty(),
+            "builder refs are already canonical: {diagnostics:?}"
+        );
+        let ron_text = scene.to_ron().expect("scene must serialize");
+        let abs_temp = normalize_source_path(&temp.path().to_string_lossy());
+        assert!(
+            !ron_text.contains(&abs_temp),
+            "RON must not embed the temp path"
+        );
+
+        let db_path = temp.path().join("asset_database.ron");
+        crate::asset_database::AssetDatabase {
+            registry,
+            ..Default::default()
+        }
+        .save_to_file(&db_path)
+        .expect("database must save");
+        let fresh_storage = crate::test_support::temp_storage(temp.path());
+        let loaded = crate::asset_database::AssetDatabase::load_from_file_with_storage(
+            &db_path,
+            &fresh_storage,
+        )
+        .expect("database must reload");
+
+        let reopened = Scene::from_ron(&ron_text).expect("scene must reopen");
+        let mut manager = crate::scene::SceneManager::default();
+        manager.insert("roundtrip", reopened);
+        assert!(manager.activate("roundtrip"));
+        let mut world2 = World::new();
+        world2.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        let spawned: Vec<Entity> = manager
+            .spawn_active(&mut world2)
+            .expect("scene must spawn")
+            .to_vec();
+        assert_eq!(spawned.len(), scene.entities.len());
+
+        let mut post_pairs: Vec<(String, String)> = Vec::new();
+        {
+            let mut query = world2.query::<(
+                &crate::core::components::MeshFilter,
+                &crate::core::components::MeshRenderer,
+            )>();
+            for (mf, mr) in query.iter(&world2) {
+                post_pairs.push((mf.mesh_path.clone(), mr.material_path.clone()));
+            }
+        }
+        post_pairs.sort();
+        assert_eq!(post_pairs, pre_pairs, "refs survive save/reopen");
+
+        let mut cache = crate::renderer::RenderableResolutionCache::default();
+        let mut uploader = P4FakeUploader::default();
+        let inserted =
+            sync_renderables_with(&mut world2, &loaded.registry, &mut cache, &mut uploader);
+        assert_eq!(inserted, 4);
+
+        let mut expected: Vec<(AssetId, AssetId)> = Vec::new();
+        for (mesh_ref, mat_ref) in &pre_pairs {
+            let mesh_id = match resolve_ref(&loaded.registry, mesh_ref, false) {
+                RefResolution::Resolved { id, .. } => id,
+                other => panic!("mesh ref {mesh_ref} must resolve, got {other:?}"),
+            };
+            let mat_id = match resolve_ref(&loaded.registry, mat_ref, true) {
+                RefResolution::Resolved { id, .. } => id,
+                other => panic!("material ref {mat_ref} must resolve, got {other:?}"),
+            };
+            expected.push((mesh_id, mat_id));
+        }
+        expected.sort_by_key(|(m, t)| (m.0.as_u128(), t.0.as_u128()));
+
+        let mut actual: Vec<(AssetId, AssetId)> = Vec::new();
+        {
+            let mut query = world2.query::<&crate::renderer::Renderable>();
+            for renderable in query.iter(&world2) {
+                actual.push((renderable.mesh.asset_id(), renderable.material.asset_id()));
+            }
+        }
+        actual.sort_by_key(|(m, t)| (m.0.as_u128(), t.0.as_u128()));
+        assert_eq!(actual, expected, "material ids survive the roundtrip");
+    }
+
+    // --- Independent-review fixes F3/F5/F6 -------------------------
+
+    #[test]
+    fn ensure_model_root_imported_skips_when_loaded() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_gltf(temp.path());
+        let mut registry = AssetRegistry::new();
+        let project_paths = crate::project_paths::ProjectPaths::from_root(temp.path()).unwrap();
+
+        let (root, first) = ensure_model_root_imported(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            &project_paths,
+        )
+        .expect("first ensure must import");
+        assert!(
+            first.is_some(),
+            "unimported fixture must import on first call"
+        );
+        let revision_after_first = registry.get(root).expect("root meta").revision;
+
+        let (root_again, second) = ensure_model_root_imported(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            &project_paths,
+        )
+        .expect("second ensure must succeed");
+        assert_eq!(root_again, root);
+        assert!(
+            second.is_none(),
+            "loaded root with payloads must skip import"
+        );
+        assert_eq!(
+            registry.get(root).expect("root meta").revision,
+            revision_after_first,
+            "skip path must not bump the root revision"
+        );
+    }
+
+    #[test]
+    fn ensure_model_root_imported_reimports_when_payload_missing() {
+        use crate::asset_database::{AssetLoadState, derive_sub_asset_id};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_gltf(temp.path());
+        let root = AssetId::new();
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+
+        // Hand-built registry: Loaded root whose mesh dependency is
+        // metadata-only (no payload), so the ready check must fail.
+        let mut registry = AssetRegistry::new();
+        let mut root_meta = AssetMetadata::new(
+            root,
+            "hierarchy".to_string(),
+            AssetType::Model,
+            path.clone(),
+            PathBuf::from(format!("Imported/{root}.asset")),
+        );
+        root_meta.load_state = AssetLoadState::Loaded;
+        root_meta.revision = 7;
+        registry.register(root_meta, None);
+        p4_register_asset(
+            &mut registry,
+            mesh_id,
+            "MeshA_primitive_0",
+            AssetType::Mesh,
+            &path,
+            1,
+            None,
+        );
+        registry.add_dependency(root, mesh_id);
+
+        let project_paths = crate::project_paths::ProjectPaths::from_root(temp.path()).unwrap();
+        let (ensured_root, imported) = ensure_model_root_imported(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            &project_paths,
+        )
+        .expect("ensure must import when a payload is missing");
+        assert!(imported.is_some(), "missing payload must trigger an import");
+        assert_eq!(ensured_root, root, "reimport preserves the existing root");
+        assert!(
+            registry
+                .get_data::<crate::gltf_importer::MeshData>(mesh_id)
+                .is_some(),
+            "import must restore the missing mesh payload"
+        );
+    }
+
+    fn p4_dest_file_count(dest_dir: &Path) -> usize {
+        std::fs::read_dir(dest_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn copy_import_closure_escaping_uri_errors_and_copies_nothing() {
+        // Phase 4.1 containment: the escape target EXISTS outside the
+        // glTF package root, so the failure is the containment check
+        // itself (canonical candidate outside the root), not a
+        // missing file. The whole closure rolls back.
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let escape_target = temp.path().join("escape.png");
+        std::fs::write(&escape_target, b"escape-bytes").unwrap();
+        let source = src_dir.join("model.gltf");
+        let gltf_text = r#"{"asset":{"version":"2.0"},"images":[{"uri":"../escape.png"}]}"#;
+        std::fs::write(&source, gltf_text).unwrap();
+
+        let err = match copy_import_closure(&source, &dest_dir) {
+            Ok(_) => panic!("escaping uri must error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("escape.png"), "error must name the uri: {err}");
+        assert!(
+            err.contains("outside"),
+            "error must mention outside the package root: {err}"
+        );
+        assert_eq!(
+            p4_dest_file_count(&dest_dir),
+            0,
+            "rollback must leave dest empty (no partial copies)"
+        );
+        // Source package is untouched by the failed copy.
+        assert_eq!(std::fs::read(&source).unwrap(), gltf_text.as_bytes());
+        assert_eq!(std::fs::read(&escape_target).unwrap(), b"escape-bytes");
+    }
+
+    #[test]
+    fn copy_import_closure_uri_normalizing_inside_root_copies() {
+        // `sub/../textures/tex.png` canonicalizes inside the package
+        // root (src/), so it copies to the normalized destination
+        //-relative location `textures/tex.png`.
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(src_dir.join("textures")).unwrap();
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        crate::test_support::write_png(&src_dir.join("textures/tex.png"));
+        let source = src_dir.join("model.gltf");
+        std::fs::write(
+            &source,
+            r#"{"asset":{"version":"2.0"},"images":[{"uri":"sub/../textures/tex.png"}]}"#,
+        )
+        .unwrap();
+
+        let dest = copy_import_closure(&source, &dest_dir)
+            .expect("uri normalizing inside the root must copy");
+        assert_eq!(dest, dest_dir.join("model.gltf"));
+        assert!(dest.is_file());
+        assert!(
+            dest_dir.join("textures/tex.png").is_file(),
+            "normalized dest-relative textures/tex.png must exist"
+        );
+        assert_eq!(
+            std::fs::read(dest_dir.join("textures/tex.png")).unwrap(),
+            std::fs::read(src_dir.join("textures/tex.png")).unwrap()
+        );
+    }
+
+    #[test]
+    fn copy_import_closure_percent_encoded_escape_errors() {
+        // `%2e%2e%2f` decodes to `../`; containment is checked on the
+        // decoded path, and the error names the original encoded URI.
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(temp.path().join("escape.png"), b"escape-bytes").unwrap();
+        let source = src_dir.join("model.gltf");
+        std::fs::write(
+            &source,
+            r#"{"asset":{"version":"2.0"},"images":[{"uri":"%2e%2e%2fescape.png"}]}"#,
+        )
+        .unwrap();
+
+        let err = match copy_import_closure(&source, &dest_dir) {
+            Ok(_) => panic!("percent-encoded escape must error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("%2e%2e%2fescape.png"),
+            "error must name the encoded uri: {err}"
+        );
+        assert!(err.contains("outside"), "error must mention outside: {err}");
+        assert_eq!(p4_dest_file_count(&dest_dir), 0, "dest must be empty");
+    }
+
+    #[test]
+    fn copy_import_closure_absolute_uri_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let source = src_dir.join("model.gltf");
+        std::fs::write(
+            &source,
+            r#"{"asset":{"version":"2.0"},"images":[{"uri":"C:/outside.png"}]}"#,
+        )
+        .unwrap();
+
+        let err = match copy_import_closure(&source, &dest_dir) {
+            Ok(_) => panic!("absolute uri must error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("absolute"), "error must say absolute: {err}");
+        assert!(
+            err.contains("C:/outside.png"),
+            "error must name the uri: {err}"
+        );
+        assert_eq!(p4_dest_file_count(&dest_dir), 0, "dest must be empty");
+    }
+
+    #[test]
+    fn copy_import_closure_missing_dependency_cleans_up_partial_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let dest_dir = temp.path().join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let source = src_dir.join("missingdep.gltf");
+        std::fs::write(
+            &source,
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"missing.bin","byteLength":4}]}"#,
+        )
+        .unwrap();
+
+        let err = match copy_import_closure(&source, &dest_dir) {
+            Ok(_) => panic!("missing external bin must error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("missing.bin"),
+            "error must name the missing dependency: {err}"
+        );
+        let remaining: usize = std::fs::read_dir(&dest_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining, 0,
+            "cleanup must remove the partial main copy (dest dir empty)"
+        );
+    }
+
+    fn p4_folder_registry() -> (AssetRegistry, AssetId, AssetId, AssetId) {
+        let source = Path::new("assets/models/car/car.glb");
+        let root = AssetId::from_u64(7001);
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let mut registry = AssetRegistry::new();
+        p4_register_asset(
+            &mut registry,
+            root,
+            "car",
+            AssetType::Model,
+            source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            mesh_id,
+            "CarMesh",
+            AssetType::Mesh,
+            source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            mat_id,
+            "CarMat",
+            AssetType::Material,
+            source,
+            1,
+            None,
+        );
+        registry.add_dependency(root, mesh_id);
+        registry.add_dependency(root, mat_id);
+        (registry, root, mesh_id, mat_id)
+    }
+
+    #[test]
+    fn rename_imported_source_folder_prefix_rewrites_subsources() {
+        let (mut registry, root, mesh_id, mat_id) = p4_folder_registry();
+        // Sibling folder sharing a textual prefix must be untouched:
+        // matching is on `old` followed by `/`, not a bare prefix.
+        let sibling_root = AssetId::from_u64(7002);
+        let sibling_source = Path::new("assets/models/car2/bus.glb");
+        p4_register_asset(
+            &mut registry,
+            sibling_root,
+            "bus",
+            AssetType::Model,
+            sibling_source,
+            1,
+            None,
+        );
+
+        let count = rename_imported_source(
+            &mut registry,
+            Path::new("assets/models/car"),
+            Path::new("assets/models/vehicle"),
+        )
+        .expect("folder rename must succeed");
+        assert_eq!(count, 3, "root + mesh + material under the folder");
+
+        for id in [root, mesh_id, mat_id] {
+            let meta = registry.get(id).expect("asset must survive rename");
+            let norm = normalize_source_path(&meta.source_path.to_string_lossy());
+            assert!(
+                norm.starts_with("assets/models/vehicle/"),
+                "asset {id} source must move under vehicle/, got {norm}"
+            );
+        }
+        assert_eq!(
+            normalize_source_path(
+                &registry
+                    .get(root)
+                    .expect("root")
+                    .source_path
+                    .to_string_lossy()
+            ),
+            "assets/models/vehicle/car.glb"
+        );
+        assert_eq!(
+            match_model_roots(&registry, Path::new("assets/models/vehicle/car.glb")),
+            RootMatch::Unique(root),
+            "renamed folder file must resolve to the root"
+        );
+        assert_eq!(
+            registry.get(sibling_root).expect("sibling").source_path,
+            sibling_source.to_path_buf(),
+            "car2/ sibling folder must not be renamed"
+        );
+    }
+
+    #[test]
+    fn delete_imported_source_folder_prefix_removes_subsources() {
+        let (mut registry, root, mesh_id, mat_id) = p4_folder_registry();
+
+        let storage_temp = tempfile::tempdir().unwrap();
+        let mut storage = crate::test_support::temp_storage(storage_temp.path());
+        let count = delete_imported_source(&mut registry, &mut storage, Path::new("assets/models"))
+            .expect("folder delete must succeed");
+        assert_eq!(count, 3, "folder delete removes root + sub-assets");
+        for id in [root, mesh_id, mat_id] {
+            assert!(!registry.contains(id), "asset {id} must be removed");
+        }
+        assert!(registry.is_empty());
+        assert_eq!(
+            match_model_roots(&registry, Path::new("assets/models/car/car.glb")),
+            RootMatch::None
+        );
+    }
+
+    #[test]
+    fn rename_imported_source_legacy_absolute_via_relative_updates_closure() {
+        let mut registry = AssetRegistry::new();
+        let abs_source = Path::new("C:/legacy/proj/assets/car.glb");
+        let root = AssetId::from_u64(8101);
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        p4_register_asset(
+            &mut registry,
+            root,
+            "car",
+            AssetType::Model,
+            abs_source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            mesh_id,
+            "CarMesh",
+            AssetType::Mesh,
+            abs_source,
+            1,
+            None,
+        );
+        p4_register_asset(
+            &mut registry,
+            mat_id,
+            "CarMat",
+            AssetType::Material,
+            abs_source,
+            1,
+            None,
+        );
+        registry.add_dependency(root, mesh_id);
+        registry.add_dependency(root, mat_id);
+
+        // Relative old path suffix-resolves the legacy-absolute root;
+        // the whole closure is rewritten to the new path.
+        let new_path = Path::new("assets/car_new.glb");
+        let count = rename_imported_source(&mut registry, Path::new("assets/car.glb"), new_path)
+            .expect("legacy rename must succeed");
+        assert_eq!(count, 3, "root + mesh + material closure rewritten");
+
+        for id in [root, mesh_id, mat_id] {
+            assert_eq!(
+                registry.get(id).map(|m| m.source_path.clone()),
+                Some(new_path.to_path_buf()),
+                "asset {id} must point at the new source"
+            );
+        }
+        assert_eq!(
+            match_model_roots(&registry, new_path),
+            RootMatch::Unique(root),
+            "renamed closure must resolve to the root at the new path"
+        );
+        let root_deps = registry.get_dependencies(root);
+        assert!(root_deps.contains(&mesh_id) && root_deps.contains(&mat_id));
+    }
+
+    #[test]
+    fn delete_imported_source_ambiguous_suffix_errors_and_removes_nothing() {
+        let mut registry = AssetRegistry::new();
+        let root_a = AssetId::from_u64(8201);
+        let root_b = AssetId::from_u64(8202);
+        let mesh_a = derive_sub_asset_id(root_a, "mesh", 0, Some(0));
+        let mesh_b = derive_sub_asset_id(root_b, "mesh", 0, Some(0));
+        for (root, mesh, source) in [
+            (root_a, mesh_a, Path::new("C:/proj1/assets/car.glb")),
+            (root_b, mesh_b, Path::new("C:/proj2/assets/car.glb")),
+        ] {
+            p4_register_asset(
+                &mut registry,
+                root,
+                "car",
+                AssetType::Model,
+                source,
+                1,
+                None,
+            );
+            p4_register_asset(
+                &mut registry,
+                mesh,
+                "CarMesh",
+                AssetType::Mesh,
+                source,
+                1,
+                None,
+            );
+            registry.add_dependency(root, mesh);
+        }
+        let len_before = registry.len();
+
+        // Rename validates resolution before mutating anything.
+        let rename_err = rename_imported_source(
+            &mut registry,
+            Path::new("assets/car.glb"),
+            Path::new("assets/car_new.glb"),
+        )
+        .expect_err("ambiguous rename must error");
+        assert!(
+            rename_err.contains("ambiguous"),
+            "rename error must say ambiguous: {rename_err}"
+        );
+        assert_eq!(registry.len(), len_before, "rename must mutate nothing");
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut storage = crate::test_support::temp_storage(temp.path());
+        let err = delete_imported_source(&mut registry, &mut storage, Path::new("assets/car.glb"))
+            .expect_err("ambiguous delete must error");
+        assert!(
+            err.contains("ambiguous"),
+            "delete error must say ambiguous: {err}"
+        );
+        for root in [root_a, root_b] {
+            assert!(
+                err.contains(&root.to_string()),
+                "delete error must list candidate {root}: {err}"
+            );
+        }
+        assert_eq!(registry.len(), len_before, "delete must remove nothing");
+        for id in [root_a, mesh_a, root_b, mesh_b] {
+            assert!(registry.contains(id), "asset {id} must survive");
+        }
+    }
+
+    fn p5_two_root_ambiguous_registry() -> (AssetRegistry, AssetId, AssetId, AssetId, AssetId) {
+        let mut registry = AssetRegistry::new();
+        let root_a = AssetId::from_u64(8301);
+        let root_b = AssetId::from_u64(8302);
+        let mesh_a = derive_sub_asset_id(root_a, "mesh", 0, Some(0));
+        let mesh_b = derive_sub_asset_id(root_b, "mesh", 0, Some(0));
+        for (root, mesh, source) in [
+            (root_a, mesh_a, Path::new("C:/proj1/assets/car.glb")),
+            (root_b, mesh_b, Path::new("C:/proj2/assets/car.glb")),
+        ] {
+            p4_register_asset(
+                &mut registry,
+                root,
+                "car",
+                AssetType::Model,
+                source,
+                1,
+                None,
+            );
+            p4_register_asset(
+                &mut registry,
+                mesh,
+                "CarMesh",
+                AssetType::Mesh,
+                source,
+                1,
+                Some(Box::new(p4_mesh_data("CarMesh", None))),
+            );
+            registry.add_dependency(root, mesh);
+        }
+        (registry, root_a, root_b, mesh_a, mesh_b)
+    }
+
+    #[test]
+    fn runtime_importer_and_cores_agree_on_ambiguous_suffix() {
+        use crate::renderer::{RefResolution, resolve_ref};
+
+        let (mut registry, root_a, root_b, _, _) = p5_two_root_ambiguous_registry();
+        let expected = vec![root_a, root_b];
+
+        // Shared matcher: ambiguous, sorted candidates.
+        assert_eq!(
+            match_model_roots(&registry, Path::new("assets/car.glb")),
+            RootMatch::Ambiguous(expected.clone())
+        );
+        // Runtime resolver: same candidates, no guessed root.
+        assert_eq!(
+            resolve_ref(&registry, "assets/car.glb#mesh/0/primitive/0", false),
+            RefResolution::Ambiguous {
+                candidates: expected.clone()
+            }
+        );
+        // Rename/delete cores refuse on the same ambiguity.
+        assert!(
+            rename_imported_source(
+                &mut registry,
+                Path::new("assets/car.glb"),
+                Path::new("assets/car_new.glb"),
+            )
+            .is_err()
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let mut storage = crate::test_support::temp_storage(temp.path());
+        assert!(
+            delete_imported_source(&mut registry, &mut storage, Path::new("assets/car.glb"))
+                .is_err()
+        );
+        assert_eq!(registry.len(), 4, "no surface may mutate on ambiguity");
+    }
+
+    #[test]
+    fn canonicalize_leaves_ambiguous_root_ref_verbatim_with_diagnostic() {
+        let (registry, _, _, _, _) = p5_two_root_ambiguous_registry();
+        let original = "assets/car.glb#mesh/0/primitive/0";
+        let mut scene = Scene::new();
+        scene.entities = vec![p4_scene_entity("ambig", original, "builtin/red")];
+
+        let diagnostics = canonicalize_scene_refs(&mut scene, &registry);
+
+        let entity = &scene.entities[0];
+        assert_eq!(
+            entity.components.mesh_filter.as_ref().unwrap().mesh_path,
+            original,
+            "ambiguous ref must be written verbatim, never guessed"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.raw_ref == original && d.status.contains("Ambiguous")),
+            "diagnostic must name the ambiguous ref: {diagnostics:?}"
+        );
     }
 }

@@ -158,7 +158,30 @@ impl Scene {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.version == 0 || self.version > CURRENT_SCENE_VERSION {
+            return Err(format!(
+                "unsupported scene version {}; supported versions are 1..={CURRENT_SCENE_VERSION}",
+                self.version
+            ));
+        }
+        let mut uids = std::collections::HashSet::with_capacity(self.entities.len());
         for (index, entity) in self.entities.iter().enumerate() {
+            if let Some(uid) = entity.uid {
+                if !uid.is_valid() {
+                    return Err(format!("entity {index} has an invalid persistent UID"));
+                }
+                if !uids.insert(uid) {
+                    return Err(format!("entity {index} duplicates persistent UID {uid}"));
+                }
+            }
+            if !entity.translation.iter().all(|value| value.is_finite())
+                || !entity.rotation.iter().all(|value| value.is_finite())
+                || !entity.scale.iter().all(|value| value.is_finite())
+            {
+                return Err(format!(
+                    "entity {index} contains non-finite or zero-scale transform data"
+                ));
+            }
             if let Some(parent) = entity.parent {
                 if parent >= self.entities.len() {
                     return Err(format!("entity {index} has invalid parent index {parent}"));
@@ -334,6 +357,19 @@ impl Scene {
     }
     pub fn from_ron(source: &str) -> Result<Self, ron::de::SpannedError> {
         ron::from_str(source)
+    }
+
+    pub fn from_ron_validated(source: &str) -> Result<Self, String> {
+        let mut scene: Self =
+            ron::from_str(source).map_err(|error| format!("RON parse error: {error}"))?;
+        if scene.version == 0 {
+            scene.version = 1;
+        }
+        scene.validate()?;
+        // Version 1 remains readable; normalize it in memory so every newly
+        // persisted scene uses the current schema version.
+        scene.version = CURRENT_SCENE_VERSION;
+        Ok(scene)
     }
 }
 
@@ -601,6 +637,51 @@ impl SceneManager {
 mod tests {
     use super::*;
     #[test]
+    fn duplicate_uids_and_future_versions_are_rejected() {
+        let uid = Uid::new();
+        let mut scene = Scene::new();
+        scene.entities.push(SceneEntity {
+            name: "one".into(),
+            uid: Some(uid),
+            translation: [0.0; 3],
+            rotation: default_rotation(),
+            scale: default_scale(),
+            parent: None,
+            visible: true,
+            locked: false,
+            folder: None,
+            components: SerializedComponents::default(),
+        });
+        let mut duplicate = scene.entities[0].clone();
+        duplicate.name = "two".into();
+        scene.entities.push(duplicate);
+        assert!(
+            scene
+                .validate()
+                .unwrap_err()
+                .contains("duplicates persistent UID")
+        );
+
+        scene.entities.pop();
+        scene.version = CURRENT_SCENE_VERSION + 1;
+        assert!(
+            scene
+                .validate()
+                .unwrap_err()
+                .contains("unsupported scene version")
+        );
+    }
+
+    #[test]
+    fn validated_legacy_scene_normalizes_version() {
+        let mut scene = Scene::new();
+        scene.version = 1;
+        let ron = scene.to_ron().unwrap();
+        let loaded = Scene::from_ron_validated(&ron).unwrap();
+        assert_eq!(loaded.version, CURRENT_SCENE_VERSION);
+    }
+
+    #[test]
     fn invalid_scene_parents_are_rejected() {
         let mut scene = Scene::new();
         scene.add_entity("child", Vec3::ZERO, Some(1));
@@ -759,12 +840,16 @@ mod tests {
         let deserialized = Scene::from_ron(&ron_str).expect("deserialize pbr validation scene");
         assert_eq!(deserialized.entities.len(), 11);
 
-        // Ensure directory and file can be written to assets/scenes/pbr_validation.ron
-        let pbr_path = std::path::Path::new("assets/scenes/pbr_validation.ron");
-        if let Some(parent) = pbr_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(pbr_path, &ron_str).expect("write assets/scenes/pbr_validation.ron");
+        // The serialized scene must round-trip through a file. Write to a
+        // temp dir instead of the tracked assets/scenes/pbr_validation.ron
+        // so running tests never modifies the checked-in scene.
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        let pbr_path = temp.path().join("pbr_validation.ron");
+        std::fs::write(&pbr_path, &ron_str).expect("write pbr_validation.ron to temp dir");
+        assert_eq!(
+            std::fs::read_to_string(&pbr_path).expect("read back written scene"),
+            ron_str
+        );
     }
 
     fn scene_with_mesh_light_camera() -> Scene {
@@ -1007,5 +1092,73 @@ mod tests {
             count_with::<crate::core::components::MeshFilter>(&mut world),
             1
         );
+    }
+
+    // --- RE-005 Phase 4: pbr_validation is read-only ---------------
+
+    #[test]
+    fn pbr_validation_scene_file_is_read_only_and_resolves_to_builtins() {
+        use crate::renderer::{RefResolution, resolve_ref};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/scenes/pbr_validation.ron");
+        let bytes_before = std::fs::read(&path).expect("pbr_validation.ron must exist");
+        let hash_before = crate::asset_storage::compute_file_hash(&path).expect("hash before");
+        let text = String::from_utf8(bytes_before.clone()).expect("scene ron is utf-8");
+
+        let scene = Scene::from_ron(&text).expect("pbr_validation scene must parse");
+        assert!(!scene.entities.is_empty());
+
+        let mut world = bevy_ecs::world::World::new();
+        world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        let mut manager = SceneManager::default();
+        manager.insert("pbr_validation", scene.clone());
+        assert!(manager.activate("pbr_validation"));
+        let spawned = manager
+            .spawn_active(&mut world)
+            .expect("pbr_validation scene must spawn")
+            .to_vec();
+        assert_eq!(spawned.len(), scene.entities.len());
+
+        // Every mesh/material ref in the shipped scene is a builtin
+        // that resolves against an empty registry.
+        let empty = crate::asset_database::AssetRegistry::new();
+        let mut checked = 0usize;
+        for entity in &scene.entities {
+            if let Some(mf) = &entity.components.mesh_filter {
+                assert_eq!(
+                    resolve_ref(&empty, &mf.mesh_path, false),
+                    RefResolution::Builtin(
+                        mf.mesh_path.strip_prefix("builtin/").unwrap().to_string()
+                    ),
+                    "mesh ref {} must resolve to Builtin",
+                    mf.mesh_path
+                );
+                checked += 1;
+            }
+            if let Some(mr) = &entity.components.mesh_renderer {
+                assert_eq!(
+                    resolve_ref(&empty, &mr.material_path, true),
+                    RefResolution::Builtin(
+                        mr.material_path
+                            .strip_prefix("builtin/")
+                            .unwrap()
+                            .to_string()
+                    ),
+                    "material ref {} must resolve to Builtin",
+                    mr.material_path
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "scene must contain mesh/material refs");
+
+        let bytes_after = std::fs::read(&path).expect("scene file must still exist");
+        let hash_after = crate::asset_storage::compute_file_hash(&path).expect("hash after");
+        assert_eq!(
+            bytes_after, bytes_before,
+            "scene file bytes must be unchanged"
+        );
+        assert_eq!(hash_after, hash_before, "scene file hash must be unchanged");
     }
 }

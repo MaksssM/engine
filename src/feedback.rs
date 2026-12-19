@@ -50,6 +50,7 @@ pub struct Notification {
     pub message: String,
     pub created_at: Instant,
     pub duration: f32,
+    pub repeat_count: u32,
 }
 
 #[derive(Default)]
@@ -65,13 +66,25 @@ impl NotificationManager {
         title: impl Into<String>,
         message: impl Into<String>,
     ) {
+        let title = title.into();
+        let message = message.into();
+        if let Some(existing) = self.notifications.iter_mut().find(|notification| {
+            notification.level == level
+                && notification.title == title
+                && notification.message == message
+        }) {
+            existing.created_at = Instant::now();
+            existing.repeat_count = existing.repeat_count.saturating_add(1);
+            return;
+        }
         let notif = Notification {
             id: self.next_id,
             level,
-            title: title.into(),
-            message: message.into(),
+            title,
+            message,
             created_at: Instant::now(),
             duration: 4.5,
+            repeat_count: 1,
         };
         self.next_id = self.next_id.wrapping_add(1);
         self.notifications.push(notif);
@@ -528,6 +541,15 @@ mod tests {
         assert_eq!(mgr.notifications.len(), 5);
         assert_eq!(mgr.notifications[0].title, "Title 2");
         assert_eq!(mgr.notifications[4].title, "Title 6");
+    }
+
+    #[test]
+    fn duplicate_notifications_are_coalesced() {
+        let mut mgr = NotificationManager::default();
+        mgr.error("Load Failed", "broken scene");
+        mgr.error("Load Failed", "broken scene");
+        assert_eq!(mgr.notifications.len(), 1);
+        assert_eq!(mgr.notifications[0].repeat_count, 2);
     }
 
     #[test]

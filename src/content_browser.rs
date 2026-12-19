@@ -1,12 +1,16 @@
 //! Content Browser panel: folder tree, asset list with search/filter,
 //! list/grid views, create/import actions and context menu.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use bevy_ecs::world::World;
 use egui::{Color32, RichText, Stroke, Vec2};
 
 use crate::{
+    asset_database::{AssetDatabase, AssetId, RootMatch},
     assets_ui::{AssetKind, classify},
     editor::Editor,
     feedback::TooltipExt,
@@ -14,7 +18,13 @@ use crate::{
 };
 
 /// Render the full Content Browser panel into `ui`.
-pub fn draw_content_browser(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
+pub fn draw_content_browser(
+    editor: &mut Editor,
+    ui: &mut egui::Ui,
+    world: &mut World,
+    asset_database: &mut AssetDatabase,
+    asset_context_load_failed: bool,
+) {
     let _ = fs::create_dir_all(&editor.content_root);
 
     // Keyboard context for the global shortcut block: while the pointer
@@ -64,7 +74,7 @@ pub fn draw_content_browser(editor: &mut Editor, ui: &mut egui::Ui, world: &mut 
             )
             .clicked()
         {
-            editor.import_dummy_resource(&editor.content_dir.clone());
+            editor.import_model_from_disk(&editor.content_dir.clone());
         }
     });
 
@@ -215,7 +225,13 @@ pub fn draw_content_browser(editor: &mut Editor, ui: &mut egui::Ui, world: &mut 
             ))
             .layout(*ui.layout()),
     );
-    draw_folder_tree(editor, &mut tree_ui);
+    draw_folder_tree(
+        editor,
+        &mut tree_ui,
+        world,
+        asset_database,
+        asset_context_load_failed,
+    );
 
     let list_x = ui.cursor().min.x + tree_width;
     let mut list_ui = ui.new_child(
@@ -226,7 +242,13 @@ pub fn draw_content_browser(editor: &mut Editor, ui: &mut egui::Ui, world: &mut 
             ))
             .layout(*ui.layout()),
     );
-    draw_asset_list(editor, &mut list_ui, world);
+    draw_asset_list(
+        editor,
+        &mut list_ui,
+        world,
+        asset_database,
+        asset_context_load_failed,
+    );
 
     if editor
         .content_selected
@@ -237,7 +259,109 @@ pub fn draw_content_browser(editor: &mut Editor, ui: &mut egui::Ui, world: &mut 
     }
 }
 
-fn draw_folder_tree(editor: &mut Editor, ui: &mut egui::Ui) {
+/// One row of the Content Browser asset list, enriched with registry
+/// import state: imported model roots are badged and report their
+/// sub-asset count.
+pub(crate) struct ContentEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_imported_root: bool,
+    pub root_id: Option<AssetId>,
+    pub subasset_count: usize,
+}
+
+/// List `dir`'s immediate entries (files and folders, folders first,
+/// then case-insensitive name — the same order the panel has always
+/// shown) annotated with model-root import state from the registry.
+/// The root lookup is a scan over Model assets only, at UI rate.
+pub(crate) fn list_content_entries_in_project(
+    dir: &Path,
+    registry: &crate::asset_database::AssetRegistry,
+    project_paths: &crate::project_paths::ProjectPaths,
+) -> Vec<ContentEntry> {
+    list_content_entries_impl(dir, registry, Some(&project_paths.project_root))
+}
+
+#[cfg(test)]
+pub(crate) fn list_content_entries(
+    dir: &Path,
+    registry: &crate::asset_database::AssetRegistry,
+) -> Vec<ContentEntry> {
+    list_content_entries_impl(dir, registry, None)
+}
+
+fn list_content_entries_impl(
+    dir: &Path,
+    registry: &crate::asset_database::AssetRegistry,
+    project_root: Option<&Path>,
+) -> Vec<ContentEntry> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Ok(read_dir) = fs::read_dir(dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    let sort_key = |path: &PathBuf| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    dirs.sort_by_key(|p| sort_key(p));
+    files.sort_by_key(|p| sort_key(p));
+
+    dirs.into_iter()
+        .chain(files)
+        .map(|path| {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let is_model_entry = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
+                });
+            let root_id = if is_model_entry {
+                // Only an unambiguous root gets the imported-model
+                // flag; an ambiguous suffix match flags nothing rather
+                // than guessing a root for display purposes.
+                match crate::asset_database::match_model_roots_at(project_root, registry, &path) {
+                    RootMatch::Unique(root) => Some(root),
+                    RootMatch::Ambiguous(_) | RootMatch::None => None,
+                }
+            } else {
+                None
+            };
+            let subasset_count = root_id
+                .map(|id| registry.get_dependencies(id).len())
+                .unwrap_or(0);
+            ContentEntry {
+                is_imported_root: root_id.is_some(),
+                root_id,
+                subasset_count,
+                path,
+                name,
+            }
+        })
+        .collect()
+}
+
+fn draw_folder_tree(
+    editor: &mut Editor,
+    ui: &mut egui::Ui,
+    world: &mut World,
+    asset_database: &mut AssetDatabase,
+    asset_context_load_failed: bool,
+) {
     ui.label(
         RichText::new("Folders")
             .size(10.0)
@@ -248,7 +372,15 @@ fn draw_folder_tree(editor: &mut Editor, ui: &mut egui::Ui) {
         .id_salt("folder_tree_scroll")
         .show(ui, |ui| {
             let root = crate::assets_ui::build_folder_tree(&editor.content_root, 8);
-            draw_tree_node(editor, ui, &root, 0);
+            draw_tree_node(
+                editor,
+                ui,
+                &root,
+                0,
+                world,
+                asset_database,
+                asset_context_load_failed,
+            );
         });
 }
 
@@ -257,6 +389,9 @@ fn draw_tree_node(
     ui: &mut egui::Ui,
     node: &crate::assets_ui::FolderNode,
     depth: usize,
+    world: &mut World,
+    asset_database: &mut AssetDatabase,
+    asset_context_load_failed: bool,
 ) {
     let indent = 8.0 + depth as f32 * 12.0;
     let is_current = editor.content_dir == node.path;
@@ -271,10 +406,10 @@ fn draw_tree_node(
         let (_, text) = editor.renaming.as_mut().unwrap();
         let response = ui.text_edit_singleline(text);
         if response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            editor.commit_rename(false);
+            editor.commit_rename(false, world, asset_database, asset_context_load_failed);
         }
         if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            editor.commit_rename(true);
+            editor.commit_rename(true, world, asset_database, asset_context_load_failed);
         }
         return;
     }
@@ -289,7 +424,15 @@ fn draw_tree_node(
     if !node.children.is_empty() {
         ui.add_space(indent - 8.0);
         for child in &node.children {
-            draw_tree_node(editor, ui, child, depth + 1);
+            draw_tree_node(
+                editor,
+                ui,
+                child,
+                depth + 1,
+                world,
+                asset_database,
+                asset_context_load_failed,
+            );
         }
     }
 }
@@ -336,7 +479,13 @@ fn asset_item(
     response
 }
 
-fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
+fn draw_asset_list(
+    editor: &mut Editor,
+    ui: &mut egui::Ui,
+    world: &mut World,
+    asset_database: &mut AssetDatabase,
+    asset_context_load_failed: bool,
+) {
     ui.label(
         RichText::new("Assets")
             .size(10.0)
@@ -344,18 +493,18 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
     );
     ui.separator();
 
-    let mut entries: Vec<_> = fs::read_dir(&editor.content_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect();
-    entries.sort_by_key(|entry| {
-        (
-            !entry.path().is_dir(),
-            entry.file_name().to_string_lossy().to_lowercase(),
-        )
-    });
+    let content_entries = list_content_entries_in_project(
+        &editor.content_dir,
+        &asset_database.registry,
+        &editor.project_paths,
+    );
+    let selected_root_info: Option<(bool, usize)> =
+        editor.content_selected.as_ref().and_then(|selected| {
+            content_entries
+                .iter()
+                .find(|entry| &entry.path == selected)
+                .map(|entry| (entry.is_imported_root, entry.subasset_count))
+        });
 
     let query = editor.filter.to_lowercase();
     let matches = |path: &std::path::Path| {
@@ -383,22 +532,23 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
             _ => true,
         }
     };
-    let filtered: Vec<PathBuf> = entries
+    let filtered: Vec<ContentEntry> = content_entries
         .into_iter()
-        .map(|entry| entry.path())
-        .filter(|path| matches(path))
+        .filter(|entry| matches(&entry.path))
         .collect();
 
     egui::ScrollArea::vertical()
         .id_salt("asset_list_scroll")
         .show(ui, |ui| {
             if editor.content_list_view {
-                for path in filtered {
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
+                for entry in filtered {
+                    let path = entry.path.clone();
+                    let name = entry.name.clone();
+                    let display_name = if entry.is_imported_root {
+                        format!("{name} (model)")
+                    } else {
+                        name.clone()
+                    };
                     let kind = classify(&path);
                     let is_dir = path.is_dir();
                     let icon = content_icon(&path);
@@ -409,10 +559,20 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                         let (_, text) = editor.renaming.as_mut().unwrap();
                         let response = ui.text_edit_singleline(text);
                         if response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            editor.commit_rename(false);
+                            editor.commit_rename(
+                                false,
+                                world,
+                                asset_database,
+                                asset_context_load_failed,
+                            );
                         }
                         if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            editor.commit_rename(true);
+                            editor.commit_rename(
+                                true,
+                                world,
+                                asset_database,
+                                asset_context_load_failed,
+                            );
                         }
                         ui.label(format!("{}  · {}", icon, kind.label()));
                         continue;
@@ -423,7 +583,7 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                         let selected = editor.content_selected.as_ref() == Some(&path);
                         ui.selectable_label(
                             selected,
-                            format!("{}  {}   · {}", icon, name, kind.label()),
+                            format!("{}  {}   · {}", icon, display_name, kind.label()),
                         )
                     });
                     if item_response.clicked() {
@@ -433,7 +593,7 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                         }
                     }
                     if item_response.double_clicked() {
-                        editor.open_asset(world, &path);
+                        editor.open_asset(world, &path, &asset_database.registry);
                     }
                     item_response.context_menu(|ui| editor.content_context_menu(ui, &path));
                 }
@@ -443,12 +603,14 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                     .num_columns(columns)
                     .spacing([6.0, 8.0])
                     .show(ui, |ui| {
-                        for (index, path) in filtered.iter().enumerate() {
-                            let name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string();
+                        for (index, entry) in filtered.iter().enumerate() {
+                            let path = &entry.path;
+                            let name = entry.name.clone();
+                            let display_name = if entry.is_imported_root {
+                                format!("{name} (model)")
+                            } else {
+                                name.clone()
+                            };
                             let renaming_this =
                                 editor.renaming.as_ref().is_some_and(|(p, _)| p == path);
                             if renaming_this {
@@ -457,12 +619,22 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                                 if response.lost_focus()
                                     || ui.input(|i| i.key_pressed(egui::Key::Escape))
                                 {
-                                    editor.commit_rename(false);
+                                    editor.commit_rename(
+                                        false,
+                                        world,
+                                        asset_database,
+                                        asset_context_load_failed,
+                                    );
                                 }
                                 if response.has_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
-                                    editor.commit_rename(true);
+                                    editor.commit_rename(
+                                        true,
+                                        world,
+                                        asset_database,
+                                        asset_context_load_failed,
+                                    );
                                 }
                                 continue;
                             }
@@ -490,7 +662,7 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                                         ui.set_min_height(70.0);
                                         ui.vertical_centered(|ui| {
                                             ui.label(RichText::new(content_icon(path)).size(29.0));
-                                            ui.label(egui::RichText::new(name).size(11.0));
+                                            ui.label(egui::RichText::new(display_name).size(11.0));
                                             ui.label(
                                                 RichText::new(classify(path).label())
                                                     .size(9.0)
@@ -507,7 +679,7 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                                 }
                             }
                             if item_response.double_clicked() {
-                                editor.open_asset(world, path);
+                                editor.open_asset(world, path, &asset_database.registry);
                             }
                             item_response.context_menu(|ui| editor.content_context_menu(ui, path));
                             if (index + 1) % columns == 0 {
@@ -517,6 +689,14 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                     });
             }
         });
+
+    if let Some((true, subasset_count)) = selected_root_info {
+        ui.label(
+            RichText::new(format!("Imported model: {subasset_count} sub-assets"))
+                .size(10.0)
+                .color(Color32::from_rgb(120, 135, 155)),
+        );
+    }
 
     // Drag & drop target: allow dropping assets onto the current folder to move them
     let _ = world;
@@ -541,6 +721,46 @@ fn draw_asset_list(editor: &mut Editor, ui: &mut egui::Ui, world: &mut World) {
                             target.file_name().unwrap_or_default().to_string_lossy()
                         ),
                     ));
+                    // Keep imported-source registrations pointing at
+                    // the moved file (same core as rename).
+                    match crate::editor::rename_imported_source_in_project(
+                        &mut asset_database.registry,
+                        dropped_path,
+                        &target,
+                        &editor.project_paths,
+                    ) {
+                        Ok(0) => {}
+                        Ok(count) => {
+                            let saved = crate::editor::save_asset_database(
+                                asset_database,
+                                asset_context_load_failed,
+                                &editor.project_paths,
+                            );
+                            if !saved {
+                                editor.log.push((
+                                    "WARN".into(),
+                                    "Asset database NOT saved (load failed or IO error)".into(),
+                                ));
+                            }
+                            editor.log.push((
+                                "INFO".into(),
+                                format!(
+                                    "Updated {count} imported asset source(s) after move{}",
+                                    if saved {
+                                        ""
+                                    } else {
+                                        " (registry changes NOT persisted)"
+                                    }
+                                ),
+                            ));
+                        }
+                        Err(e) => {
+                            editor.log.push((
+                                "ERROR".into(),
+                                format!("Failed to update imported sources after move: {e}"),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -812,5 +1032,58 @@ mod tests {
     #[test]
     fn grid_item_drag_and_drop() {
         exercise_drag_and_drop(true);
+    }
+
+    // --- RE-005 Phase 4: imported-root listing --------------------
+
+    #[test]
+    fn list_content_entries_flags_imported_model_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let fixture = crate::test_support::write_two_mesh_gltf(dir);
+        let model_path = dir.join("model.gltf");
+        std::fs::rename(&fixture, &model_path).unwrap();
+        std::fs::write(dir.join("loose.gltf"), "{}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+
+        let (registry, result) = crate::test_support::import_via_editor(dir, &model_path);
+        let root = result.asset_id;
+
+        let entries = list_content_entries(dir, &registry);
+        let by_name = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("entry {name} must be listed"))
+        };
+
+        let model = by_name("model.gltf");
+        assert!(
+            model.is_imported_root,
+            "imported model must be flagged as root"
+        );
+        assert_eq!(model.root_id, Some(root));
+        assert!(model.subasset_count > 0, "root must report sub-assets");
+        assert_eq!(model.subasset_count, registry.get_dependencies(root).len());
+
+        let loose = by_name("loose.gltf");
+        assert!(!loose.is_imported_root);
+        assert_eq!(loose.root_id, None);
+        assert_eq!(loose.subasset_count, 0);
+
+        let notes = by_name("notes.txt");
+        assert!(!notes.is_imported_root);
+
+        // Sub-asset files (bin/png siblings) are listed as plain
+        // files, never flagged as roots.
+        for name in ["data.bin", "tex.png"] {
+            let entry = by_name(name);
+            assert!(!entry.is_imported_root, "{name} must not be a root entry");
+        }
+        assert_eq!(
+            entries.iter().filter(|e| e.is_imported_root).count(),
+            1,
+            "exactly one imported root in the listing"
+        );
     }
 }

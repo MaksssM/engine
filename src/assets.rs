@@ -136,7 +136,7 @@ impl<T, K: Eq + std::hash::Hash> AssetManager<T, K> {
         self.next_id += 1;
         self.by_asset_id.insert(handle.asset_id(), handle);
         self.assets.insert(handle, Arc::new(asset));
-        self.paths.insert(key, handle);
+        self.insert_key(key, handle);
         handle
     }
 
@@ -144,7 +144,7 @@ impl<T, K: Eq + std::hash::Hash> AssetManager<T, K> {
         let handle = Handle::new(asset_id);
         self.by_asset_id.insert(asset_id, handle);
         self.assets.insert(handle, Arc::new(asset));
-        self.paths.insert(key, handle);
+        self.insert_key(key, handle);
         handle
     }
 
@@ -174,7 +174,24 @@ impl<T, K: Eq + std::hash::Hash> AssetManager<T, K> {
         self.paths.get(key).copied()
     }
 
+    /// Register a key alias for `handle`.
+    ///
+    /// Key ownership is guarded: if `key` already maps to a different
+    /// handle, the existing mapping is kept (and the conflict is
+    /// logged) instead of being stolen. Re-registering the same handle
+    /// is a no-op. Removal (`remove`/`remove_by_asset_id`) detaches
+    /// only keys that actually point at that handle.
     pub fn insert_key(&mut self, key: K, handle: Handle<T>) {
+        if let Some(existing) = self.paths.get(&key)
+            && *existing != handle
+        {
+            tracing::warn!(
+                existing_asset = %existing.asset_id(),
+                requested_asset = %handle.asset_id(),
+                "asset manager key is already owned by a different handle; keeping the existing mapping"
+            );
+            return;
+        }
         self.paths.insert(key, handle);
     }
 
@@ -366,11 +383,42 @@ impl GpuResourceRegistry {
         }
     }
 
-    /// Mark a resource as failed
-    pub fn mark_failed(&mut self, asset_id: AssetId) {
-        if let Some(entry) = self.entries.get_mut(&asset_id) {
-            entry.status = GpuResourceStatus::Failed;
-        }
+    /// Mark an upload as terminally failed for this exact revision.
+    pub fn mark_failed(&mut self, asset_id: AssetId, revision: u64, kind: GpuResourceKind) {
+        let entry = self
+            .entries
+            .entry(asset_id)
+            .or_insert_with(|| GpuResourceEntry {
+                asset_id,
+                revision,
+                kind,
+                handle_id: 0,
+                status: GpuResourceStatus::Failed,
+                size_bytes: 0,
+                last_used: std::time::SystemTime::now(),
+            });
+        entry.revision = revision;
+        entry.kind = kind;
+        entry.status = GpuResourceStatus::Failed;
+        entry.handle_id = 0;
+        entry.size_bytes = 0;
+    }
+
+    /// Whether the requested revision has reached a terminal GPU state.
+    pub fn is_settled(&self, asset_id: AssetId, revision: u64) -> bool {
+        self.entries.get(&asset_id).is_some_and(|entry| {
+            entry.revision == revision
+                && matches!(
+                    entry.status,
+                    GpuResourceStatus::Ready | GpuResourceStatus::Failed
+                )
+        })
+    }
+
+    pub fn is_failed_at_revision(&self, asset_id: AssetId, revision: u64) -> bool {
+        self.entries.get(&asset_id).is_some_and(|entry| {
+            entry.revision == revision && entry.status == GpuResourceStatus::Failed
+        })
     }
 
     /// Mark a resource as unloaded
@@ -589,8 +637,24 @@ impl AssetPipeline {
         // Cache the data
         self.cache.insert(id, bytes);
 
-        // Register in database
-        self.database.registry.register(metadata, None);
+        // Register in database. The id is freshly minted and the
+        // internal path embeds it, so a unique-key conflict is
+        // impossible in practice; `try_register` is used anyway so a
+        // future change can never silently publish a half-mapped
+        // record (P5.2.5.1). The signature stays infallible for API
+        // compatibility: on the unreachable conflict the payload and
+        // cache entries are dropped again and the registry error is
+        // logged loudly instead of being treated as success.
+        if let Err(conflict) = self.database.registry.try_register(metadata, None) {
+            tracing::error!(
+                asset_id = %id,
+                error = %conflict,
+                "asset registration conflicted; rolling back stored payload and cache entry"
+            );
+            let _ = self.storage.remove_asset(id);
+            self.cache.remove(id);
+            return Handle::default();
+        }
 
         Handle::new(id)
     }
@@ -728,5 +792,34 @@ mod tests {
         let parsed_id = AssetId::parse(&id_str);
         assert_eq!(parsed_id, Ok(meta.id));
         assert!(AssetId::parse("invalid-hex").is_err());
+    }
+
+    #[test]
+    fn p525_asset_manager_key_insert_preserves_existing_owner() {
+        let mut manager: AssetManager<u32, String> = AssetManager::default();
+        let first = manager.insert("shared".to_string(), 1);
+        let second = manager.insert("other".to_string(), 2);
+        assert_eq!(manager.get_by_key(&"shared".to_string()), Some(first));
+
+        // Alias registration cannot steal a key from its current owner.
+        manager.insert_key("shared".to_string(), second);
+        assert_eq!(manager.get_by_key(&"shared".to_string()), Some(first));
+        assert_eq!(manager.get_by_key(&"other".to_string()), Some(second));
+
+        // A duplicate-key insert keeps the original key mapping (the new
+        // handle is still retrievable by handle, never by stolen key).
+        let third = manager.insert("shared".to_string(), 3);
+        assert_eq!(manager.get_by_key(&"shared".to_string()), Some(first));
+        assert_eq!(manager.get_ref(third), Some(&3));
+        assert_eq!(manager.get_by_key(&"other".to_string()), Some(second));
+
+        // Removing an owner detaches only keys that point at that handle.
+        manager.remove(first);
+        assert_eq!(manager.get_by_key(&"shared".to_string()), None);
+        assert_eq!(manager.get_by_key(&"other".to_string()), Some(second));
+        manager.remove_by_asset_id(second.asset_id());
+        assert_eq!(manager.get_by_key(&"other".to_string()), None);
+        assert!(manager.get(second).is_none());
+        assert_eq!(manager.get_ref(third), Some(&3));
     }
 }

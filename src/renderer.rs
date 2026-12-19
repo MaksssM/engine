@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -8,7 +8,11 @@ use crate::{
     camera::Camera3D,
     core::components::{CameraMarker, Light, LightKind, MeshRenderer, Visible},
     frustum::Frustum,
-    gltf_importer::{AlphaMode, MeshBounds},
+    gltf_importer::{
+        AlphaMode, MaterialData, MeshBounds, MeshData, MeshVertex, PrimitiveType, TextureData,
+        TextureFilterMode, TextureFormat, TextureRef, TextureSamplerSettings, TextureSemantic,
+        TextureWrapMode,
+    },
     quality::{QualityPreset, ShaderVariant, ShadowFilterSettings, ShadowQuality},
     transform::GlobalTransform,
     ui_new::{Rect, Ui, UiRenderer},
@@ -71,7 +75,7 @@ impl Default for PbrMaterialUniform {
         Self {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             emissive_and_cutoff: [0.0, 0.0, 0.0, 0.5],
-            pbr_factors: [0.0, 0.5, 0.0, 0.0],
+            pbr_factors: [0.0, 0.5, 1.0, 1.0],
             flags: [0, 0, 0, 0],
         }
     }
@@ -116,6 +120,230 @@ fn pack_material_flags(
         AlphaMode::Blend => 2,
     };
     [tex_bits, mode, u32::from(double_sided), 0]
+}
+
+/// A material texture reference is only effective for `tex_coord == 0`:
+/// every other UV set is treated as missing (flags and view resolution),
+/// because the renderer binds a single view per slot sampled with the
+/// mesh's primary UVs.
+pub(crate) fn effective_texture_ref(tex_ref: &Option<TextureRef>) -> Option<&TextureRef> {
+    tex_ref.as_ref().filter(|tr| tr.tex_coord == 0)
+}
+
+fn sanitize_clamped(value: f32, non_finite_replacement: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        non_finite_replacement
+    }
+}
+
+fn sanitize_emissive(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Build the sanitized `PbrMaterialUniform` for `data`.
+///
+/// RE-005 invariant: `pbr_factors.z/w` now carry the material's
+/// normal scale / occlusion strength. Builtin materials keep
+/// `flags == 0`, so their uniform bytes only change in z/w
+/// (0.0 -> 1.0 via `Default`), which the shaders read only under
+/// flag bits 4/8 -- builtin rendering is unchanged.
+pub(crate) fn build_pbr_uniform(data: &MaterialData) -> PbrMaterialUniform {
+    let base_color_factor = [
+        sanitize_clamped(data.base_color_factor[0], 1.0),
+        sanitize_clamped(data.base_color_factor[1], 1.0),
+        sanitize_clamped(data.base_color_factor[2], 1.0),
+        sanitize_clamped(data.base_color_factor[3], 1.0),
+    ];
+    let emissive_and_cutoff = [
+        sanitize_emissive(data.emissive_factor[0]),
+        sanitize_emissive(data.emissive_factor[1]),
+        sanitize_emissive(data.emissive_factor[2]),
+        sanitize_clamped(data.alpha_cutoff, 0.5),
+    ];
+    let metallic = sanitize_clamped(data.metallic_factor, 0.0);
+    let roughness = sanitize_clamped(data.roughness_factor, 1.0);
+    // Finite values (including sign and zero) are preserved exactly.
+    let normal_scale = if data.normal_scale.is_finite() {
+        data.normal_scale
+    } else {
+        1.0
+    };
+    let occlusion_strength = sanitize_clamped(data.occlusion_strength, 1.0);
+    let flags = pack_material_flags(
+        effective_texture_ref(&data.base_color_texture).is_some(),
+        effective_texture_ref(&data.metallic_roughness_texture).is_some(),
+        effective_texture_ref(&data.normal_texture).is_some(),
+        effective_texture_ref(&data.occlusion_texture).is_some(),
+        effective_texture_ref(&data.emissive_texture).is_some(),
+        data.alpha_mode,
+        data.double_sided,
+    );
+    PbrMaterialUniform {
+        base_color_factor,
+        emissive_and_cutoff,
+        pbr_factors: [metallic, roughness, normal_scale, occlusion_strength],
+        flags,
+    }
+}
+
+/// Channel count and bytes-per-channel for a CPU texture format.
+/// `None` for the unsupported 32-bit float formats.
+fn texture_format_shape(format: TextureFormat) -> Option<(usize, usize)> {
+    match format {
+        TextureFormat::R8 => Some((1, 1)),
+        TextureFormat::Rg8 => Some((2, 1)),
+        TextureFormat::Rgb8 => Some((3, 1)),
+        TextureFormat::Rgba8 => Some((4, 1)),
+        TextureFormat::R16 => Some((1, 2)),
+        TextureFormat::Rg16 => Some((2, 2)),
+        TextureFormat::Rgb16 => Some((3, 2)),
+        TextureFormat::Rgba16 => Some((4, 2)),
+        TextureFormat::R32Float
+        | TextureFormat::Rg32Float
+        | TextureFormat::Rgb32Float
+        | TextureFormat::Rgba32Float => None,
+    }
+}
+
+/// Validate `data` and expand it channel-preserving to tightly packed
+/// RGBA8 bytes for upload.
+///
+/// All length validation (with checked arithmetic) happens before any
+/// allocation, so corrupt dimensions error out instead of allocating.
+/// 16-bit samples are reduced with `(v >> 8)`, dropping the low byte;
+/// that loses the low 8 bits relative to a true `v * 255 / 65535`
+/// rescale, which is an accepted, documented precision loss.
+/// 32-bit float formats are rejected.
+pub(crate) fn normalize_texture_to_rgba8(data: &TextureData) -> Result<Vec<u8>, String> {
+    if data.width == 0 || data.height == 0 {
+        return Err(format!(
+            "texture {} has zero dimension {}x{}",
+            data.name, data.width, data.height
+        ));
+    }
+    let Some((channels, channel_bytes)) = texture_format_shape(data.format) else {
+        return Err(format!(
+            "unsupported float texture format {:?} for texture {} ({}x{}): \
+             float textures cannot be uploaded as RGBA8",
+            data.format, data.name, data.width, data.height
+        ));
+    };
+    let bytes_per_pixel = channels * channel_bytes;
+    let pixel_count = (data.width as usize)
+        .checked_mul(data.height as usize)
+        .ok_or_else(|| {
+            format!(
+                "texture {} dimensions {}x{} overflow when computing pixel count",
+                data.name, data.width, data.height
+            )
+        })?;
+    let expected_len = pixel_count.checked_mul(bytes_per_pixel).ok_or_else(|| {
+        format!(
+            "texture {} dimensions {}x{} overflow when computing data length",
+            data.name, data.width, data.height
+        )
+    })?;
+    if data.data.len() != expected_len {
+        return Err(format!(
+            "texture {} data length {} does not match expected {} bytes for {}x{} {:?}",
+            data.name,
+            data.data.len(),
+            expected_len,
+            data.width,
+            data.height,
+            data.format
+        ));
+    }
+    let output_len = pixel_count.checked_mul(4).ok_or_else(|| {
+        format!(
+            "texture {} dimensions {}x{} overflow when computing RGBA8 length",
+            data.name, data.width, data.height
+        )
+    })?;
+    let mut output = Vec::with_capacity(output_len);
+    if channel_bytes == 1 {
+        for pixel in data.data.chunks_exact(bytes_per_pixel) {
+            let rgba = match channels {
+                1 => [pixel[0], 0, 0, 255],
+                2 => [pixel[0], pixel[1], 0, 255],
+                3 => [pixel[0], pixel[1], pixel[2], 255],
+                _ => [pixel[0], pixel[1], pixel[2], pixel[3]],
+            };
+            output.extend_from_slice(&rgba);
+        }
+    } else {
+        // 16-bit samples: (v >> 8) drops the low byte (precision loss,
+        // see the doc comment above).
+        for pixel in data.data.chunks_exact(bytes_per_pixel) {
+            let sample = |channel: usize| -> u8 {
+                let bytes = [pixel[channel * 2], pixel[channel * 2 + 1]];
+                (u16::from_le_bytes(bytes) >> 8) as u8
+            };
+            let rgba = match channels {
+                1 => [sample(0), 0, 0, 255],
+                2 => [sample(0), sample(1), 0, 255],
+                3 => [sample(0), sample(1), sample(2), 255],
+                _ => [sample(0), sample(1), sample(2), sample(3)],
+            };
+            output.extend_from_slice(&rgba);
+        }
+    }
+    Ok(output)
+}
+
+fn wrap_mode_to_wgpu(mode: TextureWrapMode) -> wgpu::AddressMode {
+    match mode {
+        TextureWrapMode::Repeat => wgpu::AddressMode::Repeat,
+        TextureWrapMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
+        TextureWrapMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+    }
+}
+
+fn filter_mode_to_wgpu(mode: TextureFilterMode) -> wgpu::FilterMode {
+    match mode {
+        TextureFilterMode::Nearest => wgpu::FilterMode::Nearest,
+        TextureFilterMode::Linear => wgpu::FilterMode::Linear,
+    }
+}
+
+/// wgpu sampler descriptor for a texture: wrap modes from the glTF
+/// sampler settings (W is always `Repeat`), magnification from
+/// `mag_filter`, and minification/mip filtering plus LOD clamp from
+/// the resolved complete min filter. Single-mip textures clamp LOD
+/// to 0 regardless of the requested filter.
+pub(crate) fn sampler_descriptor_for(
+    settings: &TextureSamplerSettings,
+    mip_levels: u32,
+) -> wgpu::SamplerDescriptor<'static> {
+    let (min_filter, mipmap_filter, lod_max_clamp) = settings.resolved_min_filter().to_wgpu();
+    wgpu::SamplerDescriptor {
+        label: None,
+        address_mode_u: wrap_mode_to_wgpu(settings.wrap_s),
+        address_mode_v: wrap_mode_to_wgpu(settings.wrap_t),
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: filter_mode_to_wgpu(settings.mag_filter),
+        min_filter,
+        mipmap_filter,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: if mip_levels <= 1 { 0.0 } else { lod_max_clamp },
+        compare: None,
+        ..Default::default()
+    }
+}
+
+/// Material texture slot order: `[base, metallic_roughness, normal,
+/// occlusion, emissive]`. Base color and emissive are sRGB; the data
+/// slots (metallic-roughness, normal, occlusion) are linear. This is
+/// fixed by slot -- a texture's own `is_srgb`/semantic never changes
+/// how a slot samples it.
+pub(crate) fn slot_is_srgb(slot_index: usize) -> bool {
+    matches!(slot_index, 0 | 4)
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -189,6 +417,294 @@ fn cube_indices() -> [u16; CUBE_INDEX_COUNT as usize] {
     indices
 }
 
+/// Deterministic id for a builtin (non-registry) asset. Builtins are
+/// uploaded at `Renderer::new` with revision 1 under these ids so GPU
+/// registry entries and shadow fingerprints stay stable across runs.
+pub(crate) fn builtin_asset_id(slot: u64) -> crate::asset_database::AssetId {
+    crate::asset_database::AssetId::from_u64_pair(0x5253_3005_0000_0001, slot)
+}
+
+/// Mesh names resolvable through `builtin/<name>` in a mesh slot.
+pub(crate) const BUILTIN_MESH_NAMES: [&str; 2] = ["cube", "sphere"];
+
+/// Material names resolvable through `builtin/<name>` in a material
+/// slot: the four legacy colors plus the nine PBR validation series
+/// (`Scene::pbr_validation_scene`, scene.rs).
+pub(crate) const BUILTIN_MATERIAL_NAMES: [&str; 13] = [
+    "color",
+    "red",
+    "green",
+    "blue",
+    "pbr_red_plastic",
+    "pbr_polished_metal",
+    "pbr_rough_metal",
+    "pbr_matte_dielectric",
+    "pbr_normal_mapped",
+    "pbr_emissive",
+    "pbr_alpha_mask",
+    "pbr_alpha_blend",
+    "pbr_double_sided",
+];
+
+/// UV-sphere vertices (radius 1, seam-duplicated at `theta = 2π` so
+/// texture coordinates are continuous). Pure geometry; the GPU mesh
+/// is built from [`sphere_mesh_data`].
+fn sphere_vertices() -> Vec<MeshVertex> {
+    const STACKS: u32 = 16;
+    const SLICES: u32 = 24;
+    let mut vertices = Vec::with_capacity(((STACKS + 1) * (SLICES + 1)) as usize);
+    for row in 0..=STACKS {
+        let phi = std::f32::consts::PI * row as f32 / STACKS as f32;
+        for col in 0..=SLICES {
+            let theta = 2.0 * std::f32::consts::PI * col as f32 / SLICES as f32;
+            let normal = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+            // Tangent along increasing theta: `up × normal`, with a
+            // fixed fallback at the poles where that cross product
+            // degenerates.
+            let tangent = Vec3::Y.cross(normal);
+            let tangent = if tangent.length_squared() < 1.0e-8 {
+                Vec3::X
+            } else {
+                tangent.normalize()
+            };
+            vertices.push(MeshVertex {
+                position: normal.to_array(),
+                normal: normal.to_array(),
+                tex_coords: [col as f32 / SLICES as f32, row as f32 / STACKS as f32],
+                tangent: [tangent.x, tangent.y, tangent.z, 1.0],
+            });
+        }
+    }
+    vertices
+}
+
+fn sphere_indices() -> Vec<u32> {
+    const STACKS: u32 = 16;
+    const SLICES: u32 = 24;
+    let row = SLICES + 1;
+    let mut indices = Vec::with_capacity((STACKS * SLICES * 6) as usize);
+    for r in 0..STACKS {
+        for c in 0..SLICES {
+            let a = r * row + c;
+            let b = a + 1;
+            let d = a + row;
+            let e = d + 1;
+            indices.extend_from_slice(&[a, d, b, b, d, e]);
+        }
+    }
+    indices
+}
+
+/// CPU payload for `builtin/sphere` (no material of its own; the
+/// `MeshRenderer` material slot decides shading).
+fn sphere_mesh_data() -> MeshData {
+    let vertices = sphere_vertices();
+    let points: Vec<Vec3> = vertices.iter().map(|v| Vec3::from(v.position)).collect();
+    MeshData {
+        vertices,
+        indices: sphere_indices(),
+        primitive_type: PrimitiveType::Triangles,
+        bounds: MeshBounds::from_finite_points(&points).unwrap_or(MeshBounds::EMPTY),
+        name: "builtin/sphere".to_string(),
+        material: None,
+    }
+}
+
+/// Texture payload for a builtin: hard Nearest/Clamp sampling so the
+/// checker alpha quadrants stay crisp under the alpha-mask discard.
+fn builtin_texture_data(
+    name: &str,
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+    is_srgb: bool,
+    semantic: TextureSemantic,
+) -> TextureData {
+    TextureData {
+        name: name.to_string(),
+        width,
+        height,
+        format: TextureFormat::Rgba8,
+        data,
+        is_srgb,
+        sampler: TextureSamplerSettings {
+            wrap_s: TextureWrapMode::ClampToEdge,
+            wrap_t: TextureWrapMode::ClampToEdge,
+            mag_filter: TextureFilterMode::Nearest,
+            min_filter: TextureFilterMode::Nearest,
+            mipmap_filter: TextureFilterMode::Nearest,
+            min_filter_complete: Some(crate::gltf_importer::TextureMinFilter::Nearest),
+        },
+        semantic: Some(semantic),
+    }
+}
+
+/// `MaterialData` for one `builtin/pbr_*` series entry. `scene.rs`
+/// carries only names/positions for the validation scene (no factor
+/// values), so the factors here are the canonical distinct values
+/// for the series: saturated plastic, polished/rough metals, matte
+/// dielectric, flat-normal perturbation, strong emissive, checker
+/// alpha mask, half-alpha blend, double-sided ochre.
+fn builtin_pbr_material_data(
+    name: &str,
+    checker_id: crate::asset_database::AssetId,
+    flat_normal_id: crate::asset_database::AssetId,
+) -> MaterialData {
+    let checker_ref = TextureRef {
+        texture_id: checker_id,
+        tex_coord: 0,
+    };
+    let flat_ref = TextureRef {
+        texture_id: flat_normal_id,
+        tex_coord: 0,
+    };
+    let (base, metallic, roughness, base_tex, normal_tex, emissive, alpha_mode, double_sided) =
+        match name {
+            "pbr_red_plastic" => (
+                [0.85, 0.08, 0.06, 1.0],
+                0.0,
+                0.35,
+                None,
+                None,
+                [0.0; 3],
+                AlphaMode::Opaque,
+                false,
+            ),
+            "pbr_polished_metal" => (
+                [0.95, 0.96, 0.98, 1.0],
+                1.0,
+                0.08,
+                None,
+                None,
+                [0.0; 3],
+                AlphaMode::Opaque,
+                false,
+            ),
+            "pbr_rough_metal" => (
+                [0.72, 0.73, 0.75, 1.0],
+                0.95,
+                0.6,
+                None,
+                None,
+                [0.0; 3],
+                AlphaMode::Opaque,
+                false,
+            ),
+            "pbr_matte_dielectric" => (
+                [0.88, 0.82, 0.70, 1.0],
+                0.0,
+                0.95,
+                None,
+                None,
+                [0.0; 3],
+                AlphaMode::Opaque,
+                false,
+            ),
+            "pbr_normal_mapped" => (
+                [0.65, 0.65, 0.68, 1.0],
+                0.0,
+                0.55,
+                None,
+                Some(flat_ref),
+                [0.0; 3],
+                AlphaMode::Opaque,
+                false,
+            ),
+            "pbr_emissive" => (
+                [0.12, 0.12, 0.12, 1.0],
+                0.0,
+                0.6,
+                None,
+                None,
+                [2.5, 0.2, 0.08],
+                AlphaMode::Opaque,
+                false,
+            ),
+            "pbr_alpha_mask" => (
+                [0.25, 0.75, 0.35, 1.0],
+                0.0,
+                0.6,
+                Some(checker_ref),
+                None,
+                [0.0; 3],
+                AlphaMode::Mask,
+                false,
+            ),
+            "pbr_alpha_blend" => (
+                [0.30, 0.45, 0.95, 0.5],
+                0.0,
+                0.4,
+                None,
+                None,
+                [0.0; 3],
+                AlphaMode::Blend,
+                false,
+            ),
+            "pbr_double_sided" => (
+                [0.95, 0.65, 0.18, 1.0],
+                0.0,
+                0.55,
+                None,
+                None,
+                [0.0; 3],
+                AlphaMode::Opaque,
+                true,
+            ),
+            _ => (
+                [1.0, 1.0, 1.0, 1.0],
+                0.0,
+                0.5,
+                None,
+                None,
+                [0.0; 3],
+                AlphaMode::Opaque,
+                false,
+            ),
+        };
+    MaterialData {
+        name: name.to_string(),
+        base_color_factor: base,
+        metallic_factor: metallic,
+        roughness_factor: roughness,
+        base_color_texture: base_tex,
+        metallic_roughness_texture: None,
+        normal_texture: normal_tex,
+        occlusion_texture: None,
+        emissive_texture: None,
+        emissive_factor: emissive,
+        alpha_mode,
+        alpha_cutoff: 0.5,
+        double_sided,
+        normal_scale: 1.0,
+        occlusion_strength: 1.0,
+    }
+}
+
+/// `MaterialData` for a `builtin/pbr_*` name (the nine-entry PBR
+/// series), or `None` for any other name — including the legacy
+/// `color`/`red`/`green`/`blue` builtins, which have no PBR data.
+/// Texture slots reuse the checker/flat-normal builtin ids
+/// (`register_builtins` slots 2 and 3) so the returned data matches
+/// what `Renderer::new` registers.
+pub(crate) fn builtin_material_data(name: &str) -> Option<MaterialData> {
+    match name {
+        "pbr_red_plastic"
+        | "pbr_polished_metal"
+        | "pbr_rough_metal"
+        | "pbr_matte_dielectric"
+        | "pbr_normal_mapped"
+        | "pbr_emissive"
+        | "pbr_alpha_mask"
+        | "pbr_alpha_blend"
+        | "pbr_double_sided" => Some(builtin_pbr_material_data(
+            name,
+            builtin_asset_id(2),
+            builtin_asset_id(3),
+        )),
+        _ => None,
+    }
+}
+
 type ModelKey = (u64, u64);
 
 pub struct MeshAsset {
@@ -203,10 +719,102 @@ pub struct MeshAsset {
     pub(crate) model_bind_groups: HashMap<ModelKey, wgpu::BindGroup>,
 }
 
+/// Device-only GPU mesh creation from CPU `MeshData` (Phase 3
+/// extraction from `upload_mesh`): allocates the vertex/index
+/// buffers and computes bounds, with no manager/registry side
+/// effects. Returns the asset plus its approximate GPU byte size
+/// for registry accounting. Geometry with non-finite positions
+/// becomes a non-drawable placeholder (one zero vertex, zero
+/// indices, `MeshBounds::EMPTY`) instead of reaching the GPU,
+/// where NaN clip coordinates are driver-dependent.
+pub(crate) fn create_mesh_asset(
+    device: &wgpu::Device,
+    model_layout: &wgpu::BindGroupLayout,
+    asset_id: crate::asset_database::AssetId,
+    mesh_data: &MeshData,
+) -> (MeshAsset, usize) {
+    let has_non_finite_position = Renderer::mesh_data_has_non_finite_positions(mesh_data);
+    if has_non_finite_position {
+        eprintln!(
+            "[bounds] upload_mesh: asset {asset_id} has non-finite vertex positions; \
+             uploading placeholder geometry with drawing disabled"
+        );
+    }
+    let vertices: Vec<Vertex> = if has_non_finite_position {
+        vec![Vertex::default()]
+    } else {
+        mesh_data
+            .vertices
+            .iter()
+            .map(|mv| Vertex {
+                position: mv.position,
+                color: [1.0, 1.0, 1.0],
+                normal: mv.normal,
+                uv: mv.tex_coords,
+                tangent: mv.tangent,
+            })
+            .collect()
+    };
+    let vertex_bytes: &[u8] = bytemuck::cast_slice(&vertices);
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("mesh vertices {}", asset_id)),
+        contents: vertex_bytes,
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+
+    let fits_u16 = mesh_data.indices.iter().all(|&idx| idx <= u16::MAX as u32);
+    let (index_buffer, index_format, index_bytes_len) = if fits_u16 {
+        let indices_u16: Vec<u16> = mesh_data.indices.iter().map(|&i| i as u16).collect();
+        let index_bytes: &[u8] = bytemuck::cast_slice(&indices_u16);
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("mesh indices {}", asset_id)),
+            contents: index_bytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        (buf, wgpu::IndexFormat::Uint16, index_bytes.len())
+    } else {
+        let index_bytes: &[u8] = bytemuck::cast_slice(&mesh_data.indices);
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("mesh indices {}", asset_id)),
+            contents: index_bytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        (buf, wgpu::IndexFormat::Uint32, index_bytes.len())
+    };
+
+    let mesh_asset = MeshAsset {
+        vertex_buffer,
+        index_buffer,
+        index_count: if has_non_finite_position {
+            0
+        } else {
+            mesh_data.indices.len() as u32
+        },
+        vertex_count: if has_non_finite_position {
+            0
+        } else {
+            mesh_data.vertices.len() as u32
+        },
+        index_format,
+        bounds: if has_non_finite_position {
+            MeshBounds::EMPTY
+        } else {
+            Renderer::upload_bounds(mesh_data)
+        },
+        model_layout: model_layout.clone(),
+        model_buffers: HashMap::new(),
+        model_bind_groups: HashMap::new(),
+    };
+    let gpu_bytes = vertex_bytes.len() + index_bytes_len;
+    (mesh_asset, gpu_bytes)
+}
+
 pub struct MaterialAsset {
     pub pipeline_1x: wgpu::RenderPipeline,
+    pub pipeline_no_cull_1x: wgpu::RenderPipeline,
     pub wireframe_pipeline_1x: wgpu::RenderPipeline,
     pub pipeline_4x: wgpu::RenderPipeline,
+    pub pipeline_no_cull_4x: wgpu::RenderPipeline,
     pub wireframe_pipeline_4x: wgpu::RenderPipeline,
     pub material_buffer: wgpu::Buffer,
     pub material_bind_group: wgpu::BindGroup,
@@ -224,16 +832,25 @@ pub struct MaterialAsset {
     /// rebuild this bind group and revisions enter the shadow
     /// fingerprint.
     pub texture_asset_ids: [Option<crate::asset_database::AssetId>; 5],
-    /// Texture views in bind-group order (base, metallic-roughness,
-    /// normal, occlusion, emissive) and the shared sampler, retained
-    /// so the bind group can be rebuilt when a texture is replaced.
+    /// Registry revisions represented by each active material slot. Zero means
+    /// the semantic fallback view is active for that slot.
+    pub texture_revisions: [u64; 5],
+    /// Texture views and samplers in bind-group order (base,
+    /// metallic-roughness, normal, occlusion, emissive), retained so
+    /// the bind group can be rebuilt atomically when a texture is
+    /// replaced. `texture_asset_ids` holds effective ids only
+    /// (`tex_coord == 0` references), so rebinding from ids alone is
+    /// exact.
     pub texture_views: [wgpu::TextureView; 5],
-    pub material_sampler: wgpu::Sampler,
+    pub texture_samplers: [wgpu::Sampler; 5],
 }
 
 pub struct TextureAsset {
     pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
+    /// sRGB view of `texture` (for base-color/emissive slots).
+    pub view_srgb: wgpu::TextureView,
+    /// Linear view of the same texture (for data slots).
+    pub view_linear: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
     pub bind_group: Option<wgpu::BindGroup>,
     pub width: u32,
@@ -243,6 +860,438 @@ pub struct TextureAsset {
     pub mip_levels: u32,
     /// Upload revision this GPU texture was created from.
     pub revision: u64,
+}
+
+/// The six scene pipelines every uploaded material clones. Hoisted
+/// onto `Renderer` at construction so `upload_material` never has to
+/// look them up (or panic) through the cube material.
+#[derive(Clone)]
+pub(crate) struct MaterialPipelines {
+    pub pipeline_1x: wgpu::RenderPipeline,
+    pub pipeline_no_cull_1x: wgpu::RenderPipeline,
+    pub wireframe_pipeline_1x: wgpu::RenderPipeline,
+    pub pipeline_4x: wgpu::RenderPipeline,
+    pub pipeline_no_cull_4x: wgpu::RenderPipeline,
+    pub wireframe_pipeline_4x: wgpu::RenderPipeline,
+}
+
+/// CPU-side summary of an uploaded material for editor/runtime
+/// inspection, copied from the metadata retained on `MaterialAsset`.
+/// `texture_uploaded[i]` is true when slot `i` names a texture asset
+/// that is currently uploaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MaterialSummary {
+    pub alpha_mode: crate::gltf_importer::AlphaMode,
+    pub double_sided: bool,
+    pub alpha_cutoff: f32,
+    pub base_color_factor: [f32; 4],
+    pub texture_asset_ids: [Option<crate::asset_database::AssetId>; 5],
+    pub texture_revisions: [u64; 5],
+    pub texture_uploaded: [bool; 5],
+}
+
+/// Per-slot textures resolved for a material bind group: effective
+/// asset ids, the slot-appropriate views, and the per-slot samplers
+/// (the resolved texture's own sampler, or the fallback sampler for
+/// unresolved slots).
+#[derive(Clone)]
+pub(crate) struct ResolvedMaterialTextures {
+    pub ids: [Option<crate::asset_database::AssetId>; 5],
+    pub views: [wgpu::TextureView; 5],
+    pub samplers: [wgpu::Sampler; 5],
+    pub revisions: [u64; 5],
+}
+
+/// Standalone 1x1 fallback views for unresolved material slots:
+/// white for base/metallic-roughness/occlusion, flat normal for
+/// normal, black for emissive.
+pub(crate) struct FallbackTextureViews {
+    pub white: wgpu::TextureView,
+    pub normal: wgpu::TextureView,
+    pub black: wgpu::TextureView,
+}
+
+impl FallbackTextureViews {
+    pub(crate) fn view_for_slot(&self, slot_index: usize) -> wgpu::TextureView {
+        match slot_index {
+            2 => self.normal.clone(),
+            4 => self.black.clone(),
+            _ => self.white.clone(),
+        }
+    }
+}
+
+/// Resolve a material's five texture slots against the uploaded
+/// texture assets. A slot resolves only when its reference is
+/// effective (`tex_coord == 0`) and the texture is uploaded;
+/// otherwise it falls back to `fallbacks`/`fallback_sampler`.
+pub(crate) fn resolve_material_textures(
+    data: &MaterialData,
+    textures: &AssetManager<TextureAsset>,
+    fallbacks: &FallbackTextureViews,
+    fallback_sampler: &wgpu::Sampler,
+) -> ResolvedMaterialTextures {
+    let ids = [
+        effective_texture_ref(&data.base_color_texture).map(|tr| tr.texture_id),
+        effective_texture_ref(&data.metallic_roughness_texture).map(|tr| tr.texture_id),
+        effective_texture_ref(&data.normal_texture).map(|tr| tr.texture_id),
+        effective_texture_ref(&data.occlusion_texture).map(|tr| tr.texture_id),
+        effective_texture_ref(&data.emissive_texture).map(|tr| tr.texture_id),
+    ];
+    resolve_material_textures_from_ids(ids, textures, fallbacks, fallback_sampler)
+}
+
+/// `resolve_material_textures` for already-extracted effective ids
+/// (used when rebinding a material whose `MaterialData` is gone).
+pub(crate) fn resolve_material_textures_from_ids(
+    ids: [Option<crate::asset_database::AssetId>; 5],
+    textures: &AssetManager<TextureAsset>,
+    fallbacks: &FallbackTextureViews,
+    fallback_sampler: &wgpu::Sampler,
+) -> ResolvedMaterialTextures {
+    let mut views = std::array::from_fn(|slot| fallbacks.view_for_slot(slot));
+    let mut samplers = std::array::from_fn(|_| fallback_sampler.clone());
+    let mut revisions = [0u64; 5];
+    for slot in 0..5 {
+        let texture = ids[slot]
+            .and_then(|asset_id| textures.get_by_asset_id(asset_id))
+            .and_then(|handle| textures.get_ref(handle));
+        if let Some(texture) = texture {
+            revisions[slot] = texture.revision;
+            views[slot] = if slot_is_srgb(slot) {
+                texture.view_srgb.clone()
+            } else {
+                texture.view_linear.clone()
+            };
+            samplers[slot] = texture.sampler.clone();
+        }
+    }
+    ResolvedMaterialTextures {
+        ids,
+        views,
+        samplers,
+        revisions,
+    }
+}
+
+/// The 11-binding material layout (uniform + 5 texture/sampler
+/// pairs), shared by the scene and shadow pipeline layouts.
+pub(crate) fn create_material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("material pbr layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // base_color texture + sampler
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            // metallic_roughness texture + sampler
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            // normal texture + sampler
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            // occlusion texture + sampler
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            // emissive texture + sampler
+            wgpu::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+/// Build a material bind group from per-slot views/samplers.
+pub(crate) fn build_material_bind_group(
+    device: &wgpu::Device,
+    material_buffer: &wgpu::Buffer,
+    layout: &wgpu::BindGroupLayout,
+    views: &[wgpu::TextureView; 5],
+    samplers: &[wgpu::Sampler; 5],
+    label: Option<&str>,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: material_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&views[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&samplers[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&views[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&samplers[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&views[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&samplers[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&views[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(&samplers[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(&views[4]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::Sampler(&samplers[4]),
+            },
+        ],
+    })
+}
+
+/// Atomically rebind `material` onto `views`/`samplers`: the new
+/// bind group is built first and only then assigned together with
+/// the retained views/samplers, so a failure mid-rebuild can never
+/// leave views that disagree with the live bind group.
+pub(crate) fn rebuild_material_bind_group(
+    device: &wgpu::Device,
+    material: &mut MaterialAsset,
+    views: [wgpu::TextureView; 5],
+    samplers: [wgpu::Sampler; 5],
+    revisions: [u64; 5],
+) {
+    let bind_group = build_material_bind_group(
+        device,
+        &material.material_buffer,
+        &material.material_bind_group_layout,
+        &views,
+        &samplers,
+        Some("material bind group (texture refreshed)"),
+    );
+    material.texture_views = views;
+    material.texture_samplers = samplers;
+    material.texture_revisions = revisions;
+    material.material_bind_group = bind_group;
+}
+
+/// Create a GPU texture asset from CPU data: normalize to RGBA8,
+/// upload single-mip, and create both the sRGB and linear views
+/// plus the sampler from the texture's own settings. No registry
+/// or manager state is touched (validation errors leave any
+/// previous asset intact).
+pub(crate) fn create_texture_asset(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: &TextureData,
+    revision: u64,
+) -> Result<TextureAsset, String> {
+    let rgba8 = normalize_texture_to_rgba8(data)?;
+    let width = data.width;
+    let height = data.height;
+    let bytes_per_row = width.checked_mul(4).ok_or_else(|| {
+        format!(
+            "texture {} width {} overflows bytes_per_row",
+            data.name, width
+        )
+    })?;
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(data.name.as_str()),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba8,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    let view_srgb = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        ..Default::default()
+    });
+    let view_linear = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        ..Default::default()
+    });
+    let sampler = device.create_sampler(&sampler_descriptor_for(&data.sampler, 1));
+    Ok(TextureAsset {
+        texture,
+        view_srgb,
+        view_linear,
+        sampler,
+        bind_group: None,
+        width,
+        height,
+        // Diagnostics only: slot choice (sRGB vs linear view) is
+        // fixed by `slot_is_srgb`, never by this flag.
+        is_srgb: data.is_srgb,
+        is_normal_map: data.semantic == Some(TextureSemantic::NormalMap),
+        mip_levels: 1,
+        revision,
+    })
+}
+
+/// Create a GPU material asset: sanitized uniform buffer + bind
+/// group over the resolved per-slot textures. The production
+/// upload path and device-level tests share this constructor.
+pub(crate) fn create_material_asset(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: &MaterialData,
+    resolved: &ResolvedMaterialTextures,
+    layout: &wgpu::BindGroupLayout,
+    pipelines: &MaterialPipelines,
+) -> MaterialAsset {
+    let uniform = build_pbr_uniform(data);
+    let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("material pbr"),
+        size: std::mem::size_of::<PbrMaterialUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&material_buffer, 0, bytemuck::bytes_of(&uniform));
+    let material_bind_group = build_material_bind_group(
+        device,
+        &material_buffer,
+        layout,
+        &resolved.views,
+        &resolved.samplers,
+        Some("material bind group"),
+    );
+    MaterialAsset {
+        pipeline_1x: pipelines.pipeline_1x.clone(),
+        pipeline_no_cull_1x: pipelines.pipeline_no_cull_1x.clone(),
+        wireframe_pipeline_1x: pipelines.wireframe_pipeline_1x.clone(),
+        pipeline_4x: pipelines.pipeline_4x.clone(),
+        pipeline_no_cull_4x: pipelines.pipeline_no_cull_4x.clone(),
+        wireframe_pipeline_4x: pipelines.wireframe_pipeline_4x.clone(),
+        material_buffer,
+        material_bind_group,
+        material_bind_group_layout: layout.clone(),
+        alpha_mode: data.alpha_mode,
+        double_sided: data.double_sided,
+        // CPU metadata mirrors the sanitized GPU uniform so shadow
+        // fingerprinting matches what the shaders see.
+        alpha_cutoff: uniform.emissive_and_cutoff[3],
+        base_color_factor: uniform.base_color_factor,
+        texture_asset_ids: resolved.ids,
+        texture_revisions: resolved.revisions,
+        texture_views: resolved.views.clone(),
+        texture_samplers: resolved.samplers.clone(),
+    }
 }
 
 #[derive(Component, Clone, Copy, PartialEq)]
@@ -695,10 +1744,101 @@ pub fn collect_renderable_gpu_keys_into(world: &mut World, out: &mut Vec<(u64, u
     );
 }
 
+/// Serializes GPU device *creation* across parallel tests. Creating
+/// dozens of wgpu devices concurrently stalls this driver stack
+/// (observed: default-parallel `cargo test` never finishes), while
+/// execution on already-created devices parallelizes fine. The lock
+/// is only ever held around instance/adapter/device creation, never
+/// around test bodies.
+#[cfg(test)]
+static GPU_TEST_CREATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn gpu_test_creation_guard() -> std::sync::MutexGuard<'static, ()> {
+    GPU_TEST_CREATION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Shared skip-safe GPU test device: created once per test process
+/// (serialized through [`GPU_TEST_CREATION_LOCK`] via `OnceLock`
+/// initialization), then cloned into every caller. `None` only when
+/// no adapter/device can be created; callers `eprintln!` + return.
+/// Per-test GPU resources (buffers, textures, pipelines, bind groups)
+/// are still created fresh on the shared device/queue, so tests stay
+/// isolated from each other. Features are intentionally empty, matching
+/// the historical helpers — tests needing `TIMESTAMP_QUERY` create
+/// their own backend-scoped device under the creation lock (see the
+/// RE-003 probe/roundtrip tests).
+#[cfg(test)]
+fn shared_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    static CELL: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
+        std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        let _guard = gpu_test_creation_guard();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("shared test device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .ok()
+    })
+    .clone()
+}
+
+/// RE-005 skip-safe GPU test device: one attempt, no surface.
+/// `None` only when no adapter/device can be created; callers
+/// `eprintln!` + return. Once `Some`, tests hard-assert. Delegates
+/// to the process-wide shared device (see [`shared_gpu_test_device`]).
+#[cfg(test)]
+fn try_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    shared_gpu_test_device()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transform::Transform;
+
+    #[test]
+    fn negative_resolution_cache_is_epoch_root_scoped_and_bounded() {
+        let mut cache = RenderableResolutionCache::default();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let root_a = std::path::Path::new("C:/project-a");
+        let root_b = std::path::Path::new("C:/project-b");
+        let first = resolve_ref_cached(&mut cache, &registry, "missing.glb", false, Some(root_a));
+        let second = resolve_ref_cached(&mut cache, &registry, "missing.glb", false, Some(root_a));
+        assert_eq!(first, RefResolution::Missing);
+        assert_eq!(second, first);
+        assert_eq!(cache.negative_len(), 1);
+        let _ = resolve_ref_cached(&mut cache, &registry, "missing.glb", false, Some(root_b));
+        assert_eq!(cache.negative_len(), 2);
+        for index in 0..1100 {
+            let _ = resolve_ref_cached(
+                &mut cache,
+                &registry,
+                &format!("missing-{index}.glb"),
+                false,
+                Some(root_a),
+            );
+        }
+        assert!(cache.negative_len() <= NegativeResolutionCache::MAX_ENTRIES);
+        cache.clear_negative();
+        assert_eq!(cache.negative_len(), 0);
+    }
 
     #[test]
     fn renderer_snapshot_filters_hidden_entities() {
@@ -836,6 +1976,836 @@ mod tests {
         );
     }
 
+    fn phase2_material_data() -> MaterialData {
+        MaterialData {
+            name: "phase2 test material".to_string(),
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+        }
+    }
+
+    fn phase2_texture_ref(tex_coord: u32) -> TextureRef {
+        TextureRef {
+            texture_id: crate::asset_database::AssetId::new(),
+            tex_coord,
+        }
+    }
+
+    fn phase2_texture_data(
+        format: TextureFormat,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    ) -> TextureData {
+        TextureData {
+            name: "phase2 test texture".to_string(),
+            width,
+            height,
+            format,
+            data,
+            is_srgb: false,
+            sampler: TextureSamplerSettings::default(),
+            semantic: None,
+        }
+    }
+
+    #[test]
+    fn build_pbr_uniform_packs_sanitized_factors() {
+        let mut data = phase2_material_data();
+        data.base_color_factor = [0.25, 0.5, 0.75, 0.125];
+        data.emissive_factor = [2.0, 0.5, 0.0];
+        data.alpha_cutoff = 0.25;
+        data.metallic_factor = 0.3;
+        data.roughness_factor = 0.7;
+        data.normal_scale = -2.5;
+        data.occlusion_strength = 0.4;
+        data.alpha_mode = AlphaMode::Mask;
+        data.double_sided = true;
+        let uniform = build_pbr_uniform(&data);
+        assert_eq!(uniform.base_color_factor, [0.25, 0.5, 0.75, 0.125]);
+        // Emissive values above 1.0 are preserved.
+        assert_eq!(uniform.emissive_and_cutoff, [2.0, 0.5, 0.0, 0.25]);
+        assert_eq!(uniform.pbr_factors, [0.3, 0.7, -2.5, 0.4]);
+        assert_eq!(uniform.flags, [0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn build_pbr_uniform_sanitizes_non_finite_and_out_of_range() {
+        let mut data = phase2_material_data();
+        data.base_color_factor = [f32::NAN, f32::INFINITY, -1.0, 2.0];
+        data.emissive_factor = [f32::NAN, -0.5, f32::INFINITY];
+        data.alpha_cutoff = f32::NAN;
+        data.metallic_factor = f32::INFINITY;
+        data.roughness_factor = f32::NAN;
+        data.normal_scale = f32::INFINITY;
+        data.occlusion_strength = f32::NAN;
+        let uniform = build_pbr_uniform(&data);
+        assert_eq!(uniform.base_color_factor, [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(uniform.emissive_and_cutoff, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(uniform.pbr_factors, [0.0, 1.0, 1.0, 1.0]);
+
+        data.base_color_factor = [2.0, -1.0, 0.5, 1.0];
+        data.emissive_factor = [2.5, -1.0, 0.5];
+        data.alpha_cutoff = 2.0;
+        data.metallic_factor = -1.0;
+        data.roughness_factor = 2.0;
+        data.normal_scale = 0.0;
+        data.occlusion_strength = -1.0;
+        let uniform = build_pbr_uniform(&data);
+        assert_eq!(uniform.base_color_factor, [1.0, 0.0, 0.5, 1.0]);
+        assert_eq!(uniform.emissive_and_cutoff, [2.5, 0.0, 0.5, 1.0]);
+        assert_eq!(uniform.pbr_factors[0], 0.0);
+        assert_eq!(uniform.pbr_factors[1], 1.0);
+        // Finite normal scale is preserved exactly, including zero.
+        assert_eq!(uniform.pbr_factors[2], 0.0);
+        assert_eq!(uniform.pbr_factors[3], 0.0);
+
+        data.alpha_cutoff = -1.0;
+        data.normal_scale = f32::NEG_INFINITY;
+        let uniform = build_pbr_uniform(&data);
+        assert_eq!(uniform.emissive_and_cutoff[3], 0.0);
+        assert_eq!(uniform.pbr_factors[2], 1.0);
+    }
+
+    #[test]
+    fn build_pbr_uniform_flags_follow_effective_texture_refs() {
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(phase2_texture_ref(0));
+        data.metallic_roughness_texture = Some(phase2_texture_ref(0));
+        data.normal_texture = Some(phase2_texture_ref(0));
+        data.occlusion_texture = Some(phase2_texture_ref(0));
+        data.emissive_texture = Some(phase2_texture_ref(0));
+        assert_eq!(build_pbr_uniform(&data).flags[0], 31);
+
+        // tex_coord != 0 is treated as missing in every slot.
+        data.base_color_texture = Some(phase2_texture_ref(1));
+        data.metallic_roughness_texture = Some(phase2_texture_ref(2));
+        data.normal_texture = Some(phase2_texture_ref(1));
+        data.occlusion_texture = Some(phase2_texture_ref(3));
+        data.emissive_texture = Some(phase2_texture_ref(1));
+        assert_eq!(build_pbr_uniform(&data).flags[0], 0);
+
+        data.normal_texture = Some(phase2_texture_ref(0));
+        assert_eq!(build_pbr_uniform(&data).flags[0], 4);
+    }
+
+    #[test]
+    fn normalize_texture_to_rgba8_expands_8bit_formats() {
+        let r = phase2_texture_data(TextureFormat::R8, 2, 1, vec![10, 20]);
+        assert_eq!(
+            normalize_texture_to_rgba8(&r).unwrap(),
+            vec![10, 0, 0, 255, 20, 0, 0, 255]
+        );
+        let rg = phase2_texture_data(TextureFormat::Rg8, 1, 1, vec![10, 20]);
+        assert_eq!(
+            normalize_texture_to_rgba8(&rg).unwrap(),
+            vec![10, 20, 0, 255]
+        );
+        let rgb = phase2_texture_data(TextureFormat::Rgb8, 1, 2, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            normalize_texture_to_rgba8(&rgb).unwrap(),
+            vec![1, 2, 3, 255, 4, 5, 6, 255]
+        );
+        let rgba_data = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let rgba = phase2_texture_data(TextureFormat::Rgba8, 2, 1, rgba_data.clone());
+        assert_eq!(normalize_texture_to_rgba8(&rgba).unwrap(), rgba_data);
+    }
+
+    #[test]
+    fn normalize_texture_to_rgba8_converts_16bit_and_rejects_float() {
+        // u16 LE samples reduced via (v >> 8): 0x1234 -> 0x12, 0xFF00 -> 0xFF.
+        let r16 = phase2_texture_data(TextureFormat::R16, 2, 1, vec![0x34, 0x12, 0x00, 0xFF]);
+        assert_eq!(
+            normalize_texture_to_rgba8(&r16).unwrap(),
+            vec![0x12, 0, 0, 255, 0xFF, 0, 0, 255]
+        );
+        let rg16 = phase2_texture_data(TextureFormat::Rg16, 1, 1, vec![0x02, 0x01, 0x04, 0x03]);
+        assert_eq!(
+            normalize_texture_to_rgba8(&rg16).unwrap(),
+            vec![0x01, 0x03, 0, 255]
+        );
+        let rgb16 = phase2_texture_data(
+            TextureFormat::Rgb16,
+            1,
+            1,
+            vec![0xFF, 0x00, 0x00, 0x80, 0x34, 0x12],
+        );
+        assert_eq!(
+            normalize_texture_to_rgba8(&rgb16).unwrap(),
+            vec![0x00, 0x80, 0x12, 255]
+        );
+        let rgba16 = phase2_texture_data(
+            TextureFormat::Rgba16,
+            1,
+            1,
+            vec![0xFF, 0x00, 0x00, 0xFF, 0x34, 0x12, 0xCD, 0xAB],
+        );
+        assert_eq!(
+            normalize_texture_to_rgba8(&rgba16).unwrap(),
+            vec![0x00, 0xFF, 0x12, 0xAB]
+        );
+
+        for (format, bpp) in [
+            (TextureFormat::R32Float, 4usize),
+            (TextureFormat::Rg32Float, 8),
+            (TextureFormat::Rgb32Float, 12),
+            (TextureFormat::Rgba32Float, 16),
+        ] {
+            let data = phase2_texture_data(format, 1, 1, vec![0u8; bpp]);
+            let err = normalize_texture_to_rgba8(&data).unwrap_err();
+            assert!(
+                err.contains("unsupported float texture format"),
+                "{format:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_texture_to_rgba8_rejects_bad_inputs_without_allocating() {
+        let zero_w = phase2_texture_data(TextureFormat::Rgba8, 0, 1, vec![]);
+        assert!(normalize_texture_to_rgba8(&zero_w).is_err());
+        let zero_h = phase2_texture_data(TextureFormat::Rgba8, 1, 0, vec![]);
+        assert!(normalize_texture_to_rgba8(&zero_h).is_err());
+
+        let short = phase2_texture_data(TextureFormat::Rgba8, 2, 2, vec![0u8; 15]);
+        assert!(normalize_texture_to_rgba8(&short).is_err());
+        let long = phase2_texture_data(TextureFormat::Rgba8, 1, 1, vec![0u8; 5]);
+        assert!(normalize_texture_to_rgba8(&long).is_err());
+
+        // Overflow dimensions must error via checked arithmetic, not allocate.
+        let overflow = phase2_texture_data(TextureFormat::Rgba8, u32::MAX, u32::MAX, vec![]);
+        assert!(normalize_texture_to_rgba8(&overflow).is_err());
+        let overflow16 = phase2_texture_data(TextureFormat::Rgba16, u32::MAX, u32::MAX, vec![]);
+        assert!(normalize_texture_to_rgba8(&overflow16).is_err());
+    }
+
+    #[test]
+    fn sampler_descriptor_for_maps_wrap_filters_and_lod() {
+        let mut settings = TextureSamplerSettings::default();
+        settings.wrap_s = TextureWrapMode::MirroredRepeat;
+        settings.wrap_t = TextureWrapMode::ClampToEdge;
+        settings.mag_filter = TextureFilterMode::Nearest;
+        let desc = sampler_descriptor_for(&settings, 8);
+        assert_eq!(desc.address_mode_u, wgpu::AddressMode::MirrorRepeat);
+        assert_eq!(desc.address_mode_v, wgpu::AddressMode::ClampToEdge);
+        assert_eq!(desc.address_mode_w, wgpu::AddressMode::Repeat);
+        assert_eq!(desc.mag_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(desc.lod_min_clamp, 0.0);
+        assert_eq!(desc.compare, None);
+
+        settings.wrap_s = TextureWrapMode::Repeat;
+        settings.wrap_t = TextureWrapMode::MirroredRepeat;
+        settings.mag_filter = TextureFilterMode::Linear;
+        let desc = sampler_descriptor_for(&settings, 8);
+        assert_eq!(desc.address_mode_u, wgpu::AddressMode::Repeat);
+        assert_eq!(desc.address_mode_v, wgpu::AddressMode::MirrorRepeat);
+        assert_eq!(desc.mag_filter, wgpu::FilterMode::Linear);
+
+        // All six complete min filters, at 8 mips and at 1 mip.
+        for min_filter in [
+            crate::gltf_importer::TextureMinFilter::Nearest,
+            crate::gltf_importer::TextureMinFilter::Linear,
+            crate::gltf_importer::TextureMinFilter::NearestMipmapNearest,
+            crate::gltf_importer::TextureMinFilter::LinearMipmapNearest,
+            crate::gltf_importer::TextureMinFilter::NearestMipmapLinear,
+            crate::gltf_importer::TextureMinFilter::LinearMipmapLinear,
+        ] {
+            let mut settings = TextureSamplerSettings::default();
+            settings.min_filter_complete = Some(min_filter);
+            let (expected_min, expected_mip, expected_lod) = min_filter.to_wgpu();
+            let with_mips = sampler_descriptor_for(&settings, 8);
+            assert_eq!(with_mips.min_filter, expected_min, "{min_filter:?}");
+            assert_eq!(with_mips.mipmap_filter, expected_mip, "{min_filter:?}");
+            assert_eq!(with_mips.lod_max_clamp, expected_lod, "{min_filter:?}");
+            let single_mip = sampler_descriptor_for(&settings, 1);
+            assert_eq!(single_mip.lod_max_clamp, 0.0, "{min_filter:?} single mip");
+        }
+
+        let defaults = sampler_descriptor_for(&TextureSamplerSettings::default(), 1);
+        assert_eq!(defaults.address_mode_u, wgpu::AddressMode::Repeat);
+        assert_eq!(defaults.address_mode_v, wgpu::AddressMode::Repeat);
+        assert_eq!(defaults.address_mode_w, wgpu::AddressMode::Repeat);
+        assert_eq!(defaults.mag_filter, wgpu::FilterMode::Linear);
+        assert_eq!(defaults.min_filter, wgpu::FilterMode::Linear);
+        assert_eq!(defaults.mipmap_filter, wgpu::FilterMode::Linear);
+        assert_eq!(defaults.lod_max_clamp, 0.0);
+        assert_eq!(defaults.compare, None);
+    }
+
+    #[test]
+    fn pbr_material_uniform_layout_matches_wgsl() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<PbrMaterialUniform>(), 64);
+        assert_eq!(offset_of!(PbrMaterialUniform, base_color_factor), 0);
+        assert_eq!(offset_of!(PbrMaterialUniform, emissive_and_cutoff), 16);
+        assert_eq!(offset_of!(PbrMaterialUniform, pbr_factors), 32);
+        assert_eq!(offset_of!(PbrMaterialUniform, flags), 48);
+        assert_eq!(
+            PbrMaterialUniform::default().pbr_factors,
+            [0.0, 0.5, 1.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn slot_is_srgb_only_for_base_and_emissive() {
+        assert!(slot_is_srgb(0));
+        assert!(!slot_is_srgb(1));
+        assert!(!slot_is_srgb(2));
+        assert!(!slot_is_srgb(3));
+        assert!(slot_is_srgb(4));
+    }
+
+    #[test]
+    fn pbr_shaders_apply_normal_scale_and_occlusion_strength() {
+        for (name, src) in [
+            ("fast", include_str!("shader_fast.wgsl")),
+            ("standard", include_str!("shader_standard.wgsl")),
+            ("quality", include_str!("shader_quality.wgsl")),
+        ] {
+            let normal_guard = src
+                .find("(material.flags.x & 4u) != 0u")
+                .unwrap_or_else(|| panic!("{name} lacks the normal flag guard"));
+            let normal_scale = src
+                .find(
+                    "normal_raw = vec3<f32>(normal_raw.xy * material.pbr_factors.z, normal_raw.z);",
+                )
+                .unwrap_or_else(|| panic!("{name} lacks the normal scale"));
+            assert!(
+                normal_guard < normal_scale,
+                "{name} normal scale must be inside the flag-4 block"
+            );
+            let occlusion_guard = src
+                .find("(material.flags.x & 8u) != 0u")
+                .unwrap_or_else(|| panic!("{name} lacks the occlusion flag guard"));
+            let occlusion_mix = src
+                .find("occlusion = mix(1.0, sampled.r, material.pbr_factors.w);")
+                .unwrap_or_else(|| panic!("{name} lacks the occlusion mix"));
+            assert!(
+                occlusion_guard < occlusion_mix,
+                "{name} occlusion mix must be inside the flag-8 block"
+            );
+            let fs_start = src.find("fn fs_shadow").expect("fs_shadow present");
+            let fs_end = src[fs_start..]
+                .find("fn vs_instanced")
+                .map(|off| fs_start + off)
+                .expect("vs_instanced present");
+            assert!(
+                !src[fs_start..fs_end].contains("pbr_factors"),
+                "{name} fs_shadow must not read pbr_factors"
+            );
+        }
+    }
+
+    // ---- RE-005 Phase 2: device-only upload integration tests ----
+    //
+    // These exercise the production free constructors
+    // (`create_texture_asset` / `resolve_material_textures*` /
+    // `rebuild_material_bind_group`) the same way `lifecycle_manager`
+    // exercises production mesh reconciliation: device + managers
+    // only, no `Renderer` (which needs a live window/surface).
+    // NOTE: `Renderer::pending_material_rebinds` retry (shared-Arc
+    // materials) and the `upload_*` same-revision cache-hit path live
+    // on `Renderer` and cannot be exercised headless; the tests
+    // below pin the free-function level contracts they delegate to.
+
+    struct Phase2UploadCtx {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        textures: AssetManager<TextureAsset>,
+        fallbacks: FallbackTextureViews,
+        layout: wgpu::BindGroupLayout,
+        scene_sampler: wgpu::Sampler,
+        pipelines: MaterialPipelines,
+    }
+
+    fn phase2_fallback_views(device: &wgpu::Device, queue: &wgpu::Queue) -> FallbackTextureViews {
+        let make = |rgba: [u8; 4], srgb: bool| {
+            let tex = create_texture_asset(
+                device,
+                queue,
+                &phase2_texture_data(TextureFormat::Rgba8, 1, 1, rgba.to_vec()),
+                0,
+            )
+            .expect("fallback texture creation must succeed");
+            if srgb { tex.view_srgb } else { tex.view_linear }
+        };
+        FallbackTextureViews {
+            white: make([255, 255, 255, 255], true),
+            normal: make([128, 128, 255, 255], false),
+            black: make([0, 0, 0, 255], false),
+        }
+    }
+
+    fn phase2_dummy_pipelines(device: &wgpu::Device) -> MaterialPipelines {
+        // Integration tests assert views/bind groups, never draw with
+        // these; one trivial pipeline cloned into all six slots.
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("phase2 dummy pipeline shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                    .into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("phase2 dummy pipeline"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        MaterialPipelines {
+            pipeline_1x: pipeline.clone(),
+            pipeline_no_cull_1x: pipeline.clone(),
+            wireframe_pipeline_1x: pipeline.clone(),
+            pipeline_4x: pipeline.clone(),
+            pipeline_no_cull_4x: pipeline.clone(),
+            wireframe_pipeline_4x: pipeline,
+        }
+    }
+
+    fn phase2_upload_ctx() -> Option<Phase2UploadCtx> {
+        let (device, queue) = try_gpu_test_device()?;
+        let fallbacks = phase2_fallback_views(&device, &queue);
+        let layout = create_material_layout(&device);
+        let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("phase2 scene sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let pipelines = phase2_dummy_pipelines(&device);
+        Some(Phase2UploadCtx {
+            device,
+            queue,
+            textures: AssetManager::default(),
+            fallbacks,
+            layout,
+            scene_sampler,
+            pipelines,
+        })
+    }
+
+    fn phase2_create_material(ctx: &Phase2UploadCtx, data: &MaterialData) -> MaterialAsset {
+        let resolved =
+            resolve_material_textures(data, &ctx.textures, &ctx.fallbacks, &ctx.scene_sampler);
+        create_material_asset(
+            &ctx.device,
+            &ctx.queue,
+            data,
+            &resolved,
+            &ctx.layout,
+            &ctx.pipelines,
+        )
+    }
+
+    /// Production rebind path used by `Renderer::try_rebind_material`
+    /// (resolve from retained ids + atomic rebuild), minus the
+    /// `Renderer` that owns the managers.
+    fn phase2_rebind(ctx: &Phase2UploadCtx, material: &mut MaterialAsset) {
+        let resolved = resolve_material_textures_from_ids(
+            material.texture_asset_ids,
+            &ctx.textures,
+            &ctx.fallbacks,
+            &ctx.scene_sampler,
+        );
+        rebuild_material_bind_group(
+            &ctx.device,
+            material,
+            resolved.views,
+            resolved.samplers,
+            resolved.revisions,
+        );
+    }
+
+    fn phase2_insert_texture(
+        ctx: &mut Phase2UploadCtx,
+        asset_id: crate::asset_database::AssetId,
+        data: &TextureData,
+        revision: u64,
+    ) -> Handle<TextureAsset> {
+        let asset = create_texture_asset(&ctx.device, &ctx.queue, data, revision)
+            .expect("texture creation");
+        ctx.textures
+            .insert_with_id(asset_id.to_string(), asset_id, asset)
+    }
+
+    fn phase2_rgba_texture(rgba: [u8; 4]) -> TextureData {
+        phase2_texture_data(TextureFormat::Rgba8, 1, 1, rgba.to_vec())
+    }
+
+    #[test]
+    fn material_before_texture_uses_fallback_then_rebuilds_on_upload() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "Skipping material_before_texture_uses_fallback_then_rebuilds_on_upload: no adapter"
+            );
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        let mut material = phase2_create_material(&ctx, &data);
+        assert_eq!(material.texture_asset_ids[0], Some(tex_id));
+        assert_eq!(material.texture_views[0], ctx.fallbacks.white);
+        assert_eq!(material.texture_samplers[0], ctx.scene_sampler);
+        let bg_before = material.material_bind_group.clone();
+        let other_views_before = material.texture_views.clone();
+        let other_samplers_before = material.texture_samplers.clone();
+
+        let tex_handle =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([255, 0, 0, 255]), 1);
+        let (expected_view, expected_sampler) = {
+            let texture = ctx
+                .textures
+                .get_ref(tex_handle)
+                .expect("texture asset present");
+            (texture.view_srgb.clone(), texture.sampler.clone())
+        };
+        phase2_rebind(&ctx, &mut material);
+
+        assert_eq!(material.texture_views[0], expected_view);
+        assert_ne!(material.texture_views[0], ctx.fallbacks.white);
+        assert_ne!(material.material_bind_group, bg_before);
+        assert_eq!(material.texture_samplers[0], expected_sampler);
+        for slot in 1..5 {
+            assert_eq!(
+                material.texture_views[slot], other_views_before[slot],
+                "slot {slot}"
+            );
+            assert_eq!(
+                material.texture_samplers[slot], other_samplers_before[slot],
+                "slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_texture_rebuilds_all_dependent_materials_only() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!("Skipping shared_texture_rebuilds_all_dependent_materials_only: no adapter");
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let mut shared_a = phase2_material_data();
+        shared_a.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        let mut shared_b = shared_a.clone();
+        shared_b.name = "phase2 material b".to_string();
+        let mut mat_a = phase2_create_material(&ctx, &shared_a);
+        let mut mat_b = phase2_create_material(&ctx, &shared_b);
+        let mat_c = phase2_create_material(&ctx, &phase2_material_data());
+        let (bg_a, bg_b, bg_c) = (
+            mat_a.material_bind_group.clone(),
+            mat_b.material_bind_group.clone(),
+            mat_c.material_bind_group.clone(),
+        );
+        let views_c = mat_c.texture_views.clone();
+
+        let tex_handle =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([0, 255, 0, 255]), 1);
+        let expected = ctx
+            .textures
+            .get_ref(tex_handle)
+            .expect("texture asset present")
+            .view_srgb
+            .clone();
+        phase2_rebind(&ctx, &mut mat_a);
+        phase2_rebind(&ctx, &mut mat_b);
+
+        assert_eq!(mat_a.texture_views[0], expected);
+        assert_eq!(mat_b.texture_views[0], expected);
+        assert_ne!(mat_a.material_bind_group, bg_a);
+        assert_ne!(mat_b.material_bind_group, bg_b);
+        // Unrelated material is not touched.
+        assert_eq!(mat_c.material_bind_group, bg_c);
+        assert_eq!(mat_c.texture_views, views_c);
+    }
+
+    #[test]
+    fn shared_texture_srgb_and_linear_slots_in_one_material() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!("Skipping shared_texture_srgb_and_linear_slots_in_one_material: no adapter");
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let tex_ref = TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        };
+        // Texture first; sampler/semantic/is_srgb hints must not
+        // override the per-slot view selection.
+        let mut tex_data = phase2_rgba_texture([128, 200, 30, 255]);
+        tex_data.is_srgb = false;
+        tex_data.semantic = Some(TextureSemantic::LinearData);
+        let tex_handle = phase2_insert_texture(&mut ctx, tex_id, &tex_data, 1);
+        let texture = ctx.textures.get_ref(tex_handle).expect("texture present");
+
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(tex_ref.clone());
+        data.metallic_roughness_texture = Some(tex_ref);
+        let material = phase2_create_material(&ctx, &data);
+
+        assert_eq!(
+            material.texture_views[0], texture.view_srgb,
+            "base slot is sRGB"
+        );
+        assert_eq!(
+            material.texture_views[1], texture.view_linear,
+            "MR slot is linear"
+        );
+        assert_ne!(material.texture_views[0], material.texture_views[1]);
+        assert_eq!(
+            material.texture_views[0].texture(),
+            material.texture_views[1].texture(),
+            "both slot views are views of the same uploaded texture"
+        );
+        assert_eq!(material.texture_samplers[0], texture.sampler);
+        assert_eq!(material.texture_samplers[1], texture.sampler);
+    }
+
+    #[test]
+    fn texture_replacement_same_id_new_revision_replaces_view() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "Skipping texture_replacement_same_id_new_revision_replaces_view: no adapter"
+            );
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let handle1 =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([255, 0, 0, 255]), 1);
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        let mut material = phase2_create_material(&ctx, &data);
+        let view1 = material.texture_views[0].clone();
+        let bg1 = material.material_bind_group.clone();
+
+        let handle2 =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([0, 0, 255, 255]), 2);
+        assert_eq!(
+            handle1.id(),
+            handle2.id(),
+            "same asset id keeps the same handle"
+        );
+        let texture2 = ctx.textures.get_ref(handle2).expect("rev2 present");
+        assert_eq!(texture2.revision, 2);
+        phase2_rebind(&ctx, &mut material);
+
+        assert_eq!(material.texture_views[0], texture2.view_srgb);
+        assert_ne!(material.texture_views[0], view1);
+        assert_ne!(material.material_bind_group, bg1);
+    }
+
+    #[test]
+    fn same_revision_cache_hit_skips_rebuild() {
+        // Limitation: the same-revision cache hit is decided inside
+        // `Renderer::upload_texture`/`upload_material` (registry
+        // `is_up_to_date` check) and short-circuits before any
+        // `create_*` call. `Renderer` needs a live window/surface,
+        // so that path is not exercised headless here; the existing
+        // `GpuResourceRegistry` tests cover `is_up_to_date`. What is
+        // pinned at the free-function level: `create_texture_asset`
+        // always builds a fresh GPU texture (no hidden caching), so
+        // avoiding a rebuild depends entirely on the registry check
+        // in `upload_texture` -- if that check regresses, this fresh
+        // resource is what callers would wrongly swap in.
+        let Some(ctx) = phase2_upload_ctx() else {
+            eprintln!("Skipping same_revision_cache_hit_skips_rebuild: no adapter");
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        registry.register_upload(tex_id, 1, crate::assets::GpuResourceKind::Texture, 42, 4);
+        assert!(registry.is_up_to_date(tex_id, 1));
+        assert!(!registry.is_up_to_date(tex_id, 2));
+
+        let data = phase2_rgba_texture([10, 20, 30, 255]);
+        let first = create_texture_asset(&ctx.device, &ctx.queue, &data, 1)
+            .expect("first creation succeeds");
+        let second = create_texture_asset(&ctx.device, &ctx.queue, &data, 1)
+            .expect("second creation succeeds");
+        assert_ne!(first.view_srgb, second.view_srgb);
+        assert_ne!(first.texture, second.texture);
+    }
+
+    #[test]
+    fn texture_failure_diagnostics_use_bounded_fifo_eviction() {
+        let mut diagnostics = TextureFailureDiagnostics::default();
+        let first = TextureFailureDiagnosticKey::new("first");
+        assert!(diagnostics.record(first.clone()));
+        assert!(!diagnostics.record(first.clone()));
+        assert_eq!(diagnostics.len(), 1);
+
+        for index in 1..TextureFailureDiagnostics::MAX_ENTRIES {
+            assert!(diagnostics.record(TextureFailureDiagnosticKey::new(format!("key-{index}"))));
+        }
+        assert_eq!(diagnostics.len(), TextureFailureDiagnostics::MAX_ENTRIES);
+        assert!(diagnostics.contains(&first));
+
+        let newest = TextureFailureDiagnosticKey::new("newest");
+        assert!(diagnostics.record(newest.clone()));
+        assert_eq!(diagnostics.len(), TextureFailureDiagnostics::MAX_ENTRIES);
+        assert!(!diagnostics.contains(&first));
+        assert!(diagnostics.contains(&newest));
+        assert!(diagnostics.contains(&TextureFailureDiagnosticKey::new("key-1")));
+
+        assert!(diagnostics.record(first));
+        assert_eq!(diagnostics.len(), TextureFailureDiagnostics::MAX_ENTRIES);
+        assert!(diagnostics.contains(&TextureFailureDiagnosticKey::new("first")));
+        assert!(!diagnostics.contains(&TextureFailureDiagnosticKey::new("key-1")));
+    }
+
+    #[test]
+    fn failed_texture_creation_leaves_previous_intact() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!("Skipping failed_texture_creation_leaves_previous_intact: no adapter");
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let handle1 =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([255, 0, 0, 255]), 1);
+        let view1 = ctx
+            .textures
+            .get_ref(handle1)
+            .expect("rev1 present")
+            .view_srgb
+            .clone();
+
+        // Rev2 attempt with a short payload must fail in
+        // normalization *before* any GPU resource or manager
+        // mutation (create_texture_asset takes no manager).
+        let short = phase2_texture_data(TextureFormat::Rgba8, 2, 2, vec![0u8; 15]);
+        let result = create_texture_asset(&ctx.device, &ctx.queue, &short, 2);
+        assert!(result.is_err(), "short payload must be rejected");
+
+        let still = ctx
+            .textures
+            .get_ref(handle1)
+            .expect("previous asset must survive a failed replacement");
+        assert_eq!(still.view_srgb, view1);
+        assert_eq!(still.revision, 1);
+        assert_eq!(
+            ctx.textures.get_by_asset_id(tex_id).map(|h| h.id()),
+            Some(handle1.id())
+        );
+    }
+
+    #[test]
+    fn texture_before_material_binds_immediately() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!("Skipping texture_before_material_binds_immediately: no adapter");
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let tex_handle =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([9, 8, 7, 255]), 3);
+        let texture = ctx.textures.get_ref(tex_handle).expect("texture present");
+
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        data.normal_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        let material = phase2_create_material(&ctx, &data);
+
+        assert_eq!(material.texture_views[0], texture.view_srgb);
+        assert_eq!(material.texture_views[2], texture.view_linear);
+        assert_ne!(material.texture_views[0], ctx.fallbacks.white);
+        assert_ne!(material.texture_views[2], ctx.fallbacks.normal);
+        assert_eq!(material.texture_samplers[0], texture.sampler);
+        assert_eq!(material.texture_samplers[2], texture.sampler);
+    }
+
+    #[test]
+    fn unload_texture_resolution_falls_back_to_fallback_views() {
+        // Free-function level unload semantics: once the texture
+        // leaves the manager, resolving the material's retained ids
+        // yields fallbacks again. The production
+        // `Renderer::unload_asset` + `pending_material_rebinds`
+        // queue that drives this on texture unload is not testable
+        // without a window (see limitation note above).
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "Skipping unload_texture_resolution_falls_back_to_fallback_views: no adapter"
+            );
+            return;
+        };
+        let tex_id = crate::asset_database::AssetId::new();
+        let tex_handle =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([255, 0, 0, 255]), 1);
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        data.normal_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        let mut material = phase2_create_material(&ctx, &data);
+        let bound_bg = material.material_bind_group.clone();
+        assert_ne!(material.texture_views[0], ctx.fallbacks.white);
+
+        let removed = ctx.textures.remove_by_asset_id(tex_id);
+        assert!(removed.is_some());
+        assert!(ctx.textures.get_ref(tex_handle).is_none());
+        phase2_rebind(&ctx, &mut material);
+
+        assert_eq!(material.texture_views[0], ctx.fallbacks.white);
+        assert_eq!(material.texture_views[2], ctx.fallbacks.normal);
+        assert_eq!(material.texture_samplers[0], ctx.scene_sampler);
+        assert_ne!(material.material_bind_group, bound_bg);
+        // The retained ids are preserved so a later re-upload of the
+        // same asset id rebinds without a material re-upload.
+        assert_eq!(material.texture_asset_ids[0], Some(tex_id));
+        assert_eq!(material.texture_asset_ids[2], Some(tex_id));
+    }
+
     #[test]
     fn shadow_state_matches_tracks_cast_receive_and_fingerprint() {
         let mut world = World::new();
@@ -890,6 +2860,29 @@ mod tests {
         // Blend deliberately casts solid via the plain pipelines.
         assert_eq!(select_shadow_pipe(AlphaMode::Blend, false), PlainBack);
         assert_eq!(select_shadow_pipe(AlphaMode::Blend, true), PlainNoCull);
+    }
+
+    #[test]
+    fn select_present_mode_matrix() {
+        use wgpu::PresentMode::*;
+        // VSync ON prefers Fifo whenever advertised.
+        assert_eq!(select_present_mode(&[Mailbox, Fifo, Immediate], true), Fifo);
+        assert_eq!(select_present_mode(&[Mailbox, Immediate], true), Mailbox);
+        assert_eq!(select_present_mode(&[Immediate], true), Immediate);
+        // VSync OFF prefers Immediate, then Mailbox, then FifoRelaxed.
+        assert_eq!(
+            select_present_mode(&[Fifo, Mailbox, Immediate], false),
+            Immediate
+        );
+        assert_eq!(select_present_mode(&[Fifo, Mailbox], false), Mailbox);
+        assert_eq!(
+            select_present_mode(&[Fifo, FifoRelaxed], false),
+            FifoRelaxed
+        );
+        // Fallbacks: only Fifo advertised, and empty capability list.
+        assert_eq!(select_present_mode(&[Fifo], false), Fifo);
+        assert_eq!(select_present_mode(&[], true), Fifo);
+        assert_eq!(select_present_mode(&[], false), Fifo);
     }
 
     #[test]
@@ -1288,6 +3281,7 @@ mod tests {
                 primitive_type: crate::gltf_importer::PrimitiveType::Triangles,
                 bounds: serialized,
                 name: "test".to_string(),
+                material: None,
             }
         }
 
@@ -1333,6 +3327,7 @@ mod tests {
                     max: [1.0; 3],
                 },
                 name: "test".to_string(),
+                material: None,
             }
         }
 
@@ -1429,20 +3424,12 @@ mod tests {
 
     /// End-to-end ownership test without rendering: ECS keys drive cleanup of
     /// a synthetic `MeshAsset` whose `model_buffers` act as the per-entity GPU cache.
-    fn lifecycle_manager() -> (wgpu::Device, AssetManager<MeshAsset>, Handle<MeshAsset>) {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    fn lifecycle_manager() -> Option<(wgpu::Device, AssetManager<MeshAsset>, Handle<MeshAsset>)> {
+        let (device, _queue) = shared_gpu_test_device()?;
         let mesh = lifecycle_mesh_for_test(&device);
         let mut manager = AssetManager::<MeshAsset>::default();
         let handle = manager.insert("lifecycle".to_string(), mesh);
-        (device, manager, handle)
+        Some((device, manager, handle))
     }
 
     fn lifecycle_mesh_for_test(device: &wgpu::Device) -> MeshAsset {
@@ -1544,7 +3531,10 @@ mod tests {
 
     #[test]
     fn despawn_removes_key_and_index_reuse_with_new_generation_is_not_aliased() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let material = Handle::<MaterialAsset>::default();
 
         let mut world = World::new();
@@ -1576,7 +3566,10 @@ mod tests {
 
     #[test]
     fn mesh_swap_on_living_entity_keeps_new_key_and_drops_old_mesh_key() {
-        let (device, mut manager, mesh_a) = lifecycle_manager();
+        let Some((device, mut manager, mesh_a)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let mesh_b = manager.insert("lifecycle-b".to_string(), lifecycle_mesh_for_test(&device));
 
         let mut world = World::new();
@@ -1609,7 +3602,10 @@ mod tests {
 
     #[test]
     fn hidden_living_entity_keeps_cached_buffer_through_cleanup() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let mut world = World::new();
         let hidden = world
             .spawn((
@@ -1638,7 +3634,10 @@ mod tests {
 
     #[test]
     fn preview_sentinel_survives_cleanup_with_no_living_entities() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         cache_buffer(&device, &mut manager, mesh, (mesh.id(), 0));
 
         let mut world = World::new();
@@ -1658,7 +3657,10 @@ mod tests {
     /// (not re-queued forever) when the mesh asset was removed.
     #[test]
     fn pending_model_uploads_retry_drop_and_self_heal() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let mut pending: PendingMap = HashMap::new();
         pending.insert(
             (mesh, (mesh.id(), 7)),
@@ -1694,7 +3696,10 @@ mod tests {
     /// key and never for an already-pending key.
     #[test]
     fn pending_uploads_are_deduplicated_per_key() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let mut pending: PendingMap = HashMap::new();
         let key = (mesh.id(), 7);
         let mut alloc_count: u32 = 0;
@@ -1751,7 +3756,10 @@ mod tests {
     /// 2. Once the extra `Arc` is dropped, the pending upload is applied.
     #[test]
     fn pending_upload_applies_after_arc_dropped() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let key = (mesh.id(), 9);
         // Hold an extra Arc clone so get_mut would fail.
         let shared = manager.get(mesh).unwrap();
@@ -1788,7 +3796,10 @@ mod tests {
     /// 3. Despawning an entity removes its pending upload.
     #[test]
     fn despawn_removes_pending_upload() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let key = (mesh.id(), 11);
         let mut pending: PendingMap = HashMap::new();
         pending.insert(
@@ -1819,7 +3830,10 @@ mod tests {
     /// the new valid one, eventually applying it once the asset becomes unique.
     #[test]
     fn mesh_swap_drops_old_pending_keeps_new() {
-        let (device, mut manager, mesh_a) = lifecycle_manager();
+        let Some((device, mut manager, mesh_a)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let mesh_b = manager.insert("lifecycle-b".to_string(), lifecycle_mesh_for_test(&device));
         let key_a = (mesh_a.id(), 13);
         let key_b = (mesh_b.id(), 13);
@@ -1868,7 +3882,10 @@ mod tests {
     /// bind group are dropped (the map no longer retains them) rather than leaked.
     #[test]
     fn removed_mesh_asset_discards_pending_upload() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let key = (mesh.id(), 15);
         let mut pending: PendingMap = HashMap::new();
         pending.insert(
@@ -1889,7 +3906,10 @@ mod tests {
     /// to a new entity (full `to_bits()` key includes generation).
     #[test]
     fn generation_reuse_does_not_attach_old_pending() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let material = Handle::<MaterialAsset>::default();
         let mut world = World::new();
         let old = world.spawn((Renderable { mesh, material },)).id();
@@ -1922,7 +3942,10 @@ mod tests {
     /// asset is shared, even with no living entities, and applied once it is unique.
     #[test]
     fn preview_sentinel_pending_is_preserved() {
-        let (device, mut manager, mesh) = lifecycle_manager();
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping lifecycle test: no GPU adapter/device available");
+            return;
+        };
         let sentinel = (mesh.id(), 0);
         let mut pending: PendingMap = HashMap::new();
         // Hold an extra Arc so the sentinel cannot be applied on the first retry.
@@ -2452,16 +4475,10 @@ mod tests {
     /// be readable as TEXTURE_BINDING in a subsequent pass.
     #[test]
     fn shadow_write_then_read_no_usage_conflict() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .expect("adapter must be available");
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("device must be available");
+        let Some((device, queue)) = shared_gpu_test_device() else {
+            eprintln!("skipping shadow smoke test: no GPU adapter/device available");
+            return;
+        };
 
         const SIZE: u32 = 16;
 
@@ -2867,6 +4884,2247 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             readback.unmap();
         }
     }
+
+    // --- RE-005 Phase 3 resolver/sync smoke tests (fake uploader) -----
+    // Full matrix is Agent F's test phase; these pin the core contract:
+    // pure resolution outcomes, textures->material->mesh upload order,
+    // fallback retry (no sticky cube), and second-sync idempotence.
+
+    use crate::asset_database::{
+        AssetId, AssetMetadata, AssetRegistry, AssetType, CanonicalAssetRef, derive_sub_asset_id,
+    };
+
+    #[derive(Default)]
+    struct FakeUploader {
+        log: Vec<String>,
+        uploaded_mesh: HashMap<AssetId, u64>,
+        uploaded_material: HashMap<AssetId, u64>,
+        uploaded_texture: HashMap<AssetId, u64>,
+    }
+
+    impl RenderableUploader for FakeUploader {
+        fn upload_mesh(
+            &mut self,
+            id: AssetId,
+            revision: u64,
+            _data: &MeshData,
+        ) -> Handle<MeshAsset> {
+            self.log.push(format!("mesh:{id}:{revision}"));
+            self.uploaded_mesh.insert(id, revision);
+            Handle::new(id)
+        }
+        fn upload_material(
+            &mut self,
+            id: AssetId,
+            revision: u64,
+            _data: &MaterialData,
+        ) -> Handle<MaterialAsset> {
+            self.log.push(format!("material:{id}:{revision}"));
+            self.uploaded_material.insert(id, revision);
+            Handle::new(id)
+        }
+        fn upload_texture(
+            &mut self,
+            id: AssetId,
+            revision: u64,
+            _data: &TextureData,
+        ) -> Result<Handle<TextureAsset>, String> {
+            self.log.push(format!("texture:{id}:{revision}"));
+            self.uploaded_texture.insert(id, revision);
+            Ok(Handle::new(id))
+        }
+        fn mesh_handle(&self, id: AssetId) -> Option<Handle<MeshAsset>> {
+            self.uploaded_mesh
+                .contains_key(&id)
+                .then(|| Handle::new(id))
+        }
+        fn material_handle(&self, id: AssetId) -> Option<Handle<MaterialAsset>> {
+            self.uploaded_material
+                .contains_key(&id)
+                .then(|| Handle::new(id))
+        }
+        fn builtin_mesh(&self, name: &str) -> Option<Handle<MeshAsset>> {
+            match name {
+                "cube" => Some(Handle::from_id(9001)),
+                "sphere" => Some(Handle::from_id(9002)),
+                _ => None,
+            }
+        }
+        fn builtin_material(&self, name: &str) -> Option<Handle<MaterialAsset>> {
+            match name {
+                "color" => Some(Handle::from_id(9100)),
+                "red" => Some(Handle::from_id(9101)),
+                _ => None,
+            }
+        }
+        fn fallback_mesh(&self) -> Handle<MeshAsset> {
+            Handle::from_id(8001)
+        }
+        fn fallback_material(&self) -> Handle<MaterialAsset> {
+            Handle::from_id(8002)
+        }
+        fn is_up_to_date(&self, id: AssetId, revision: u64) -> bool {
+            self.uploaded_mesh.get(&id) == Some(&revision)
+                || self.uploaded_material.get(&id) == Some(&revision)
+                || self.uploaded_texture.get(&id) == Some(&revision)
+        }
+        fn register_mesh_alias(&mut self, _key: &str, _handle: Handle<MeshAsset>) {}
+        fn register_material_alias(&mut self, _key: &str, _handle: Handle<MaterialAsset>) {}
+    }
+
+    struct Phase3Fixture {
+        registry: AssetRegistry,
+        mesh_id: AssetId,
+        mat_id: AssetId,
+        tex_id: AssetId,
+    }
+
+    fn phase3_fixture() -> Phase3Fixture {
+        use crate::asset_database::AssetLoadState;
+        use crate::gltf_importer::{
+            MeshBounds, MeshData, MeshVertex, PrimitiveType, TextureFormat,
+        };
+        let root = AssetId::from_u64(77);
+        let source = "assets/models/car.glb";
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let tex_id = derive_sub_asset_id(root, "texture", 0, None);
+        let mut registry = AssetRegistry::new();
+        fn register(
+            registry: &mut AssetRegistry,
+            source: &str,
+            id: AssetId,
+            name: &str,
+            ty: AssetType,
+            revision: u64,
+            data: Box<dyn crate::assets::AssetData>,
+        ) {
+            let mut meta = AssetMetadata::new(
+                id,
+                name.to_string(),
+                ty,
+                std::path::PathBuf::from(source),
+                std::path::PathBuf::from(format!("imported/{id}.bin")),
+            );
+            meta.load_state = AssetLoadState::Loaded;
+            meta.revision = revision;
+            registry.register(meta, Some(data));
+        }
+        // Root Model first, sub-assets after (by_source_path ends on a
+        // sub-asset; resolver must scan, not use the singleton index).
+        {
+            let mut meta = AssetMetadata::new(
+                root,
+                "car".to_string(),
+                AssetType::Model,
+                std::path::PathBuf::from(source),
+                std::path::PathBuf::from(format!("imported/{root}.bin")),
+            );
+            meta.load_state = AssetLoadState::Loaded;
+            meta.revision = 1;
+            registry.register(meta, None);
+        }
+        register(
+            &mut registry,
+            source,
+            tex_id,
+            "car_tex",
+            AssetType::Texture,
+            2,
+            Box::new(TextureData {
+                name: "car_tex".to_string(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8,
+                data: vec![255, 0, 0, 255],
+                is_srgb: true,
+                sampler: TextureSamplerSettings::default(),
+                semantic: Some(TextureSemantic::Color),
+            }),
+        );
+        register(
+            &mut registry,
+            source,
+            mat_id,
+            "car_mat",
+            AssetType::Material,
+            5,
+            Box::new(MaterialData {
+                name: "car_mat".to_string(),
+                base_color_factor: [1.0, 1.0, 1.0, 1.0],
+                metallic_factor: 0.0,
+                roughness_factor: 1.0,
+                base_color_texture: Some(TextureRef {
+                    texture_id: tex_id,
+                    tex_coord: 0,
+                }),
+                metallic_roughness_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                emissive_texture: None,
+                emissive_factor: [0.0, 0.0, 0.0],
+                alpha_mode: AlphaMode::Opaque,
+                alpha_cutoff: 0.5,
+                double_sided: false,
+                normal_scale: 1.0,
+                occlusion_strength: 1.0,
+            }),
+        );
+        register(
+            &mut registry,
+            source,
+            mesh_id,
+            "car_mesh",
+            AssetType::Mesh,
+            3,
+            Box::new(MeshData {
+                vertices: vec![
+                    MeshVertex {
+                        position: [0.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        tex_coords: [0.0, 0.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                    },
+                    MeshVertex {
+                        position: [1.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        tex_coords: [1.0, 0.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                    },
+                    MeshVertex {
+                        position: [0.0, 1.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        tex_coords: [0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                primitive_type: PrimitiveType::Triangles,
+                bounds: MeshBounds {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 1.0, 0.0],
+                },
+                name: "car_mesh".to_string(),
+                material: Some(mat_id),
+            }),
+        );
+        Phase3Fixture {
+            registry,
+            mesh_id,
+            mat_id,
+            tex_id,
+        }
+    }
+
+    fn phase3_entity(world: &mut World, mesh_ref: &str, mat_ref: &str) -> Entity {
+        world
+            .spawn((
+                crate::core::components::MeshFilter {
+                    mesh_path: mesh_ref.to_string(),
+                },
+                MeshRenderer {
+                    material_path: mat_ref.to_string(),
+                    cast_shadows: true,
+                    receive_shadows: true,
+                },
+            ))
+            .id()
+    }
+
+    #[test]
+    fn phase3_resolve_ref_outcomes() {
+        let fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        assert_eq!(
+            resolve_ref(
+                &fx.registry,
+                &CanonicalAssetRef::mesh_ref(source, 0, 0),
+                false
+            ),
+            RefResolution::Resolved {
+                id: fx.mesh_id,
+                revision: 3
+            }
+        );
+        assert_eq!(
+            resolve_ref(&fx.registry, &format!("{source}:mesh_0"), false),
+            RefResolution::Resolved {
+                id: fx.mesh_id,
+                revision: 3
+            }
+        );
+        assert_eq!(
+            resolve_ref(
+                &fx.registry,
+                &CanonicalAssetRef::material_ref(source, 0),
+                true
+            ),
+            RefResolution::Resolved {
+                id: fx.mat_id,
+                revision: 5
+            }
+        );
+        assert_eq!(
+            resolve_ref(&fx.registry, "builtin/cube", false),
+            RefResolution::Builtin("cube".to_string())
+        );
+        assert_eq!(
+            resolve_ref(&fx.registry, "builtin/cube", true),
+            RefResolution::Invalid
+        );
+        assert_eq!(
+            resolve_ref(&fx.registry, "  ", false),
+            RefResolution::Invalid
+        );
+        assert_eq!(
+            resolve_ref(&fx.registry, "models/car.obj", false),
+            RefResolution::Unsupported
+        );
+        assert_eq!(
+            resolve_ref(
+                &fx.registry,
+                "assets/models/nope.glb#mesh/0/primitive/0",
+                false
+            ),
+            RefResolution::Missing
+        );
+    }
+
+    #[test]
+    fn phase3_sync_upload_order_and_idempotence() {
+        let fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        let mut world = World::new();
+        let entity = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            1
+        );
+        assert_eq!(
+            uploader.log,
+            vec![
+                format!("texture:{}:2", fx.tex_id),
+                format!("material:{}:5", fx.mat_id),
+                format!("mesh:{}:3", fx.mesh_id),
+            ]
+        );
+        let renderable = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(renderable.mesh.asset_id(), fx.mesh_id);
+        assert_eq!(renderable.material.asset_id(), fx.mat_id);
+        // Second sync (editor viewport pattern): no writes, no uploads.
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            0
+        );
+        assert_eq!(uploader.log.len(), 3);
+        assert!(cache.stats().stable_hits >= 1);
+    }
+
+    #[test]
+    fn phase3_sync_fallback_then_late_arrival_not_sticky() {
+        let source = "assets/models/car.glb";
+        let mut world = World::new();
+        let entity = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        let empty = AssetRegistry::new();
+        assert_eq!(
+            sync_renderables_with(&mut world, &empty, &mut cache, &mut uploader),
+            1
+        );
+        let renderable = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(
+            renderable.mesh.id(),
+            Handle::<MeshAsset>::from_id(8001).id()
+        );
+        assert_eq!(
+            renderable.material.id(),
+            Handle::<MaterialAsset>::from_id(8002).id()
+        );
+        // Asset appears in the registry: the very next sync must
+        // replace the fallback (regression: sticky-cube bug).
+        let fx = phase3_fixture();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            1
+        );
+        let renderable = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(renderable.mesh.asset_id(), fx.mesh_id);
+        assert_eq!(renderable.material.asset_id(), fx.mat_id);
+    }
+
+    #[test]
+    fn phase3_sync_builtin_refs_and_empty_material_fallthrough() {
+        let fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        let mut world = World::new();
+        let builtin_entity = phase3_entity(&mut world, "builtin/cube", "builtin/red");
+        let payload_entity =
+            phase3_entity(&mut world, &CanonicalAssetRef::mesh_ref(source, 0, 0), "");
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            2
+        );
+        let builtin = world.get::<Renderable>(builtin_entity).copied().unwrap();
+        assert_eq!(builtin.mesh.id(), Handle::<MeshAsset>::from_id(9001).id());
+        assert_eq!(
+            builtin.material.id(),
+            Handle::<MaterialAsset>::from_id(9101).id()
+        );
+        // Empty material ref takes MeshData.material from the mesh payload.
+        let payload = world.get::<Renderable>(payload_entity).copied().unwrap();
+        assert_eq!(payload.mesh.asset_id(), fx.mesh_id);
+        assert_eq!(payload.material.asset_id(), fx.mat_id);
+        assert!(
+            uploader
+                .log
+                .iter()
+                .all(|entry| !entry.starts_with("mesh:9001")),
+            "builtins must never upload: {:?}",
+            uploader.log
+        );
+    }
+
+    // --- RE-005 Phase 3 matrix completion (Agent F) -------------------
+    // D's `phase3_*` tests above pin canonical/legacy resolution,
+    // upload order, second-sync idempotence, fallback-then-arrival,
+    // builtin refs and empty-material fallthrough. The tests below
+    // fill the remaining matrix gaps; where landed behavior differs
+    // from the matrix wording, the landed behavior is pinned and
+    // marked SPEC NOTE.
+
+    fn p3_meta(
+        id: AssetId,
+        name: &str,
+        ty: AssetType,
+        source: &str,
+        revision: u64,
+        loaded: bool,
+    ) -> AssetMetadata {
+        let mut meta = AssetMetadata::new(
+            id,
+            name.to_string(),
+            ty,
+            std::path::PathBuf::from(source),
+            std::path::PathBuf::from(format!("imported/{id}.bin")),
+        );
+        meta.revision = revision;
+        if loaded {
+            meta.load_state = crate::asset_database::AssetLoadState::Loaded;
+        }
+        meta
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn p3_register(
+        registry: &mut AssetRegistry,
+        id: AssetId,
+        name: &str,
+        ty: AssetType,
+        source: &str,
+        revision: u64,
+        loaded: bool,
+        data: Option<Box<dyn crate::assets::AssetData>>,
+    ) {
+        registry.register(p3_meta(id, name, ty, source, revision, loaded), data);
+    }
+
+    fn p3_register_root(registry: &mut AssetRegistry, root: AssetId, source: &str) {
+        p3_register(
+            registry,
+            root,
+            "model",
+            AssetType::Model,
+            source,
+            1,
+            true,
+            None,
+        );
+    }
+
+    fn p3_mesh_data(name: &str, material: Option<AssetId>) -> MeshData {
+        MeshData {
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    tex_coords: [0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+                MeshVertex {
+                    position: [1.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    tex_coords: [1.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+                MeshVertex {
+                    position: [0.0, 1.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    tex_coords: [0.0, 1.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            primitive_type: PrimitiveType::Triangles,
+            bounds: MeshBounds {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 1.0, 0.0],
+            },
+            name: name.to_string(),
+            material,
+        }
+    }
+
+    fn p3_material_data(name: &str) -> MaterialData {
+        MaterialData {
+            name: name.to_string(),
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+        }
+    }
+
+    fn p3_texture_data(name: &str, rgba: [u8; 4]) -> TextureData {
+        TextureData {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8,
+            data: rgba.to_vec(),
+            is_srgb: true,
+            sampler: TextureSamplerSettings::default(),
+            semantic: Some(TextureSemantic::Color),
+        }
+    }
+
+    fn p3_log_count(uploader: &FakeUploader, prefix: &str) -> usize {
+        uploader
+            .log
+            .iter()
+            .filter(|e| e.starts_with(prefix))
+            .count()
+    }
+
+    #[test]
+    fn resolver_canonical_revisions_follow_registry() {
+        // Matrix #1 (canonical mesh/material ids are pinned by D's
+        // `phase3_resolve_ref_outcomes`); here the resolved revision
+        // must track a registry re-registration of the same id.
+        let mut fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        assert_eq!(
+            resolve_ref(
+                &fx.registry,
+                &CanonicalAssetRef::mesh_ref(source, 0, 0),
+                false
+            ),
+            RefResolution::Resolved {
+                id: fx.mesh_id,
+                revision: 3
+            }
+        );
+        let payload = fx
+            .registry
+            .get_data::<MeshData>(fx.mesh_id)
+            .expect("mesh payload")
+            .clone();
+        p3_register(
+            &mut fx.registry,
+            fx.mesh_id,
+            "car_mesh",
+            AssetType::Mesh,
+            source,
+            99,
+            true,
+            Some(Box::new(payload)),
+        );
+        assert_eq!(
+            resolve_ref(
+                &fx.registry,
+                &CanonicalAssetRef::mesh_ref(source, 0, 0),
+                false
+            ),
+            RefResolution::Resolved {
+                id: fx.mesh_id,
+                revision: 99
+            }
+        );
+        assert_eq!(
+            resolve_ref(
+                &fx.registry,
+                &CanonicalAssetRef::material_ref(source, 0),
+                true
+            ),
+            RefResolution::Resolved {
+                id: fx.mat_id,
+                revision: 5
+            }
+        );
+    }
+
+    #[test]
+    fn resolver_missing_subasset_pending_and_wrong_type() {
+        // Matrix #2.
+        let root = AssetId::from_u64(501);
+        let source = "assets/models/ghost.glb";
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root, source);
+
+        // Root exists, derived sub-assets do not: Missing (not Invalid).
+        assert_eq!(
+            resolve_ref(&registry, &CanonicalAssetRef::mesh_ref(source, 0, 0), false),
+            RefResolution::Missing
+        );
+        assert_eq!(
+            resolve_ref(&registry, &CanonicalAssetRef::material_ref(source, 0), true),
+            RefResolution::Missing
+        );
+
+        // Metadata without payload (NotLoaded): Pending for both slots.
+        p3_register(
+            &mut registry,
+            mesh_id,
+            "ghost_mesh",
+            AssetType::Mesh,
+            source,
+            7,
+            false,
+            None,
+        );
+        p3_register(
+            &mut registry,
+            mat_id,
+            "ghost_mat",
+            AssetType::Material,
+            source,
+            8,
+            false,
+            None,
+        );
+        assert_eq!(
+            resolve_ref(&registry, &CanonicalAssetRef::mesh_ref(source, 0, 0), false),
+            RefResolution::Pending
+        );
+        assert_eq!(
+            resolve_ref(&registry, &CanonicalAssetRef::material_ref(source, 0), true),
+            RefResolution::Pending
+        );
+
+        // Wrong asset type behind a derived id: Invalid, with payload
+        // present (type is checked before payload presence).
+        let wrong_mat_root = AssetId::from_u64(502);
+        let wrong_source = "assets/models/wrong.glb";
+        let wrong_mesh_id = derive_sub_asset_id(wrong_mat_root, "mesh", 0, Some(0));
+        let wrong_mat_id = derive_sub_asset_id(wrong_mat_root, "material", 0, None);
+        let mut wrong = AssetRegistry::new();
+        p3_register_root(&mut wrong, wrong_mat_root, wrong_source);
+        p3_register(
+            &mut wrong,
+            wrong_mesh_id,
+            "not_a_mesh",
+            AssetType::Material,
+            wrong_source,
+            3,
+            true,
+            Some(Box::new(p3_material_data("not_a_mesh"))),
+        );
+        p3_register(
+            &mut wrong,
+            wrong_mat_id,
+            "not_a_material",
+            AssetType::Mesh,
+            wrong_source,
+            3,
+            true,
+            Some(Box::new(p3_mesh_data("not_a_material", None))),
+        );
+        assert_eq!(
+            resolve_ref(
+                &wrong,
+                &CanonicalAssetRef::mesh_ref(wrong_source, 0, 0),
+                false
+            ),
+            RefResolution::Invalid
+        );
+        assert_eq!(
+            resolve_ref(
+                &wrong,
+                &CanonicalAssetRef::material_ref(wrong_source, 0),
+                true
+            ),
+            RefResolution::Invalid
+        );
+        // Wrong-kind canonical refs are Invalid even when the other
+        // slot's derived id exists.
+        assert_eq!(
+            resolve_ref(
+                &wrong,
+                &CanonicalAssetRef::material_ref(wrong_source, 0),
+                false
+            ),
+            RefResolution::Invalid
+        );
+        assert_eq!(
+            resolve_ref(
+                &wrong,
+                &CanonicalAssetRef::mesh_ref(wrong_source, 0, 0),
+                true
+            ),
+            RefResolution::Invalid
+        );
+    }
+
+    #[test]
+    fn resolver_legacy_mesh_probes_first_existing_primitive() {
+        // Matrix #3 (coordinator ruling): `:mesh_N` probes primitives
+        // 0..64 and the FIRST registered primitive wins.
+        let root = AssetId::from_u64(511);
+        let source = "assets/models/probe.glb";
+        let prim1 = derive_sub_asset_id(root, "mesh", 0, Some(1));
+        let mesh1_prim2 = derive_sub_asset_id(root, "mesh", 1, Some(2));
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root, source);
+        // Only primitive 1 of mesh 0 exists (primitive 0 absent).
+        p3_register(
+            &mut registry,
+            prim1,
+            "probe_p1",
+            AssetType::Mesh,
+            source,
+            9,
+            true,
+            Some(Box::new(p3_mesh_data("probe_p1", None))),
+        );
+        p3_register(
+            &mut registry,
+            mesh1_prim2,
+            "probe_m1p2",
+            AssetType::Mesh,
+            source,
+            10,
+            true,
+            Some(Box::new(p3_mesh_data("probe_m1p2", None))),
+        );
+        assert_eq!(
+            resolve_ref(&registry, &format!("{source}:mesh_0"), false),
+            RefResolution::Resolved {
+                id: prim1,
+                revision: 9
+            },
+            "primitive 0 absent: probe must land on primitive 1"
+        );
+        assert_eq!(
+            resolve_ref(&registry, &format!("{source}:mesh_1"), false),
+            RefResolution::Resolved {
+                id: mesh1_prim2,
+                revision: 10
+            }
+        );
+        // No primitive of mesh 7 at all: Missing.
+        assert_eq!(
+            resolve_ref(&registry, &format!("{source}:mesh_7"), false),
+            RefResolution::Missing
+        );
+        // Root present but no primitives registered anywhere: Missing.
+        let empty_root = AssetId::from_u64(512);
+        let empty_source = "assets/models/empty.glb";
+        let mut empty = AssetRegistry::new();
+        p3_register_root(&mut empty, empty_root, empty_source);
+        assert_eq!(
+            resolve_ref(&empty, &format!("{empty_source}:mesh_0"), false),
+            RefResolution::Missing
+        );
+    }
+
+    #[test]
+    fn resolver_windows_absolute_dot_slash_and_suffix_sources() {
+        // Matrix #4. Landed tiers in the shared `match_model_roots`:
+        // (1) normalized exact (`\`->`/`, leading `./` stripped by
+        // `normalize_source_path`, at parse time for refs and by the
+        // scan for registrations), (2) `/`-boundary suffix match.
+        let root_a = AssetId::from_u64(521);
+        let root_b = AssetId::from_u64(522);
+        let root_c = AssetId::from_u64(523);
+        let mesh_a = derive_sub_asset_id(root_a, "mesh", 0, Some(0));
+        let mesh_b = derive_sub_asset_id(root_b, "mesh", 0, Some(0));
+        let mesh_c = derive_sub_asset_id(root_c, "mesh", 0, Some(0));
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root_a, r"C:\proj\a.gltf");
+        p3_register_root(&mut registry, root_b, r"C:\proj\assets\b.gltf");
+        p3_register_root(&mut registry, root_c, "assets/c.gltf");
+        for (id, source) in [
+            (mesh_a, r"C:\proj\a.gltf"),
+            (mesh_b, r"C:\proj\assets\b.gltf"),
+            (mesh_c, "assets/c.gltf"),
+        ] {
+            p3_register(
+                &mut registry,
+                id,
+                "win_mesh",
+                AssetType::Mesh,
+                source,
+                4,
+                true,
+                Some(Box::new(p3_mesh_data("win_mesh", None))),
+            );
+        }
+        let resolved_a = RefResolution::Resolved {
+            id: mesh_a,
+            revision: 4,
+        };
+        let resolved_b = RefResolution::Resolved {
+            id: mesh_b,
+            revision: 4,
+        };
+        let resolved_c = RefResolution::Resolved {
+            id: mesh_c,
+            revision: 4,
+        };
+        // Windows absolute, forward-slash ref vs backslash registration.
+        assert_eq!(
+            resolve_ref(&registry, "C:/proj/a.gltf#mesh/0/primitive/0", false),
+            resolved_a
+        );
+        assert_eq!(
+            resolve_ref(&registry, r"C:\proj\a.gltf#mesh/0/primitive/0", false),
+            resolved_a
+        );
+        // Relative ref vs absolute registration: suffix tier.
+        assert_eq!(
+            resolve_ref(&registry, "assets/b.gltf#mesh/0/primitive/0", false),
+            resolved_b
+        );
+        // `./` prefixes are stripped by normalization (exact tier).
+        assert_eq!(
+            resolve_ref(&registry, "./assets/b.gltf#mesh/0/primitive/0", false),
+            resolved_b
+        );
+        assert_eq!(
+            resolve_ref(&registry, "./assets/c.gltf#mesh/0/primitive/0", false),
+            resolved_c
+        );
+        assert_eq!(
+            resolve_ref(&registry, "././assets/c.gltf#mesh/0/primitive/0", false),
+            resolved_c
+        );
+        // Suffix must end on a `/` boundary: `passets/c.gltf` must not
+        // match the `assets/c.gltf` registration.
+        assert_eq!(
+            resolve_ref(&registry, "passets/c.gltf#mesh/0/primitive/0", false),
+            RefResolution::Missing
+        );
+    }
+
+    #[test]
+    fn resolver_ambiguous_suffix_no_guessed_root_and_recovers_when_unique() {
+        // Two roots share the `assets/car.glb` suffix: runtime must
+        // surface Ambiguous (sorted candidates) instead of guessing,
+        // and must resolve again once only one candidate remains.
+        let root_lo = AssetId::from_u64(531);
+        let root_hi = AssetId::from_u64(532);
+        let mesh_lo = derive_sub_asset_id(root_lo, "mesh", 0, Some(0));
+        let mesh_hi = derive_sub_asset_id(root_hi, "mesh", 0, Some(0));
+        let mut registry = AssetRegistry::new();
+        // Register high first: candidate order must still be sorted.
+        p3_register_root(&mut registry, root_hi, "C:/proj2/assets/car.glb");
+        p3_register_root(&mut registry, root_lo, "C:/proj1/assets/car.glb");
+        for (id, source) in [
+            (mesh_hi, "C:/proj2/assets/car.glb"),
+            (mesh_lo, "C:/proj1/assets/car.glb"),
+        ] {
+            p3_register(
+                &mut registry,
+                id,
+                "amb_mesh",
+                AssetType::Mesh,
+                source,
+                4,
+                true,
+                Some(Box::new(p3_mesh_data("amb_mesh", None))),
+            );
+        }
+        assert_eq!(
+            resolve_ref(&registry, "assets/car.glb#mesh/0/primitive/0", false),
+            RefResolution::Ambiguous {
+                candidates: vec![root_lo, root_hi]
+            },
+            "ambiguous suffix must not guess a root"
+        );
+        // Legacy form agrees (same shared matcher).
+        assert_eq!(
+            resolve_ref(&registry, "assets/car.glb:mesh_0", false),
+            RefResolution::Ambiguous {
+                candidates: vec![root_lo, root_hi]
+            }
+        );
+        // Removing one candidate restores unique resolution.
+        registry.remove(root_hi);
+        assert_eq!(
+            resolve_ref(&registry, "assets/car.glb#mesh/0/primitive/0", false),
+            RefResolution::Resolved {
+                id: mesh_lo,
+                revision: 4
+            }
+        );
+    }
+
+    #[test]
+    fn resolver_canonicalize_tier_matches_duplicate_slash_source() {
+        // Matrix #4 (third tier): a registration whose source string
+        // differs from the ref by a duplicate slash fails the exact
+        // and suffix tiers, but both paths canonicalize to the same
+        // real file, so the canonicalize tier resolves it.
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("canon.gltf");
+        std::fs::write(&file, b"{}").unwrap();
+        let dir_forward = temp.path().to_string_lossy().replace('\\', "/");
+        let root = AssetId::from_u64(524);
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root, &format!("{dir_forward}//canon.gltf"));
+        p3_register(
+            &mut registry,
+            mesh_id,
+            "canon_mesh",
+            AssetType::Mesh,
+            &format!("{dir_forward}//canon.gltf"),
+            4,
+            true,
+            Some(Box::new(p3_mesh_data("canon_mesh", None))),
+        );
+        assert_eq!(
+            resolve_ref(
+                &registry,
+                &format!("{dir_forward}/canon.gltf#mesh/0/primitive/0"),
+                false
+            ),
+            RefResolution::Resolved {
+                id: mesh_id,
+                revision: 4
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p5272_resolve_ref_at_foreign_root_uses_explicit_root_for_canonical_tier() {
+        // Registered source is an upper-case spelling of an absolute
+        // path that exists only under a foreign project root: exact,
+        // normalized, and suffix tiers all fail case-sensitively, so
+        // only tier-3 filesystem canonicalization against the
+        // explicit root can resolve the relative query ref.
+        let temp = tempfile::tempdir().unwrap();
+        let model_dir = temp.path().join("assets/models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("x.glb"), b"{}").unwrap();
+        let registered = temp
+            .path()
+            .join("assets/models/x.glb")
+            .to_string_lossy()
+            .to_uppercase()
+            .replace('\\', "/");
+        let root = AssetId::from_u64(5272);
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root, &registered);
+        p3_register(
+            &mut registry,
+            mesh_id,
+            "x_mesh",
+            AssetType::Mesh,
+            &registered,
+            4,
+            true,
+            Some(Box::new(p3_mesh_data("x_mesh", None))),
+        );
+
+        assert_eq!(
+            resolve_ref_at(
+                &registry,
+                "assets/models/x.glb#mesh/0/primitive/0",
+                false,
+                Some(temp.path()),
+            ),
+            RefResolution::Resolved {
+                id: mesh_id,
+                revision: 4
+            },
+            "explicit foreign root must anchor tier-3 canonicalization"
+        );
+        assert_eq!(
+            resolve_ref_at(
+                &registry,
+                "assets/models/x.glb#mesh/0/primitive/0",
+                false,
+                None
+            ),
+            RefResolution::Missing,
+            "without an explicit root the relative query resolves against CWD and misses"
+        );
+    }
+
+    #[test]
+    fn resolver_bare_name_unique_and_ambiguous() {
+        // Matrix #5.
+        fn registry_with_shared_mat(reverse: bool) -> (AssetRegistry, AssetId, AssetId) {
+            let root_a = AssetId::from_u64(531);
+            let root_b = AssetId::from_u64(532);
+            let mat_a = derive_sub_asset_id(root_a, "material", 0, None);
+            let mat_b = derive_sub_asset_id(root_b, "material", 0, None);
+            let mut registry = AssetRegistry::new();
+            let entries = [
+                (root_a, mat_a, "assets/a1.glb"),
+                (root_b, mat_b, "assets/b1.glb"),
+            ];
+            let order: Vec<_> = if reverse {
+                entries.iter().rev().copied().collect()
+            } else {
+                entries.to_vec()
+            };
+            for (root, mat, source) in order {
+                p3_register_root(&mut registry, root, source);
+                p3_register(
+                    &mut registry,
+                    mat,
+                    "shared_mat",
+                    AssetType::Material,
+                    source,
+                    6,
+                    true,
+                    Some(Box::new(p3_material_data("shared_mat"))),
+                );
+            }
+            (registry, mat_a, mat_b)
+        }
+
+        let (registry, mat_a, mat_b) = registry_with_shared_mat(false);
+        let mut expected = vec![mat_a, mat_b];
+        expected.sort_by_key(|id| id.0.as_u128());
+        assert_eq!(
+            resolve_ref(&registry, "shared_mat", true),
+            RefResolution::Ambiguous {
+                candidates: expected.clone()
+            }
+        );
+        // Registration order must not change the (sorted) candidate set.
+        let (reversed, _, _) = registry_with_shared_mat(true);
+        assert_eq!(
+            resolve_ref(&reversed, "shared_mat", true),
+            RefResolution::Ambiguous {
+                candidates: expected
+            }
+        );
+
+        // Unique bare names resolve in their own slot only.
+        let unique_mat = AssetId::from_u64(533);
+        let unique_mesh = AssetId::from_u64(534);
+        let mut registry = AssetRegistry::new();
+        p3_register(
+            &mut registry,
+            unique_mat,
+            "wood_mat",
+            AssetType::Material,
+            "assets/wood.glb",
+            11,
+            true,
+            Some(Box::new(p3_material_data("wood_mat"))),
+        );
+        p3_register(
+            &mut registry,
+            unique_mesh,
+            "wood_mesh",
+            AssetType::Mesh,
+            "assets/wood.glb",
+            12,
+            true,
+            Some(Box::new(p3_mesh_data("wood_mesh", None))),
+        );
+        assert_eq!(
+            resolve_ref(&registry, "wood_mat", true),
+            RefResolution::Resolved {
+                id: unique_mat,
+                revision: 11
+            }
+        );
+        assert_eq!(
+            resolve_ref(&registry, "wood_mesh", false),
+            RefResolution::Resolved {
+                id: unique_mesh,
+                revision: 12
+            }
+        );
+        // A material bare name in the mesh slot (and vice versa) has no
+        // candidate of the expected type: Missing.
+        assert_eq!(
+            resolve_ref(&registry, "wood_mat", false),
+            RefResolution::Missing
+        );
+        assert_eq!(
+            resolve_ref(&registry, "wood_mesh", true),
+            RefResolution::Missing
+        );
+        assert_eq!(
+            resolve_ref(&registry, "no_such_name", true),
+            RefResolution::Missing
+        );
+    }
+
+    #[test]
+    fn resolver_builtin_slots_and_unknown_names() {
+        // Matrix #6 (cube-in-material-slot and whitespace are already
+        // pinned by D's `phase3_resolve_ref_outcomes`).
+        let registry = AssetRegistry::new();
+        assert_eq!(
+            resolve_ref(&registry, "builtin/sphere", false),
+            RefResolution::Builtin("sphere".to_string())
+        );
+        assert_eq!(
+            resolve_ref(&registry, "builtin/cube", false),
+            RefResolution::Builtin("cube".to_string())
+        );
+        for name in ["color", "red", "green", "blue", "pbr_alpha_mask"] {
+            assert_eq!(
+                resolve_ref(&registry, &format!("builtin/{name}"), true),
+                RefResolution::Builtin(name.to_string()),
+                "builtin material {name} must classify Builtin"
+            );
+        }
+        // Unknown builtins are Invalid in both slots.
+        assert_eq!(
+            resolve_ref(&registry, "builtin/nope", false),
+            RefResolution::Invalid
+        );
+        assert_eq!(
+            resolve_ref(&registry, "builtin/nope", true),
+            RefResolution::Invalid
+        );
+        // Mis-slotted builtins are Invalid.
+        assert_eq!(
+            resolve_ref(&registry, "builtin/pbr_alpha_mask", false),
+            RefResolution::Invalid
+        );
+        assert_eq!(
+            resolve_ref(&registry, "builtin/sphere", true),
+            RefResolution::Invalid
+        );
+        assert_eq!(
+            resolve_ref(&registry, "builtin/cube", true),
+            RefResolution::Invalid
+        );
+        // Empty ref is Invalid (whitespace pinned by D).
+        assert_eq!(resolve_ref(&registry, "", false), RefResolution::Invalid);
+        assert_eq!(resolve_ref(&registry, "", true), RefResolution::Invalid);
+    }
+
+    #[test]
+    fn resolver_obj_unsupported_variants() {
+        // Matrix #7 (plain `.obj` mesh ref pinned by D). Landed: the
+        // `.obj` check runs before the slot split, so both slots and
+        // `:mesh_N` forms are Unsupported, case-insensitively.
+        let registry = AssetRegistry::new();
+        assert_eq!(
+            resolve_ref(&registry, "models/car.obj", true),
+            RefResolution::Unsupported
+        );
+        assert_eq!(
+            resolve_ref(&registry, "models/car.obj:mesh_0", false),
+            RefResolution::Unsupported
+        );
+        assert_eq!(
+            resolve_ref(&registry, "models/car.OBJ", false),
+            RefResolution::Unsupported
+        );
+    }
+
+    fn p3_write_positions_bin(dir: &std::path::Path) -> usize {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("data.bin"), &bin).unwrap();
+        bin.len()
+    }
+
+    const P3_POSITIONS_ACCESSOR: &str = "\"accessors\":[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}]";
+
+    fn p3_import_gltf(
+        temp: &std::path::Path,
+        path: &std::path::Path,
+    ) -> (crate::asset_importer::ImportPipeline, AssetId) {
+        let mut config = crate::asset_storage::AssetStorageConfig::default();
+        config.project_root = temp.to_path_buf();
+        config.imported_dir = temp.join("Imported");
+        config.cache_dir = temp.join("Cache");
+        let storage = crate::asset_storage::AssetStorage::new(config).unwrap();
+        let mut pipeline =
+            crate::asset_importer::ImportPipeline::new(AssetRegistry::new(), storage);
+        pipeline.register_importer(Box::new(crate::gltf_importer::GltfImporter));
+        let import = pipeline.import_file(path).expect("fixture must import");
+        assert!(
+            import.errors.is_empty(),
+            "fixture import must be error-free: {:?}",
+            import.errors
+        );
+        (pipeline, import.asset_id)
+    }
+
+    fn p3_write_material_less_gltf(dir: &std::path::Path) -> std::path::PathBuf {
+        let bin_len = p3_write_positions_bin(dir);
+        let json = format!(
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0,\"name\":\"Node\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}}}}]}}],\"buffers\":[{{\"uri\":\"data.bin\",\"byteLength\":{bin_len}}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962}}],{P3_POSITIONS_ACCESSOR}}}"
+        );
+        let path = dir.join("material_less.gltf");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    #[test]
+    fn resolver_mat_default_legacy_real_import() {
+        // Matrix #8: real ImportPipeline fixture with a material-less
+        // primitive; `<src>:mat_default` resolves the synthesized
+        // default material (authored count 0, so derived index 0).
+        let temp = tempfile::tempdir().unwrap();
+        let path = p3_write_material_less_gltf(temp.path());
+        let (pipeline, root) = p3_import_gltf(temp.path(), &path);
+        let registry = &pipeline.asset_registry;
+
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mesh_data = registry
+            .get_data::<MeshData>(mesh_id)
+            .expect("imported mesh payload");
+        let default_id = derive_sub_asset_id(root, "material", 0, None);
+        assert_eq!(
+            mesh_data.material,
+            Some(default_id),
+            "material-less primitive must reference the synthesized default"
+        );
+        assert_eq!(
+            registry
+                .get_data::<MaterialData>(default_id)
+                .expect("default material payload")
+                .name,
+            "default_material"
+        );
+        let default_revision = registry.get(default_id).expect("default meta").revision;
+        let source = path.to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            resolve_ref(registry, &format!("{source}:mat_default"), true),
+            RefResolution::Resolved {
+                id: default_id,
+                revision: default_revision
+            }
+        );
+        // The canonical ref at index == authored count (0) is the same id.
+        assert_eq!(
+            resolve_ref(registry, &CanonicalAssetRef::material_ref(&source, 0), true),
+            RefResolution::Resolved {
+                id: default_id,
+                revision: default_revision
+            }
+        );
+    }
+
+    #[test]
+    fn cache_partial_arrival_mesh_then_material_no_reupload() {
+        // Matrix #9/#17 (full missing->arrival is pinned by D's
+        // `phase3_sync_fallback_then_late_arrival_not_sticky`): mesh
+        // arrives first, material second; the mesh must not re-upload.
+        let root = AssetId::from_u64(541);
+        let source = "assets/models/partial.glb";
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let tex_id = derive_sub_asset_id(root, "texture", 0, None);
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root, source);
+
+        let mut world = World::new();
+        let entity = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+
+        // Nothing registered: fallback handles, no uploads, return 1.
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.id(), Handle::<MeshAsset>::from_id(8001).id());
+        assert_eq!(r.material.id(), Handle::<MaterialAsset>::from_id(8002).id());
+        assert!(uploader.log.is_empty());
+        let entry = cache.entry(entity).expect("cache entry after first sync");
+        assert!(!entry.resolved_mesh && !entry.resolved_mat);
+
+        // Mesh payload arrives only: mesh slot real, material fallback.
+        p3_register(
+            &mut registry,
+            mesh_id,
+            "partial_mesh",
+            AssetType::Mesh,
+            source,
+            3,
+            true,
+            Some(Box::new(p3_mesh_data("partial_mesh", Some(mat_id)))),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.asset_id(), mesh_id);
+        assert_eq!(r.material.id(), Handle::<MaterialAsset>::from_id(8002).id());
+        assert_eq!(uploader.log, vec![format!("mesh:{mesh_id}:3")]);
+        let entry = cache.entry(entity).expect("cache entry after mesh arrival");
+        assert!(entry.resolved_mesh && !entry.resolved_mat);
+
+        // Texture + material arrive: textures first, then material;
+        // the already-uploaded mesh is reused, not re-uploaded.
+        p3_register(
+            &mut registry,
+            tex_id,
+            "partial_tex",
+            AssetType::Texture,
+            source,
+            2,
+            true,
+            Some(Box::new(p3_texture_data("partial_tex", [255, 0, 0, 255]))),
+        );
+        let mut mat = p3_material_data("partial_mat");
+        mat.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        p3_register(
+            &mut registry,
+            mat_id,
+            "partial_mat",
+            AssetType::Material,
+            source,
+            5,
+            true,
+            Some(Box::new(mat)),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.asset_id(), mesh_id);
+        assert_eq!(r.material.asset_id(), mat_id);
+        assert_eq!(
+            uploader.log,
+            vec![
+                format!("mesh:{mesh_id}:3"),
+                format!("texture:{tex_id}:2"),
+                format!("material:{mat_id}:5"),
+            ]
+        );
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{mesh_id}:")), 1);
+        let stats = cache.stats();
+        assert_eq!(stats.scanned, 3);
+        assert_eq!(stats.fallback_writes, 2);
+        assert_eq!(stats.resolved_writes, 1);
+        // Settled: next sync is a no-op.
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            0
+        );
+    }
+
+    #[test]
+    fn cache_pending_payload_then_payload_arrival() {
+        // Pending (metadata, no payload) syncs to fallbacks without
+        // sticky-caching, then resolves when payloads register.
+        let root = AssetId::from_u64(551);
+        let source = "assets/models/pending.glb";
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root, source);
+        p3_register(
+            &mut registry,
+            mesh_id,
+            "pending_mesh",
+            AssetType::Mesh,
+            source,
+            7,
+            false,
+            None,
+        );
+        p3_register(
+            &mut registry,
+            mat_id,
+            "pending_mat",
+            AssetType::Material,
+            source,
+            8,
+            false,
+            None,
+        );
+        let mut world = World::new();
+        let entity = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.id(), Handle::<MeshAsset>::from_id(8001).id());
+        assert_eq!(r.material.id(), Handle::<MaterialAsset>::from_id(8002).id());
+        assert!(uploader.log.is_empty());
+        let entry = cache.entry(entity).expect("pending cache entry");
+        assert!(!entry.resolved_mesh && !entry.resolved_mat);
+        assert!(
+            entry.diagnostic.contains("Pending"),
+            "pending diagnostic must be recorded: {:?}",
+            entry.diagnostic
+        );
+
+        p3_register(
+            &mut registry,
+            mesh_id,
+            "pending_mesh",
+            AssetType::Mesh,
+            source,
+            7,
+            true,
+            Some(Box::new(p3_mesh_data("pending_mesh", Some(mat_id)))),
+        );
+        p3_register(
+            &mut registry,
+            mat_id,
+            "pending_mat",
+            AssetType::Material,
+            source,
+            8,
+            true,
+            Some(Box::new(p3_material_data("pending_mat"))),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.asset_id(), mesh_id);
+        assert_eq!(r.material.asset_id(), mat_id);
+        assert_eq!(
+            uploader.log,
+            vec![format!("material:{mat_id}:8"), format!("mesh:{mesh_id}:7")]
+        );
+    }
+
+    #[test]
+    fn cache_ref_change_re_resolves_and_no_stale() {
+        // Matrix #10/#17: A -> B -> missing -> A, with an explicit
+        // builtin material winning over the mesh payload's material
+        // on the first leg.
+        let root_a = AssetId::from_u64(561);
+        let root_b = AssetId::from_u64(562);
+        let source_a = "assets/models/refa.glb";
+        let source_b = "assets/models/refb.glb";
+        let mesh_a = derive_sub_asset_id(root_a, "mesh", 0, Some(0));
+        let mat_a = derive_sub_asset_id(root_a, "material", 0, None);
+        let mesh_b = derive_sub_asset_id(root_b, "mesh", 0, Some(0));
+        let mat_b = derive_sub_asset_id(root_b, "material", 0, None);
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root_a, source_a);
+        p3_register_root(&mut registry, root_b, source_b);
+        p3_register(
+            &mut registry,
+            mesh_a,
+            "refa_mesh",
+            AssetType::Mesh,
+            source_a,
+            3,
+            true,
+            Some(Box::new(p3_mesh_data("refa_mesh", Some(mat_a)))),
+        );
+        p3_register(
+            &mut registry,
+            mat_a,
+            "refa_mat",
+            AssetType::Material,
+            source_a,
+            5,
+            true,
+            Some(Box::new(p3_material_data("refa_mat"))),
+        );
+        p3_register(
+            &mut registry,
+            mesh_b,
+            "refb_mesh",
+            AssetType::Mesh,
+            source_b,
+            4,
+            true,
+            Some(Box::new(p3_mesh_data("refb_mesh", Some(mat_b)))),
+        );
+        p3_register(
+            &mut registry,
+            mat_b,
+            "refb_mat",
+            AssetType::Material,
+            source_b,
+            6,
+            true,
+            Some(Box::new(p3_material_data("refb_mat"))),
+        );
+
+        let mut world = World::new();
+        let entity = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source_a, 0, 0),
+            "builtin/red",
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        let set_refs = |world: &mut World, mesh_ref: &str, mat_ref: &str| {
+            world
+                .get_mut::<crate::core::components::MeshFilter>(entity)
+                .expect("mesh filter")
+                .mesh_path = mesh_ref.to_string();
+            world
+                .get_mut::<MeshRenderer>(entity)
+                .expect("mesh renderer")
+                .material_path = mat_ref.to_string();
+        };
+
+        // Leg 1: mesh A real; explicit builtin/red wins over payload mat A.
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.asset_id(), mesh_a);
+        assert_eq!(r.material.id(), Handle::<MaterialAsset>::from_id(9101).id());
+
+        // Leg 2: A -> B replaces both slots, no stale A handles.
+        set_refs(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source_b, 0, 0),
+            &CanonicalAssetRef::material_ref(source_b, 0),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.asset_id(), mesh_b);
+        assert_eq!(r.material.asset_id(), mat_b);
+
+        // Leg 3: refs point at a missing model: fallbacks, no stale B.
+        set_refs(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref("assets/models/nope.glb", 0, 0),
+            &CanonicalAssetRef::material_ref("assets/models/nope.glb", 0),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.id(), Handle::<MeshAsset>::from_id(8001).id());
+        assert_eq!(r.material.id(), Handle::<MaterialAsset>::from_id(8002).id());
+        let entry = cache.entry(entity).expect("entry after missing leg");
+        assert!(!entry.resolved_mesh && !entry.resolved_mat);
+
+        // Leg 4: back to A canonical refs. Mesh A is still up to date
+        // in the uploader, so it is reused without a second upload;
+        // material A uploads for the first time on this leg.
+        set_refs(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source_a, 0, 0),
+            &CanonicalAssetRef::material_ref(source_a, 0),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        let r = world.get::<Renderable>(entity).copied().unwrap();
+        assert_eq!(r.mesh.asset_id(), mesh_a);
+        assert_eq!(r.material.asset_id(), mat_a);
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{mesh_a}:")), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("material:{mat_a}:")), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{mesh_b}:")), 1);
+    }
+
+    #[test]
+    fn cache_revision_bump_reuploads_same_id() {
+        // Matrix #11, landed semantics pinned precisely:
+        // - a mesh-only revision bump breaks the stable fast path
+        //   (registry revision is consulted), and the slow path
+        //   re-uploads texture/material/mesh at current revisions,
+        //   same ids;
+        // - once a texture revision bump breaks the fast path, the
+        //   full re-resolution uploads texture, material and mesh at
+        //   their current registry revisions, same ids. The returned
+        //   insert count stays 0 because the fake (and production)
+        //   handles are keyed by id, so the Renderable is unchanged.
+        let mut fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        let mut world = World::new();
+        let entity = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            1
+        );
+        assert_eq!(uploader.log.len(), 3);
+
+        // Mesh-only bump 3 -> 13: stable fast path skips entirely.
+        let mesh_payload = fx
+            .registry
+            .get_data::<MeshData>(fx.mesh_id)
+            .expect("mesh payload")
+            .clone();
+        p3_register(
+            &mut fx.registry,
+            fx.mesh_id,
+            "car_mesh",
+            AssetType::Mesh,
+            source,
+            13,
+            true,
+            Some(Box::new(mesh_payload)),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            0,
+            "handles are id-keyed, so the mesh re-upload does not change the Renderable"
+        );
+        // Only the mesh re-uploads: texture/material uploads are
+        // themselves gated by is_up_to_date in the slow path.
+        assert_eq!(&uploader.log[3..], &[format!("mesh:{}:13", fx.mesh_id)]);
+        assert_eq!(
+            cache.entry(entity).expect("entry").mesh_rev,
+            13,
+            "cache records the newly uploaded mesh revision"
+        );
+
+        // Texture + material bumps break the fast path; all three
+        // slots re-upload at their registry revisions (mesh now 13).
+        let tex_payload = fx
+            .registry
+            .get_data::<TextureData>(fx.tex_id)
+            .expect("texture payload")
+            .clone();
+        p3_register(
+            &mut fx.registry,
+            fx.tex_id,
+            "car_tex",
+            AssetType::Texture,
+            source,
+            12,
+            true,
+            Some(Box::new(tex_payload)),
+        );
+        let mat_payload = fx
+            .registry
+            .get_data::<MaterialData>(fx.mat_id)
+            .expect("material payload")
+            .clone();
+        p3_register(
+            &mut fx.registry,
+            fx.mat_id,
+            "car_mat",
+            AssetType::Material,
+            source,
+            15,
+            true,
+            Some(Box::new(mat_payload)),
+        );
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            0,
+            "handles are id-keyed, so re-uploads do not change the Renderable"
+        );
+        // Mesh stays at rev 13 (already uploaded above; the deferred
+        // mesh upload is likewise gated by is_up_to_date).
+        assert_eq!(
+            &uploader.log[4..],
+            &[
+                format!("texture:{}:12", fx.tex_id),
+                format!("material:{}:15", fx.mat_id),
+            ]
+        );
+        let entry = cache.entry(entity).expect("entry after bump");
+        assert_eq!((entry.mesh_rev, entry.mat_rev), (13, 15));
+        // Settled at the new revisions.
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            0
+        );
+        assert_eq!(uploader.log.len(), 6);
+    }
+
+    #[test]
+    fn sync_uploads_textures_first_dedup_and_texcoord1_excluded() {
+        // Matrix #14 extension of D's order test: slot order with an
+        // intra-material duplicate texture and an emissive texture at
+        // tex_coord=1 (excluded from effective refs, never uploaded).
+        let root = AssetId::from_u64(571);
+        let source = "assets/models/slots.glb";
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let tex_a = derive_sub_asset_id(root, "texture", 0, None);
+        let tex_b = derive_sub_asset_id(root, "texture", 1, None);
+        let tex_c = derive_sub_asset_id(root, "texture", 2, None);
+        let tex_excluded = derive_sub_asset_id(root, "texture", 3, None);
+        let mut registry = AssetRegistry::new();
+        p3_register_root(&mut registry, root, source);
+        for (id, name, revision) in [
+            (tex_a, "tex_a", 2u64),
+            (tex_b, "tex_b", 3),
+            (tex_c, "tex_c", 4),
+            (tex_excluded, "tex_excluded", 5),
+        ] {
+            p3_register(
+                &mut registry,
+                id,
+                name,
+                AssetType::Texture,
+                source,
+                revision,
+                true,
+                Some(Box::new(p3_texture_data(name, [255, 255, 255, 255]))),
+            );
+        }
+        let mut mat = p3_material_data("slots_mat");
+        mat.base_color_texture = Some(TextureRef {
+            texture_id: tex_a,
+            tex_coord: 0,
+        });
+        mat.metallic_roughness_texture = Some(TextureRef {
+            texture_id: tex_b,
+            tex_coord: 0,
+        });
+        mat.normal_texture = Some(TextureRef {
+            texture_id: tex_a,
+            tex_coord: 0,
+        });
+        mat.occlusion_texture = Some(TextureRef {
+            texture_id: tex_c,
+            tex_coord: 0,
+        });
+        mat.emissive_texture = Some(TextureRef {
+            texture_id: tex_excluded,
+            tex_coord: 1,
+        });
+        p3_register(
+            &mut registry,
+            mat_id,
+            "slots_mat",
+            AssetType::Material,
+            source,
+            7,
+            true,
+            Some(Box::new(mat)),
+        );
+        p3_register(
+            &mut registry,
+            mesh_id,
+            "slots_mesh",
+            AssetType::Mesh,
+            source,
+            9,
+            true,
+            Some(Box::new(p3_mesh_data("slots_mesh", Some(mat_id)))),
+        );
+
+        let mut world = World::new();
+        phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        assert_eq!(
+            uploader.log,
+            vec![
+                format!("texture:{tex_a}:2"),
+                format!("texture:{tex_b}:3"),
+                format!("texture:{tex_c}:4"),
+                format!("material:{mat_id}:7"),
+                format!("mesh:{mesh_id}:9"),
+            ],
+            "effective textures upload in slot order (deduped), then material, then mesh"
+        );
+        assert_eq!(
+            p3_log_count(&uploader, &format!("texture:{tex_excluded}:")),
+            0
+        );
+        // Stable second sync: the excluded texture stays excluded.
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            0
+        );
+        assert_eq!(uploader.log.len(), 5);
+    }
+
+    #[test]
+    fn sync_shared_primitive_and_texture_dedup_counts() {
+        // Matrix #15: two entities share one primitive+material, a
+        // third uses a sibling primitive with a second material that
+        // shares the same texture. Every asset uploads exactly once.
+        let mut fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        let root = AssetId::from_u64(77);
+        let mesh_p1 = derive_sub_asset_id(root, "mesh", 0, Some(1));
+        let mat_1 = derive_sub_asset_id(root, "material", 1, None);
+        p3_register(
+            &mut fx.registry,
+            mesh_p1,
+            "car_mesh_p1",
+            AssetType::Mesh,
+            source,
+            8,
+            true,
+            Some(Box::new(p3_mesh_data("car_mesh_p1", Some(mat_1)))),
+        );
+        let mut mat2 = p3_material_data("car_mat_1");
+        mat2.base_color_texture = Some(TextureRef {
+            texture_id: fx.tex_id,
+            tex_coord: 0,
+        });
+        p3_register(
+            &mut fx.registry,
+            mat_1,
+            "car_mat_1",
+            AssetType::Material,
+            source,
+            6,
+            true,
+            Some(Box::new(mat2)),
+        );
+
+        let mut world = World::new();
+        let e1 = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let e2 = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let e3 = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 1),
+            &CanonicalAssetRef::material_ref(source, 1),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            3
+        );
+        assert_eq!(
+            p3_log_count(&uploader, &format!("texture:{}:", fx.tex_id)),
+            1
+        );
+        assert_eq!(
+            p3_log_count(&uploader, &format!("material:{}:", fx.mat_id)),
+            1
+        );
+        assert_eq!(p3_log_count(&uploader, &format!("material:{mat_1}:")), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{}:", fx.mesh_id)), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{mesh_p1}:")), 1);
+
+        let r1 = world.get::<Renderable>(e1).copied().unwrap();
+        let r2 = world.get::<Renderable>(e2).copied().unwrap();
+        let r3 = world.get::<Renderable>(e3).copied().unwrap();
+        assert!(r1.mesh == r2.mesh, "shared primitive must share the handle");
+        assert!(
+            r1.material == r2.material,
+            "shared material must share the handle"
+        );
+        assert_eq!(r3.mesh.asset_id(), mesh_p1);
+        assert_eq!(r3.material.asset_id(), mat_1);
+        assert_eq!(cache.len(), 3, "one cache entry per synced entity");
+        // Despawn drops the entry on the next sync (retain_alive).
+        world.despawn(e2);
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            0
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(cache.entry(e2).is_none());
+        assert!(cache.entry(e1).is_some());
+    }
+
+    fn p3_write_hierarchy_gltf(dir: &std::path::Path) -> std::path::PathBuf {
+        let bin_len = p3_write_positions_bin(dir);
+        let image: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]));
+        image.save(dir.join("tex.png")).unwrap();
+        let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],"nodes":[{"name":"NodeA","mesh":0,"children":[1]},{"name":"NodeB","mesh":1},{"name":"NodeC","mesh":1}],"meshes":[{"name":"MeshA","primitives":[{"attributes":{"POSITION":0},"material":0},{"attributes":{"POSITION":0}}]},{"name":"MeshB","primitives":[{"attributes":{"POSITION":0},"material":1}]}],"materials":[{"name":"MatA","pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"baseColorTexture":{"index":0}}},{"name":"MatB","pbrMetallicRoughness":{"baseColorFactor":[0,0,1,1]}}],"textures":[{"source":0}],"images":[{"uri":"tex.png"}],"buffers":[{"uri":"data.bin","byteLength":__BINLEN__}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],__ACCESSOR__}"#
+            .replace("__BINLEN__", &bin_len.to_string())
+            .replace("__ACCESSOR__", P3_POSITIONS_ACCESSOR);
+        let path = dir.join("hierarchy.gltf");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    #[test]
+    fn sync_per_primitive_hierarchy_end_to_end() {
+        // Matrix #16: real ImportPipeline registry + real
+        // `build_hierarchy_from_registry` + SpawnModelHierarchyCommand +
+        // fake-uploader sync. MeshA prim1 has no glTF material and
+        // must land on the synthesized default (index == count == 2);
+        // MeshB is shared by NodeB and NodeC.
+        let temp = tempfile::tempdir().unwrap();
+        let path = p3_write_hierarchy_gltf(temp.path());
+        let (pipeline, root) = p3_import_gltf(temp.path(), &path);
+        let registry = &pipeline.asset_registry;
+
+        let mesh_a0 = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mesh_a1 = derive_sub_asset_id(root, "mesh", 0, Some(1));
+        let mesh_b = derive_sub_asset_id(root, "mesh", 1, Some(0));
+        let mat_0 = derive_sub_asset_id(root, "material", 0, None);
+        let mat_1 = derive_sub_asset_id(root, "material", 1, None);
+        let mat_default = derive_sub_asset_id(root, "material", 2, None);
+        let tex_0 = derive_sub_asset_id(root, "texture", 0, None);
+        assert_eq!(
+            registry
+                .get_data::<MeshData>(mesh_a1)
+                .expect("MeshA prim1")
+                .material,
+            Some(mat_default),
+            "material-less primitive payload must reference the default material"
+        );
+
+        let nodes = crate::commands::build_hierarchy_from_registry(registry, root)
+            .expect("hierarchy must build from registry")
+            .nodes;
+        assert_eq!(nodes.len(), 8, "root + 3 nodes + 4 primitive leaves");
+        let mut world = World::new();
+        world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        let mut cmd = crate::commands::SpawnModelHierarchyCommand::new("hierarchy", nodes);
+        {
+            use crate::commands::Command as _;
+            cmd.execute(&mut world);
+        }
+        let spawned: Vec<Entity> = cmd.spawned_entities().to_vec();
+        assert_eq!(spawned.len(), 8);
+        // Node/root entities carry no mesh components; leaves do.
+        for node_idx in [0usize, 1, 4, 6] {
+            assert!(
+                world
+                    .get::<crate::core::components::MeshFilter>(spawned[node_idx])
+                    .is_none(),
+                "node index {node_idx} must not carry a MeshFilter"
+            );
+            assert!(world.get::<MeshRenderer>(spawned[node_idx]).is_none());
+        }
+
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, registry, &mut cache, &mut uploader),
+            4,
+            "four primitive leaves gain Renderables"
+        );
+        let expected = [
+            (2usize, mesh_a0, mat_0),
+            (3, mesh_a1, mat_default),
+            (5, mesh_b, mat_1),
+            (7, mesh_b, mat_1),
+        ];
+        for (idx, want_mesh, want_mat) in expected {
+            let r = world
+                .get::<Renderable>(spawned[idx])
+                .copied()
+                .unwrap_or_else(|| panic!("leaf {idx} must have a Renderable"));
+            assert_eq!(r.mesh.asset_id(), want_mesh, "leaf {idx} mesh");
+            assert_eq!(r.material.asset_id(), want_mat, "leaf {idx} material");
+        }
+        let shared_b = world.get::<Renderable>(spawned[5]).copied().unwrap();
+        let shared_c = world.get::<Renderable>(spawned[7]).copied().unwrap();
+        assert!(
+            shared_b.mesh == shared_c.mesh,
+            "shared MeshB primitive: one handle"
+        );
+        assert!(shared_b.material == shared_c.material);
+        // Upload dedup: MeshB and its material upload once despite two leaves.
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{mesh_b}:")), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("material:{mat_1}:")), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("texture:{tex_0}:")), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{mesh_a0}:")), 1);
+        assert_eq!(p3_log_count(&uploader, &format!("mesh:{mesh_a1}:")), 1);
+        assert_eq!(cache.len(), 4);
+        // Second sync (editor viewport pattern) is a no-op.
+        assert_eq!(
+            sync_renderables_with(&mut world, registry, &mut cache, &mut uploader),
+            0
+        );
+    }
+
+    #[test]
+    fn resolution_cache_records_resolved_missing_and_pending() {
+        // Phase 4 (#11): the per-entity cache entry records the exact
+        // last resolution per slot (Resolved ids, Missing, Pending).
+        let mut fx = phase3_fixture();
+        let pending_root = AssetId::from_u64(501);
+        let pending_source = "assets/models/pending.glb";
+        p3_register_root(&mut fx.registry, pending_root, pending_source);
+        let pending_mesh = derive_sub_asset_id(pending_root, "mesh", 0, Some(0));
+        let pending_mat = derive_sub_asset_id(pending_root, "material", 0, None);
+        p3_register(
+            &mut fx.registry,
+            pending_mesh,
+            "pending_mesh",
+            AssetType::Mesh,
+            pending_source,
+            4,
+            false,
+            None,
+        );
+        p3_register(
+            &mut fx.registry,
+            pending_mat,
+            "pending_mat",
+            AssetType::Material,
+            pending_source,
+            6,
+            false,
+            None,
+        );
+
+        let source = "assets/models/car.glb";
+        let mut world = World::new();
+        let resolved = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let missing = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref("assets/models/nope.glb", 0, 0),
+            &CanonicalAssetRef::material_ref("assets/models/nope.glb", 0),
+        );
+        let pending = phase3_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(pending_source, 0, 0),
+            &CanonicalAssetRef::material_ref(pending_source, 0),
+        );
+
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader);
+
+        let entry = cache.entry(resolved).expect("resolved cache entry");
+        assert_eq!(
+            entry.mesh_resolution,
+            RefResolution::Resolved {
+                id: fx.mesh_id,
+                revision: 3
+            }
+        );
+        assert_eq!(
+            entry.mat_resolution,
+            RefResolution::Resolved {
+                id: fx.mat_id,
+                revision: 5
+            }
+        );
+
+        let entry = cache.entry(missing).expect("missing cache entry");
+        assert_eq!(entry.mesh_resolution, RefResolution::Missing);
+        assert_eq!(entry.mat_resolution, RefResolution::Missing);
+
+        let entry = cache.entry(pending).expect("pending cache entry");
+        assert_eq!(entry.mesh_resolution, RefResolution::Pending);
+        assert_eq!(entry.mat_resolution, RefResolution::Pending);
+    }
+
+    fn p3_visible_entity(world: &mut World, mesh_ref: &str, mat_ref: &str) -> Entity {
+        let entity = phase3_entity(world, mesh_ref, mat_ref);
+        world
+            .entity_mut(entity)
+            .insert((GlobalTransform::default(), Visible(true)));
+        entity
+    }
+
+    #[test]
+    fn sync_then_collect_same_frame_and_second_sync_noop() {
+        // Matrix #18 (first half): sync before collect makes the new
+        // entity visible in the very same snapshot; a second sync
+        // (editor pattern) inserts nothing; transforms flow through.
+        let fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        let mut world = World::new();
+        let entity = p3_visible_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut snapshot = RenderSnapshot::default();
+        snapshot.collect_from(&mut world);
+        assert!(
+            snapshot.renderables.is_empty(),
+            "no Renderable exists before the first sync"
+        );
+
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            1
+        );
+        snapshot.collect_from(&mut world);
+        assert_eq!(snapshot.renderables.len(), 1);
+        assert_eq!(snapshot.renderables[0].entity, entity);
+        assert_eq!(
+            snapshot.renderables[0].renderable.mesh.asset_id(),
+            fx.mesh_id
+        );
+        assert_eq!(
+            snapshot.renderables[0].renderable.material.asset_id(),
+            fx.mat_id
+        );
+        assert_eq!(snapshot.renderables[0].global_transform, Mat4::IDENTITY);
+
+        // Editor second sync: no writes, snapshot unchanged.
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            0
+        );
+        snapshot.collect_from(&mut world);
+        assert_eq!(snapshot.renderables.len(), 1);
+        assert_eq!(
+            snapshot.renderables[0].renderable.mesh.asset_id(),
+            fx.mesh_id
+        );
+
+        // Transform changes are reflected by the next collect.
+        let moved = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0));
+        world
+            .get_mut::<GlobalTransform>(entity)
+            .expect("global transform")
+            .0 = moved;
+        snapshot.collect_from(&mut world);
+        assert_eq!(snapshot.renderables[0].global_transform, moved);
+    }
+
+    #[test]
+    fn ref_change_then_collect_no_stale() {
+        // Matrix #18 (second half) + #17: after a ref edit + sync, the
+        // collected snapshot carries the new resolution, never the old.
+        let fx = phase3_fixture();
+        let source = "assets/models/car.glb";
+        let mut world = World::new();
+        let entity = p3_visible_entity(
+            &mut world,
+            &CanonicalAssetRef::mesh_ref(source, 0, 0),
+            &CanonicalAssetRef::material_ref(source, 0),
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            1
+        );
+        let mut snapshot = RenderSnapshot::default();
+        snapshot.collect_from(&mut world);
+        assert_eq!(
+            snapshot.renderables[0].renderable.mesh.asset_id(),
+            fx.mesh_id
+        );
+
+        // Point both refs at a missing model: snapshot must fall back.
+        world
+            .get_mut::<crate::core::components::MeshFilter>(entity)
+            .expect("mesh filter")
+            .mesh_path = CanonicalAssetRef::mesh_ref("assets/models/nope.glb", 0, 0);
+        world
+            .get_mut::<MeshRenderer>(entity)
+            .expect("mesh renderer")
+            .material_path = CanonicalAssetRef::material_ref("assets/models/nope.glb", 0);
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            1
+        );
+        snapshot.collect_from(&mut world);
+        assert_eq!(snapshot.renderables.len(), 1);
+        assert_eq!(
+            snapshot.renderables[0].renderable.mesh.id(),
+            Handle::<MeshAsset>::from_id(8001).id(),
+            "stale mesh handle must not survive a ref change to a missing asset"
+        );
+        assert_eq!(
+            snapshot.renderables[0].renderable.material.id(),
+            Handle::<MaterialAsset>::from_id(8002).id()
+        );
+
+        // Repoint at builtins: snapshot carries the builtin handles.
+        world
+            .get_mut::<crate::core::components::MeshFilter>(entity)
+            .expect("mesh filter")
+            .mesh_path = "builtin/sphere".to_string();
+        world
+            .get_mut::<MeshRenderer>(entity)
+            .expect("mesh renderer")
+            .material_path = "builtin/red".to_string();
+        assert_eq!(
+            sync_renderables_with(&mut world, &fx.registry, &mut cache, &mut uploader),
+            1
+        );
+        snapshot.collect_from(&mut world);
+        assert_eq!(
+            snapshot.renderables[0].renderable.mesh.id(),
+            Handle::<MeshAsset>::from_id(9002).id()
+        );
+        assert_eq!(
+            snapshot.renderables[0].renderable.material.id(),
+            Handle::<MaterialAsset>::from_id(9101).id()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2914,7 +7172,7 @@ mod visual_tests {
             Self {
                 base_color_factor: [1.0, 1.0, 1.0, 1.0],
                 emissive_and_cutoff: [0.0, 0.0, 0.0, 0.5],
-                pbr_factors: [0.0, 0.5, 0.0, 0.0],
+                pbr_factors: [0.0, 0.5, 1.0, 1.0],
                 flags: [0, 0, 0, 0],
             }
         }
@@ -3027,25 +7285,7 @@ mod visual_tests {
         material: PbrMaterialUniform,
         use_instanced: bool,
     ) -> Option<Vec<u8>> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("visual test device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::default(),
-        }))
-        .ok()?;
+        let (device, queue) = shared_gpu_test_device()?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("visual pbr shader"),
@@ -3628,25 +7868,7 @@ mod visual_tests {
         tex_size: u32,
         tex_rgba: &[u8],
     ) -> Option<Vec<u8>> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("shadow alpha test device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::default(),
-        }))
-        .ok()?;
+        let (device, queue) = shared_gpu_test_device()?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow alpha test shader"),
@@ -3832,7 +8054,7 @@ mod visual_tests {
         let material_uniform = PbrMaterialUniform {
             base_color_factor: [1.0, 1.0, 1.0, factor_alpha],
             emissive_and_cutoff: [0.0, 0.0, 0.0, cutoff],
-            pbr_factors: [0.0, 0.5, 0.0, 0.0],
+            pbr_factors: [0.0, 0.5, 1.0, 1.0],
             flags,
         };
         let make_uniform = |label: &'static str, bytes: &[u8]| {
@@ -4454,6 +8676,9 @@ mod visual_tests {
             ("Vulkan", wgpu::Backends::VULKAN),
             ("DX12", wgpu::Backends::DX12),
         ] {
+            // Per-backend probing semantics are intentional; serialize
+            // only the creation against other tests' device creation.
+            let _creation_guard = gpu_test_creation_guard();
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends,
                 ..Default::default()
@@ -4466,6 +8691,7 @@ mod visual_tests {
                 }));
             let Ok(adapter) = adapter else {
                 eprintln!("[gpu-probe] {name}: no adapter available on this system");
+                drop(_creation_guard);
                 continue;
             };
             let info = adapter.get_info();
@@ -4516,6 +8742,7 @@ mod visual_tests {
             ("Vulkan", wgpu::Backends::VULKAN),
             ("DX12", wgpu::Backends::DX12),
         ] {
+            let _creation_guard = gpu_test_creation_guard();
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends,
                 ..Default::default()
@@ -4679,7 +8906,7 @@ mod visual_tests {
         let material = PbrMaterialUniform {
             base_color_factor: [1.0, 0.05, 0.05, 1.0],
             emissive_and_cutoff: [0.0, 0.0, 0.0, 0.5],
-            pbr_factors: [0.0, 0.8, 0.0, 0.0],
+            pbr_factors: [0.0, 0.8, 1.0, 1.0],
             flags: [0, 0, 0, 0],
         };
         for (name, src) in [
@@ -4709,7 +8936,7 @@ mod visual_tests {
         let material = PbrMaterialUniform {
             base_color_factor: [1.0, 0.05, 0.05, 1.0],
             emissive_and_cutoff: [0.0, 0.0, 0.0, 0.5],
-            pbr_factors: [0.0, 0.8, 0.0, 0.0],
+            pbr_factors: [0.0, 0.8, 1.0, 1.0],
             flags: [0, 0, 0, 0],
         };
 
@@ -4738,17 +8965,1707 @@ mod visual_tests {
         }
     }
 
+    // ---- RE-005 Phase 2: uploaded-material GPU behavioral tests ----
+    //
+    // Materials/textures are built exclusively through the
+    // production constructors (`create_texture_asset`,
+    // `resolve_material_textures`, `create_material_asset`,
+    // `create_material_layout`, `rebuild_material_bind_group`), so
+    // the uniform buffer contents, per-slot views and per-slot
+    // samplers under test are exactly what `Renderer::upload_*`
+    // produces. The harness only owns camera/model/light uniforms,
+    // geometry, targets and readback. Device acquisition follows
+    // `try_gpu_test_device` (module-scope helper): skip when absent,
+    // hard-assert everything after acquisition.
+    // Limitation: `Renderer::pending_material_rebinds` (shared-Arc
+    // retry queue) and the live surface path need a windowed
+    // `Renderer` and are not covered headless.
+
+    struct UploadedRenderCtx {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        camera_layout: wgpu::BindGroupLayout,
+        model_layout: wgpu::BindGroupLayout,
+        light_layout: wgpu::BindGroupLayout,
+        material_layout: wgpu::BindGroupLayout,
+        fallbacks: FallbackTextureViews,
+        scene_sampler: wgpu::Sampler,
+        textures: AssetManager<TextureAsset>,
+        pipelines: MaterialPipelines,
+    }
+
+    #[derive(Clone, Copy)]
+    struct UploadedRenderOpts {
+        uv_scale: [f32; 2],
+        light_direction: [f32; 4],
+        reversed_winding: bool,
+    }
+
+    impl Default for UploadedRenderOpts {
+        fn default() -> Self {
+            Self {
+                uv_scale: [1.0, 1.0],
+                // Shader L = normalize(-direction) = +Z (head-on).
+                light_direction: [0.0, 0.0, -1.0, 0.0],
+                reversed_winding: false,
+            }
+        }
+    }
+
+    fn uploaded_uniform_layout(
+        device: &wgpu::Device,
+        label: &'static str,
+        visibility: wgpu::ShaderStages,
+    ) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        })
+    }
+
+    fn uploaded_scene_pipeline(
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        sample_count: u32,
+    ) -> wgpu::RenderPipeline {
+        uploaded_scene_pipeline_with_cull(
+            device,
+            module,
+            pipeline_layout,
+            sample_count,
+            Some(wgpu::Face::Back),
+        )
+    }
+
+    fn uploaded_scene_pipeline_with_cull(
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        sample_count: u32,
+        cull_mode: Option<wgpu::Face>,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("uploaded material test pipeline"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
+    }
+
+    fn uploaded_pipelines(
+        device: &wgpu::Device,
+        shader_src: &str,
+        pipeline_layout: &wgpu::PipelineLayout,
+    ) -> MaterialPipelines {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("uploaded material test shader"),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+        });
+        let pipeline_1x = uploaded_scene_pipeline(device, &module, pipeline_layout, 1);
+        let pipeline_4x = uploaded_scene_pipeline(device, &module, pipeline_layout, 4);
+        // No-cull slots are real no-cull pipelines (Phase 4 backface
+        // test selects them via `select_main_pipe`); selection itself
+        // is pinned by `double_sided_selects_no_cull_main_pipe`.
+        let pipeline_no_cull_1x =
+            uploaded_scene_pipeline_with_cull(device, &module, pipeline_layout, 1, None);
+        let pipeline_no_cull_4x =
+            uploaded_scene_pipeline_with_cull(device, &module, pipeline_layout, 4, None);
+        MaterialPipelines {
+            // Wireframe slots are never drawn in these tests; the
+            // test device does not request POLYGON_MODE_LINE.
+            wireframe_pipeline_1x: pipeline_1x.clone(),
+            wireframe_pipeline_4x: pipeline_4x.clone(),
+            pipeline_no_cull_1x,
+            pipeline_no_cull_4x,
+            pipeline_1x,
+            pipeline_4x,
+        }
+    }
+
+    fn uploaded_texture_data(
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        sampler: TextureSamplerSettings,
+    ) -> TextureData {
+        TextureData {
+            name: "uploaded test texture".to_string(),
+            width,
+            height,
+            format: TextureFormat::Rgba8,
+            data: rgba,
+            is_srgb: false,
+            sampler,
+            semantic: None,
+        }
+    }
+
+    fn uploaded_solid_texture_data(rgba: [u8; 4], sampler: TextureSamplerSettings) -> TextureData {
+        uploaded_texture_data(1, 1, rgba.to_vec(), sampler)
+    }
+
+    fn uploaded_nearest_sampler(wrap_s: TextureWrapMode) -> TextureSamplerSettings {
+        TextureSamplerSettings {
+            wrap_s,
+            wrap_t: TextureWrapMode::ClampToEdge,
+            mag_filter: TextureFilterMode::Nearest,
+            min_filter: TextureFilterMode::Nearest,
+            mipmap_filter: TextureFilterMode::Nearest,
+            min_filter_complete: Some(crate::gltf_importer::TextureMinFilter::Nearest),
+        }
+    }
+
+    fn uploaded_material_data() -> MaterialData {
+        MaterialData {
+            name: "uploaded test material".to_string(),
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+        }
+    }
+
+    fn uploaded_ref(texture_id: crate::asset_database::AssetId) -> TextureRef {
+        TextureRef {
+            texture_id,
+            tex_coord: 0,
+        }
+    }
+
+    fn uploaded_fallbacks(device: &wgpu::Device, queue: &wgpu::Queue) -> FallbackTextureViews {
+        let make = |rgba: [u8; 4], srgb: bool| {
+            let tex = create_texture_asset(
+                device,
+                queue,
+                &uploaded_solid_texture_data(rgba, TextureSamplerSettings::default()),
+                0,
+            )
+            .expect("fallback texture creation must succeed");
+            if srgb { tex.view_srgb } else { tex.view_linear }
+        };
+        FallbackTextureViews {
+            white: make([255, 255, 255, 255], true),
+            normal: make([128, 128, 255, 255], false),
+            black: make([0, 0, 0, 255], false),
+        }
+    }
+
+    fn uploaded_render_ctx(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shader_src: &str,
+    ) -> UploadedRenderCtx {
+        let camera_layout = uploaded_uniform_layout(
+            device,
+            "uploaded camera layout",
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        );
+        let model_layout = uploaded_uniform_layout(
+            device,
+            "uploaded model layout",
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        );
+        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uploaded light layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let material_layout = create_material_layout(device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("uploaded pipeline layout"),
+            bind_group_layouts: &[
+                &camera_layout,
+                &model_layout,
+                &light_layout,
+                &material_layout,
+            ],
+            push_constant_ranges: &[],
+        });
+        let pipelines = uploaded_pipelines(device, shader_src, &pipeline_layout);
+        let fallbacks = uploaded_fallbacks(device, queue);
+        let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("uploaded scene sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        UploadedRenderCtx {
+            device: device.clone(),
+            queue: queue.clone(),
+            camera_layout,
+            model_layout,
+            light_layout,
+            material_layout,
+            fallbacks,
+            scene_sampler,
+            textures: AssetManager::default(),
+            pipelines,
+        }
+    }
+
+    fn uploaded_insert_texture(
+        ctx: &mut UploadedRenderCtx,
+        asset_id: crate::asset_database::AssetId,
+        data: &TextureData,
+        revision: u64,
+    ) -> Handle<TextureAsset> {
+        let asset = create_texture_asset(&ctx.device, &ctx.queue, data, revision)
+            .expect("uploaded texture creation must succeed");
+        ctx.textures
+            .insert_with_id(asset_id.to_string(), asset_id, asset)
+    }
+
+    fn uploaded_make_material(ctx: &UploadedRenderCtx, data: &MaterialData) -> MaterialAsset {
+        let resolved =
+            resolve_material_textures(data, &ctx.textures, &ctx.fallbacks, &ctx.scene_sampler);
+        create_material_asset(
+            &ctx.device,
+            &ctx.queue,
+            data,
+            &resolved,
+            &ctx.material_layout,
+            &ctx.pipelines,
+        )
+    }
+
+    /// Control material: production construction with one slot's
+    /// view deliberately swapped (e.g. sRGB view in a linear slot),
+    /// so interpretation differences are measured against the same
+    /// uniform/texture bytes.
+    fn uploaded_material_with_view_override(
+        ctx: &UploadedRenderCtx,
+        data: &MaterialData,
+        slot: usize,
+        view: wgpu::TextureView,
+    ) -> MaterialAsset {
+        let mut resolved =
+            resolve_material_textures(data, &ctx.textures, &ctx.fallbacks, &ctx.scene_sampler);
+        resolved.views[slot] = view;
+        create_material_asset(
+            &ctx.device,
+            &ctx.queue,
+            data,
+            &resolved,
+            &ctx.material_layout,
+            &ctx.pipelines,
+        )
+    }
+
+    fn uploaded_texture_view(
+        ctx: &UploadedRenderCtx,
+        asset_id: crate::asset_database::AssetId,
+        srgb: bool,
+    ) -> wgpu::TextureView {
+        let handle = ctx
+            .textures
+            .get_by_asset_id(asset_id)
+            .expect("uploaded texture present");
+        let tex = ctx
+            .textures
+            .get_ref(handle)
+            .expect("uploaded texture present");
+        if srgb {
+            tex.view_srgb.clone()
+        } else {
+            tex.view_linear.clone()
+        }
+    }
+
+    fn uploaded_rebind(ctx: &UploadedRenderCtx, material: &mut MaterialAsset) {
+        let resolved = resolve_material_textures_from_ids(
+            material.texture_asset_ids,
+            &ctx.textures,
+            &ctx.fallbacks,
+            &ctx.scene_sampler,
+        );
+        rebuild_material_bind_group(
+            &ctx.device,
+            material,
+            resolved.views,
+            resolved.samplers,
+            resolved.revisions,
+        );
+    }
+
+    fn uploaded_quad(uv_scale: [f32; 2], reversed_winding: bool) -> (Vec<Vertex>, Vec<u16>) {
+        let (mut vertices, mut indices) = screen_quad();
+        for v in &mut vertices {
+            v.uv[0] *= uv_scale[0];
+            v.uv[1] *= uv_scale[1];
+        }
+        if reversed_winding {
+            indices = vec![0, 2, 1, 0, 3, 2];
+        }
+        (vertices, indices)
+    }
+
+    fn uploaded_pixel_at(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * SIZE + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    }
+
+    fn uploaded_max_channel_diff(a: [u8; 4], b: [u8; 4]) -> i16 {
+        (0..4)
+            .map(|i| (a[i] as i16 - b[i] as i16).abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn render_uploaded_material_with_pipeline(
+        ctx: &UploadedRenderCtx,
+        material: &MaterialAsset,
+        pipeline: &wgpu::RenderPipeline,
+        sample_count: u32,
+        opts: &UploadedRenderOpts,
+    ) -> Vec<u8> {
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+        let (camera, _, _) = create_test_uniforms();
+        let light = LightUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            params: [1.0, 1.0, 1.0, 0.0],
+            direction: opts.light_direction,
+            shadow_filter: [0.0, 1.0, 0.0, 0.0],
+        };
+        let model = ModelUniform {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            object_flags: [1, 0, 0, 0],
+        };
+        let uniform = |label: &str, bytes: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let camera_buffer = uniform("uploaded camera", bytemuck::bytes_of(&camera));
+        let light_buffer = uniform("uploaded light", bytemuck::bytes_of(&light));
+        let model_buffer = uniform("uploaded model", bytemuck::bytes_of(&model));
+
+        // Dummy depth texture + comparison sampler for the light
+        // group (shadow sampling stays disabled via params.w = 0).
+        let dummy_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("uploaded dummy shadow"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_depth_view = dummy_depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let comparison_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("uploaded shadow sampler"),
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uploaded camera bg"),
+            layout: &ctx.camera_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+        let model_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uploaded model bg"),
+            layout: &ctx.model_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: model_buffer.as_entire_binding(),
+            }],
+        });
+        let light_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uploaded light bg"),
+            layout: &ctx.light_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: light_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dummy_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&comparison_sampler),
+                },
+            ],
+        });
+
+        let (vertices, indices) = uploaded_quad(opts.uv_scale, opts.reversed_winding);
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("uploaded verts"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("uploaded idx"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let resolve_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("uploaded color"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let resolve_view = resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let msaa_texture = (sample_count > 1).then(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("uploaded color msaa"),
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        });
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("uploaded depth"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let (attachment_view, resolve_target) = match &msaa_texture {
+                Some(tex) => (
+                    tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    Some(resolve_view.clone()),
+                ),
+                None => (resolve_view.clone(), None),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("uploaded material pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &attachment_view,
+                    depth_slice: None,
+                    resolve_target: resolve_target.as_ref(),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &camera_bg, &[]);
+            pass.set_bind_group(1, &model_bg, &[]);
+            pass.set_bind_group(2, &light_bg, &[]);
+            pass.set_bind_group(3, &material.material_bind_group, &[]);
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        }
+
+        let bytes_per_row = 256u32;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uploaded readback"),
+            size: (bytes_per_row * SIZE) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &resolve_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .expect("uploaded readback callback must fire")
+            .expect("uploaded readback mapping must succeed");
+        let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+        {
+            let mapped = slice.get_mapped_range();
+            for row in 0..SIZE {
+                let start = (row * bytes_per_row) as usize;
+                pixels.extend_from_slice(&mapped[start..start + (SIZE * 4) as usize]);
+            }
+        }
+        readback.unmap();
+        pixels
+    }
+
+    fn render_uploaded_material(
+        ctx: &UploadedRenderCtx,
+        material: &MaterialAsset,
+        opts: &UploadedRenderOpts,
+    ) -> Vec<u8> {
+        render_uploaded_material_with_pipeline(ctx, material, &material.pipeline_1x, 1, opts)
+    }
+
+    /// Shadow alpha test through a production-created material: the
+    /// fragment stage binds the material's production bind group
+    /// (uniform + per-slot views/samplers from `create_material_asset`).
+    /// Cull is disabled in this harness pipeline (as in
+    /// `render_shadow_alpha_case`); pipeline *selection* by
+    /// alpha/d-sidedness is pinned by `select_shadow_pipe_matrix`.
+    fn render_uploaded_shadow_alpha(ctx: &UploadedRenderCtx, material: &MaterialAsset) -> Vec<u8> {
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("uploaded shadow shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader_standard.wgsl").into()),
+        });
+        let light_uniform_layout = uploaded_uniform_layout(
+            device,
+            "uploaded shadow light layout",
+            wgpu::ShaderStages::VERTEX,
+        );
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("uploaded shadow pipeline layout"),
+            bind_group_layouts: &[
+                &ctx.camera_layout,
+                &ctx.model_layout,
+                &light_uniform_layout,
+                &material.material_bind_group_layout,
+            ],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("uploaded shadow pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow_uv"),
+                buffers: &[Vertex::layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow"),
+                targets: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let uniform = |label: &str, bytes: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let identity_camera = CameraUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0, 0.0, 0.0, 1.0],
+        };
+        let model = ModelUniform {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            object_flags: [1, 0, 0, 0],
+        };
+        let light_uniform = LightUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            params: [0.0, 0.0, 0.0, 0.0],
+            direction: [0.0, 0.0, 0.0, 0.0],
+            shadow_filter: [0.0, 1.0, 0.0, 0.0],
+        };
+        let camera_buffer = uniform(
+            "uploaded shadow camera",
+            bytemuck::bytes_of(&identity_camera),
+        );
+        let model_buffer = uniform("uploaded shadow model", bytemuck::bytes_of(&model));
+        let light_buffer = uniform("uploaded shadow light", bytemuck::bytes_of(&light_uniform));
+        let make_bg =
+            |label: &'static str, layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                })
+            };
+        let camera_bg = make_bg(
+            "uploaded shadow camera bg",
+            &ctx.camera_layout,
+            &camera_buffer,
+        );
+        let model_bg = make_bg("uploaded shadow model bg", &ctx.model_layout, &model_buffer);
+        let light_bg = make_bg(
+            "uploaded shadow light bg",
+            &light_uniform_layout,
+            &light_buffer,
+        );
+
+        let (vertices, indices) = screen_quad();
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("uploaded shadow verts"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("uploaded shadow idx"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("uploaded shadow depth"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("uploaded shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &camera_bg, &[]);
+            pass.set_bind_group(1, &model_bg, &[]);
+            pass.set_bind_group(2, &light_bg, &[]);
+            pass.set_bind_group(3, &material.material_bind_group, &[]);
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+
+        // Binary readback: written depth (0.0) -> 255, cleared (1.0) -> 0.
+        let readback_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("uploaded shadow readback shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var shadow_depth: texture_depth_2d;\n\
+                 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n\
+                     var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n\
+                     return vec4<f32>(p[i], 0.0, 1.0);\n\
+                 }\n\
+                 @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n\
+                     let d = textureLoad(shadow_depth, vec2<i32>(pos.xy), 0);\n\
+                     let v = select(0.0, 1.0, d < 0.999);\n\
+                     return vec4<f32>(v, v, v, 1.0);\n\
+                 }"
+                    .into(),
+            ),
+        });
+        let readback_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uploaded shadow readback layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let readback_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uploaded shadow readback bg"),
+            layout: &readback_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            }],
+        });
+        let readback_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("uploaded shadow readback pipeline layout"),
+                bind_group_layouts: &[&readback_layout],
+                push_constant_ranges: &[],
+            });
+        let readback_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("uploaded shadow readback pipeline"),
+            layout: Some(&readback_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &readback_shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &readback_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let color_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("uploaded shadow readback target"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_target.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uploaded shadow readback"),
+            size: (256 * SIZE) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("uploaded shadow readback pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&readback_pipeline);
+            pass.set_bind_group(0, &readback_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .expect("uploaded shadow readback callback must fire")
+            .expect("uploaded shadow readback mapping must succeed");
+        let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+        {
+            let mapped = slice.get_mapped_range();
+            for row in 0..SIZE as usize {
+                let src = row * 256;
+                let dst = row * SIZE as usize * 4;
+                pixels[dst..dst + SIZE as usize * 4]
+                    .copy_from_slice(&mapped[src..src + SIZE as usize * 4]);
+            }
+        }
+        readback_buffer.unmap();
+        pixels
+    }
+
+    #[test]
+    fn uploaded_base_color_texture_is_srgb_decoded() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping uploaded_base_color_texture_is_srgb_decoded: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_id = crate::asset_database::AssetId::new();
+        uploaded_insert_texture(
+            &mut ctx,
+            tex_id,
+            &uploaded_solid_texture_data([128, 128, 128, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        let mut data = uploaded_material_data();
+        data.base_color_texture = Some(uploaded_ref(tex_id));
+        let prod = uploaded_make_material(&ctx, &data);
+        let linear_ctrl = uploaded_material_with_view_override(
+            &ctx,
+            &data,
+            0,
+            uploaded_texture_view(&ctx, tex_id, false),
+        );
+        let opts = UploadedRenderOpts::default();
+        let prod_px = center_pixel(&render_uploaded_material(&ctx, &prod, &opts));
+        let ctrl_px = center_pixel(&render_uploaded_material(&ctx, &linear_ctrl, &opts));
+        // sRGB decode of 128/255 is ~0.215 vs linear 0.502: the
+        // production (sRGB) render must be substantially darker.
+        assert!(
+            ctrl_px[0] > prod_px[0] + 30,
+            "sRGB base {prod_px:?} must be darker than linear control {ctrl_px:?}"
+        );
+        assert!(
+            prod_px[0] >= 20,
+            "production base must not be black: {prod_px:?}"
+        );
+        assert!(
+            (prod_px[0] as i16 - prod_px[1] as i16).abs() <= 2,
+            "gray texture must stay gray: {prod_px:?}"
+        );
+    }
+
+    #[test]
+    fn uploaded_mr_texture_is_linear_not_srgb() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping uploaded_mr_texture_is_linear_not_srgb: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_id = crate::asset_database::AssetId::new();
+        uploaded_insert_texture(
+            &mut ctx,
+            tex_id,
+            &uploaded_solid_texture_data([0, 255, 128, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        let mut data = uploaded_material_data();
+        data.base_color_factor = [1.0, 0.0, 0.0, 1.0];
+        data.metallic_factor = 1.0;
+        data.roughness_factor = 1.0;
+        data.metallic_roughness_texture = Some(uploaded_ref(tex_id));
+        let prod = uploaded_make_material(&ctx, &data);
+        let srgb_ctrl = uploaded_material_with_view_override(
+            &ctx,
+            &data,
+            1,
+            uploaded_texture_view(&ctx, tex_id, true),
+        );
+        // Angled light so diffuse (metallic-dependent) dominates.
+        let opts = UploadedRenderOpts {
+            light_direction: [0.7, 0.0, -0.7, 0.0],
+            ..UploadedRenderOpts::default()
+        };
+        let prod_px = center_pixel(&render_uploaded_material(&ctx, &prod, &opts));
+        let ctrl_px = center_pixel(&render_uploaded_material(&ctx, &srgb_ctrl, &opts));
+        // Linear B=128 -> metallic 0.502 (darker diffuse) vs sRGB
+        // -> 0.215: production red must be clearly lower.
+        assert!(
+            ctrl_px[0] > prod_px[0] + 15,
+            "linear MR {prod_px:?} must be darker than sRGB control {ctrl_px:?}"
+        );
+    }
+
+    #[test]
+    fn uploaded_normal_texture_is_linear_identity() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping uploaded_normal_texture_is_linear_identity: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_id = crate::asset_database::AssetId::new();
+        uploaded_insert_texture(
+            &mut ctx,
+            tex_id,
+            &uploaded_solid_texture_data([128, 128, 255, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        let mut data = uploaded_material_data();
+        data.normal_texture = Some(uploaded_ref(tex_id));
+        let prod = uploaded_make_material(&ctx, &data);
+        let flat_ctrl = uploaded_make_material(&ctx, &uploaded_material_data());
+        let srgb_ctrl = uploaded_material_with_view_override(
+            &ctx,
+            &data,
+            2,
+            uploaded_texture_view(&ctx, tex_id, true),
+        );
+        let opts = UploadedRenderOpts::default();
+        let prod_px = center_pixel(&render_uploaded_material(&ctx, &prod, &opts));
+        let flat_px = center_pixel(&render_uploaded_material(&ctx, &flat_ctrl, &opts));
+        let srgb_px = center_pixel(&render_uploaded_material(&ctx, &srgb_ctrl, &opts));
+        assert!(
+            uploaded_max_channel_diff(prod_px, flat_px) <= 6,
+            "linear (128,128,255) must render as the flat normal: prod {prod_px:?} flat {flat_px:?}"
+        );
+        assert!(
+            uploaded_max_channel_diff(prod_px, srgb_px) >= 8,
+            "sRGB-decoded normal control must differ: prod {prod_px:?} srgb {srgb_px:?}"
+        );
+    }
+
+    #[test]
+    fn normal_scale_zero_and_two_change_perturbed_normal_response() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!(
+                "Skipping normal_scale_zero_and_two_change_perturbed_normal_response: no adapter"
+            );
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let identity_id = crate::asset_database::AssetId::new();
+        let perturbed_id = crate::asset_database::AssetId::new();
+        uploaded_insert_texture(
+            &mut ctx,
+            identity_id,
+            &uploaded_solid_texture_data([128, 128, 255, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        uploaded_insert_texture(
+            &mut ctx,
+            perturbed_id,
+            &uploaded_solid_texture_data([255, 128, 255, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        let make = |ctx: &UploadedRenderCtx, tex: crate::asset_database::AssetId, scale: f32| {
+            let mut data = uploaded_material_data();
+            data.normal_texture = Some(uploaded_ref(tex));
+            data.normal_scale = scale;
+            uploaded_make_material(ctx, &data)
+        };
+        let opts = UploadedRenderOpts::default();
+        let render = |ctx: &UploadedRenderCtx, mat: &MaterialAsset| {
+            center_pixel(&render_uploaded_material(ctx, mat, &opts))
+        };
+        let identity_px = render(&ctx, &make(&ctx, identity_id, 1.0));
+        let pert1_px = render(&ctx, &make(&ctx, perturbed_id, 1.0));
+        let pert0_px = render(&ctx, &make(&ctx, perturbed_id, 0.0));
+        let pert2_px = render(&ctx, &make(&ctx, perturbed_id, 2.0));
+        assert!(
+            uploaded_max_channel_diff(pert0_px, identity_px) <= 6,
+            "scale 0 must flatten the perturbed normal to identity: pert0 {pert0_px:?} identity {identity_px:?}"
+        );
+        assert!(
+            identity_px[0] > pert1_px[0] + 15,
+            "scale 1 perturbed must tilt away from head-on light: identity {identity_px:?} pert1 {pert1_px:?}"
+        );
+        assert!(
+            pert1_px[0] > pert2_px[0] + 10,
+            "scale 2 must tilt further than scale 1: pert1 {pert1_px:?} pert2 {pert2_px:?}"
+        );
+    }
+
+    #[test]
+    fn occlusion_strength_scales_occlusion_ambient() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping occlusion_strength_scales_occlusion_ambient: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_id = crate::asset_database::AssetId::new();
+        uploaded_insert_texture(
+            &mut ctx,
+            tex_id,
+            &uploaded_solid_texture_data([0, 0, 0, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        let make = |ctx: &UploadedRenderCtx, with_tex: bool, strength: f32| {
+            let mut data = uploaded_material_data();
+            // Mid-gray base keeps direct+ambient below saturation
+            // so the 5% ambient occlusion term stays measurable.
+            data.base_color_factor = [0.5, 0.5, 0.5, 1.0];
+            if with_tex {
+                data.occlusion_texture = Some(uploaded_ref(tex_id));
+            }
+            data.occlusion_strength = strength;
+            uploaded_make_material(ctx, &data)
+        };
+        let opts = UploadedRenderOpts::default();
+        let render = |ctx: &UploadedRenderCtx, mat: &MaterialAsset| {
+            center_pixel(&render_uploaded_material(ctx, mat, &opts))
+        };
+        let no_occ_px = render(&ctx, &make(&ctx, false, 1.0));
+        let occ1_px = render(&ctx, &make(&ctx, true, 1.0));
+        let occ05_px = render(&ctx, &make(&ctx, true, 0.5));
+        let occ0_px = render(&ctx, &make(&ctx, true, 0.0));
+        assert!(
+            uploaded_max_channel_diff(occ0_px, no_occ_px) <= 4,
+            "strength 0 must equal no occlusion: occ0 {occ0_px:?} no-occ {no_occ_px:?}"
+        );
+        assert!(
+            (occ0_px[0] as i16) > (occ05_px[0] as i16) + 2
+                && (occ05_px[0] as i16) > (occ1_px[0] as i16) + 2,
+            "strength must order the ambient term: 0={occ0_px:?} 0.5={occ05_px:?} 1={occ1_px:?}"
+        );
+    }
+
+    #[test]
+    fn uploaded_emissive_texture_adds_emissive() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping uploaded_emissive_texture_adds_emissive: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_id = crate::asset_database::AssetId::new();
+        uploaded_insert_texture(
+            &mut ctx,
+            tex_id,
+            &uploaded_solid_texture_data([255, 0, 0, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        let missing_id = crate::asset_database::AssetId::new();
+        let make = |ctx: &UploadedRenderCtx, tex: Option<crate::asset_database::AssetId>| {
+            let mut data = uploaded_material_data();
+            data.base_color_factor = [0.0, 0.0, 0.0, 1.0];
+            data.emissive_factor = [0.5, 0.0, 0.0];
+            data.emissive_texture = tex.map(uploaded_ref);
+            uploaded_make_material(ctx, &data)
+        };
+        let opts = UploadedRenderOpts::default();
+        let render = |ctx: &UploadedRenderCtx, mat: &MaterialAsset| {
+            center_pixel(&render_uploaded_material(ctx, mat, &opts))
+        };
+        let present_px = render(&ctx, &make(&ctx, Some(tex_id)));
+        let missing_px = render(&ctx, &make(&ctx, Some(missing_id)));
+        let factor_only_px = render(&ctx, &make(&ctx, None));
+        assert!(
+            present_px[0] > 80,
+            "emissive texture must add red: {present_px:?}"
+        );
+        assert!(
+            present_px[1] < 40 && present_px[2] < 40,
+            "no green/blue leak: {present_px:?}"
+        );
+        assert!(
+            missing_px[0] < 25,
+            "missing emissive texture falls back to black (factor gated by flag): {missing_px:?}"
+        );
+        assert!(
+            uploaded_max_channel_diff(present_px, factor_only_px) <= 8,
+            "red texel (1.0) times factor must match factor-only: present {present_px:?} factor {factor_only_px:?}"
+        );
+    }
+
+    #[test]
+    fn sampler_repeat_wraps_and_clamp_clamps() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping sampler_repeat_wraps_and_clamp_clamps: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let pixels = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let make_material = |ctx: &mut UploadedRenderCtx, wrap_s: TextureWrapMode| {
+            let tex_id = crate::asset_database::AssetId::new();
+            uploaded_insert_texture(
+                ctx,
+                tex_id,
+                &uploaded_texture_data(2, 1, pixels.clone(), uploaded_nearest_sampler(wrap_s)),
+                1,
+            );
+            let mut data = uploaded_material_data();
+            data.base_color_texture = Some(uploaded_ref(tex_id));
+            uploaded_make_material(ctx, &data)
+        };
+        let repeat_mat = make_material(&mut ctx, TextureWrapMode::Repeat);
+        let clamp_mat = make_material(&mut ctx, TextureWrapMode::ClampToEdge);
+        let opts = UploadedRenderOpts {
+            uv_scale: [2.0, 1.0],
+            ..UploadedRenderOpts::default()
+        };
+        let repeat_pixels = render_uploaded_material(&ctx, &repeat_mat, &opts);
+        let clamp_pixels = render_uploaded_material(&ctx, &clamp_mat, &opts);
+        // U=1.3125 at x=10: Repeat wraps to texel 0 (red), Clamp
+        // sticks at texel 1 (blue). x=2 (U=0.3125) is red for both.
+        let repeat_px = uploaded_pixel_at(&repeat_pixels, 10, 8);
+        let clamp_px = uploaded_pixel_at(&clamp_pixels, 10, 8);
+        assert!(
+            repeat_px[0] > repeat_px[2] + 40,
+            "Repeat must wrap to the red texel: {repeat_px:?}"
+        );
+        assert!(
+            clamp_px[2] > clamp_px[0] + 40,
+            "Clamp must stick to the blue texel: {clamp_px:?}"
+        );
+        // x=4 is inside the quad (ortho 1.5 leaves a margin) at
+        // U~0.34: texel 0 (red) for both address modes.
+        for (label, px) in [
+            ("repeat", uploaded_pixel_at(&repeat_pixels, 4, 8)),
+            ("clamp", uploaded_pixel_at(&clamp_pixels, 4, 8)),
+        ] {
+            assert!(
+                px[0] > px[2] + 40,
+                "{label} sanity texel must be red: {px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uploaded_alpha_mask_discards_in_main_pass() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping uploaded_alpha_mask_discards_in_main_pass: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let make = |ctx: &mut UploadedRenderCtx, alpha: u8| {
+            let tex_id = crate::asset_database::AssetId::new();
+            uploaded_insert_texture(
+                ctx,
+                tex_id,
+                &uploaded_solid_texture_data(
+                    [255, 255, 255, alpha],
+                    TextureSamplerSettings::default(),
+                ),
+                1,
+            );
+            let mut data = uploaded_material_data();
+            data.alpha_mode = AlphaMode::Mask;
+            data.alpha_cutoff = 0.5;
+            data.base_color_texture = Some(uploaded_ref(tex_id));
+            uploaded_make_material(ctx, &data)
+        };
+        let opts = UploadedRenderOpts::default();
+        let discarded = make(&mut ctx, 0);
+        let kept = make(&mut ctx, 255);
+        let discarded_px = center_pixel(&render_uploaded_material(&ctx, &discarded, &opts));
+        let kept_px = center_pixel(&render_uploaded_material(&ctx, &kept, &opts));
+        assert_eq!(
+            discarded_px,
+            [0, 0, 0, 0],
+            "alpha below cutoff must discard to clear"
+        );
+        assert!(
+            kept_px[0] > 50,
+            "alpha above cutoff must render lit: {kept_px:?}"
+        );
+    }
+
+    #[test]
+    fn uploaded_mask_material_shadow_discards_transparent_texels() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!(
+                "Skipping uploaded_mask_material_shadow_discards_transparent_texels: no adapter"
+            );
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let make = |ctx: &mut UploadedRenderCtx, alpha: u8| {
+            let tex_id = crate::asset_database::AssetId::new();
+            uploaded_insert_texture(
+                ctx,
+                tex_id,
+                &uploaded_solid_texture_data(
+                    [255, 255, 255, alpha],
+                    TextureSamplerSettings::default(),
+                ),
+                1,
+            );
+            let mut data = uploaded_material_data();
+            data.alpha_mode = AlphaMode::Mask;
+            data.alpha_cutoff = 0.5;
+            data.base_color_texture = Some(uploaded_ref(tex_id));
+            uploaded_make_material(ctx, &data)
+        };
+        let kept = make(&mut ctx, 255);
+        let discarded = make(&mut ctx, 0);
+        let kept_pixels = render_uploaded_shadow_alpha(&ctx, &kept);
+        let discarded_pixels = render_uploaded_shadow_alpha(&ctx, &discarded);
+        assert_eq!(
+            shadow_pixel(&kept_pixels, 8, 8),
+            255,
+            "opaque mask texel must cast"
+        );
+        assert_eq!(
+            shadow_pixel(&discarded_pixels, 8, 8),
+            0,
+            "transparent mask texel must discard in the shadow pass"
+        );
+    }
+
+    #[test]
+    fn double_sided_selects_no_cull_main_pipe() {
+        // Main-pass double-sided is supported: a double-sided
+        // (non-wireframe) material selects the no-cull main
+        // pipelines, so its back faces reach the shader's normal
+        // flip. Wireframe variants are already no-cull and win over
+        // sidedness. (Shadow selection is unchanged; see
+        // `select_shadow_pipe_matrix`.) The test pipelines clone
+        // the normal GPU pipelines into the no-cull/wireframe slots,
+        // so fields are told apart by pointer identity.
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping double_sided_selects_no_cull_main_pipe: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let pipes = &ctx.pipelines;
+        // 1x variants (msaa4 = false).
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, false, false, false),
+            &pipes.pipeline_1x
+        ));
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, false, false, true),
+            &pipes.pipeline_no_cull_1x
+        ));
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, false, true, false),
+            &pipes.wireframe_pipeline_1x
+        ));
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, false, true, true),
+            &pipes.wireframe_pipeline_1x
+        ));
+        // 4x variants (msaa4 = true).
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, true, false, false),
+            &pipes.pipeline_4x
+        ));
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, true, false, true),
+            &pipes.pipeline_no_cull_4x
+        ));
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, true, true, false),
+            &pipes.wireframe_pipeline_4x
+        ));
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, true, true, true),
+            &pipes.wireframe_pipeline_4x
+        ));
+    }
+
+    #[test]
+    fn double_sided_material_renders_reversed_winding_backface() {
+        // Phase 4 (#12): a single-sided plane viewed from behind
+        // (reversed winding). The single-sided material's Back-cull
+        // pipeline (selected via production `select_main_pipe`)
+        // discards it (clear color remains); the double-sided
+        // material's no-cull pipeline draws it.
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!(
+                "Skipping double_sided_material_renders_reversed_winding_backface: no adapter"
+            );
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+
+        // Production mesh construction for the plane (same pattern as
+        // `resolver_imported_material_renders`).
+        let plane = MeshData {
+            vertices: vec![
+                MeshVertex {
+                    position: [-1.0, -1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    tex_coords: [0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+                MeshVertex {
+                    position: [1.0, -1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    tex_coords: [1.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+                MeshVertex {
+                    position: [1.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    tex_coords: [1.0, 1.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+                MeshVertex {
+                    position: [-1.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    tex_coords: [0.0, 1.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            primitive_type: PrimitiveType::Triangles,
+            bounds: MeshBounds {
+                min: [-1.0, -1.0, 0.0],
+                max: [1.0, 1.0, 0.0],
+            },
+            name: "plane".to_string(),
+            material: None,
+        };
+        let (mesh_asset, gpu_bytes) = create_mesh_asset(
+            &ctx.device,
+            &ctx.model_layout,
+            crate::asset_database::AssetId::new(),
+            &plane,
+        );
+        assert_eq!(mesh_asset.vertex_count, 4);
+        assert_eq!(mesh_asset.index_count, 6);
+        assert!(gpu_bytes > 0);
+        assert!(mesh_asset.bounds.is_valid());
+
+        let mut single_data = uploaded_material_data();
+        single_data.base_color_factor = [1.0, 0.0, 0.0, 1.0];
+        single_data.double_sided = false;
+        let mut double_data = single_data.clone();
+        double_data.double_sided = true;
+        let single = uploaded_make_material(&ctx, &single_data);
+        let double = uploaded_make_material(&ctx, &double_data);
+        assert!(!single.double_sided && double.double_sided);
+
+        let opts = UploadedRenderOpts {
+            reversed_winding: true,
+            ..UploadedRenderOpts::default()
+        };
+        let render = |material: &MaterialAsset| {
+            center_pixel(&render_uploaded_material_with_pipeline(
+                &ctx,
+                material,
+                select_main_pipe(&ctx.pipelines, false, false, material.double_sided),
+                1,
+                &opts,
+            ))
+        };
+        let single_px = render(&single);
+        let double_px = render(&double);
+        assert_eq!(
+            single_px,
+            [0, 0, 0, 0],
+            "single-sided backface must be culled to the clear color"
+        );
+        assert_ne!(double_px, single_px, "materials must differ from behind");
+        // The flipped backface normal points away from the head-on
+        // light, so the drawn pixel is dim (observed [13, 0, 0, 255]
+        // on the dev adapter) — assert drawn-vs-clear, not brightness.
+        assert!(
+            double_px[3] == 255 && double_px[0] > single_px[0],
+            "double-sided backface must draw (alpha 255, red channel above clear): {double_px:?}"
+        );
+    }
+
+    #[test]
+    fn texture_replacement_changes_rendered_pixel() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping texture_replacement_changes_rendered_pixel: no adapter");
+            return;
+        };
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_id = crate::asset_database::AssetId::new();
+        uploaded_insert_texture(
+            &mut ctx,
+            tex_id,
+            &uploaded_solid_texture_data([255, 0, 0, 255], TextureSamplerSettings::default()),
+            1,
+        );
+        let mut data = uploaded_material_data();
+        data.base_color_texture = Some(uploaded_ref(tex_id));
+        let mut material = uploaded_make_material(&ctx, &data);
+        let opts = UploadedRenderOpts::default();
+        let before_px = center_pixel(&render_uploaded_material(&ctx, &material, &opts));
+        assert!(
+            before_px[0] > before_px[2] + 40,
+            "rev1 must render red: {before_px:?}"
+        );
+
+        // Replace the texture asset behind the same id and rebind
+        // through the production resolve+rebuild path.
+        let rev2 = create_texture_asset(
+            &ctx.device,
+            &ctx.queue,
+            &uploaded_solid_texture_data([0, 0, 255, 255], TextureSamplerSettings::default()),
+            2,
+        )
+        .expect("rev2 texture creation must succeed");
+        ctx.textures
+            .insert_with_id(tex_id.to_string(), tex_id, rev2);
+        uploaded_rebind(&ctx, &mut material);
+
+        let after_px = center_pixel(&render_uploaded_material(&ctx, &material, &opts));
+        assert!(
+            after_px[2] > after_px[0] + 40,
+            "rev2 must render blue after rebind: {after_px:?}"
+        );
+    }
+
+    #[test]
+    fn uploaded_material_renders_on_all_shader_variants() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping uploaded_material_renders_on_all_shader_variants: no adapter");
+            return;
+        };
+        for (name, src) in [
+            ("fast", include_str!("shader_fast.wgsl")),
+            ("standard", include_str!("shader_standard.wgsl")),
+            ("quality", include_str!("shader_quality.wgsl")),
+        ] {
+            let mut ctx = uploaded_render_ctx(&device, &queue, src);
+            let normal_id = crate::asset_database::AssetId::new();
+            let occ_id = crate::asset_database::AssetId::new();
+            uploaded_insert_texture(
+                &mut ctx,
+                normal_id,
+                &uploaded_solid_texture_data(
+                    [255, 128, 255, 255],
+                    TextureSamplerSettings::default(),
+                ),
+                1,
+            );
+            uploaded_insert_texture(
+                &mut ctx,
+                occ_id,
+                &uploaded_solid_texture_data([0, 0, 0, 255], TextureSamplerSettings::default()),
+                1,
+            );
+            let mut data = uploaded_material_data();
+            data.normal_texture = Some(uploaded_ref(normal_id));
+            data.normal_scale = 0.5;
+            data.occlusion_texture = Some(uploaded_ref(occ_id));
+            data.occlusion_strength = 0.5;
+            let material = uploaded_make_material(&ctx, &data);
+            let px = center_pixel(&render_uploaded_material(
+                &ctx,
+                &material,
+                &UploadedRenderOpts::default(),
+            ));
+            assert_ne!(
+                px,
+                [0, 0, 0, 0],
+                "{name} variant must render the uploaded material"
+            );
+            assert!(px[0] > 20, "{name} variant center must be lit: {px:?}");
+        }
+    }
+
+    #[test]
+    fn uploaded_material_pipeline_1x_vs_4x_consistent() {
+        // Proxy for surface-vs-viewport consistency: production
+        // `render_scene` and `render_scene_to_viewport` differ only
+        // in pipeline sample count selection (1x vs 4x) and target;
+        // both bind the same material bind group. The live
+        // swapchain path itself needs a window and stays manual.
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping uploaded_material_pipeline_1x_vs_4x_consistent: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let material = uploaded_make_material(&ctx, &uploaded_material_data());
+        let opts = UploadedRenderOpts::default();
+        let px_1x = center_pixel(&render_uploaded_material_with_pipeline(
+            &ctx,
+            &material,
+            &material.pipeline_1x,
+            1,
+            &opts,
+        ));
+        let px_4x = center_pixel(&render_uploaded_material_with_pipeline(
+            &ctx,
+            &material,
+            &material.pipeline_4x,
+            4,
+            &opts,
+        ));
+        assert_ne!(px_1x, [0, 0, 0, 0], "1x render must be lit: {px_1x:?}");
+        assert!(
+            uploaded_max_channel_diff(px_1x, px_4x) <= 2,
+            "1x and 4x pipelines must agree: 1x {px_1x:?} 4x {px_4x:?}"
+        );
+    }
+
     #[test]
     fn cleanup_removes_despawned_entity_resources() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let Some((device, _queue)) = shared_gpu_test_device() else {
+            eprintln!("skipping cleanup test: no GPU adapter/device available");
+            return;
+        };
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -4822,15 +10739,10 @@ mod visual_tests {
 
     #[test]
     fn cleanup_preserves_active_resources() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let Some((device, _queue)) = shared_gpu_test_device() else {
+            eprintln!("skipping cleanup test: no GPU adapter/device available");
+            return;
+        };
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -4892,15 +10804,10 @@ mod visual_tests {
 
     #[test]
     fn cleanup_mass_despawn_removes_all() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let Some((device, _queue)) = shared_gpu_test_device() else {
+            eprintln!("skipping cleanup test: no GPU adapter/device available");
+            return;
+        };
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -4982,15 +10889,10 @@ mod visual_tests {
 
     #[test]
     fn cleanup_no_stale_entries_is_noop() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let Some((device, _queue)) = shared_gpu_test_device() else {
+            eprintln!("skipping cleanup test: no GPU adapter/device available");
+            return;
+        };
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -5043,15 +10945,10 @@ mod visual_tests {
 
     #[test]
     fn cleanup_preserves_preview_sentinel_when_no_entities_are_alive() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .unwrap();
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let Some((device, _queue)) = shared_gpu_test_device() else {
+            eprintln!("skipping cleanup test: no GPU adapter/device available");
+            return;
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -5108,6 +11005,272 @@ mod visual_tests {
                 .unwrap()
                 .model_buffers
                 .contains_key(&(500, 0))
+        );
+    }
+
+    // ---- RE-005 Phase 3: imported-payload GPU tests (Agent F) ----
+
+    fn p3vis_write_textured_gltf(
+        dir: &std::path::Path,
+        tex_rgba: [u8; 4],
+        mask_material: bool,
+    ) -> std::path::PathBuf {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("data.bin"), &bin).unwrap();
+        let image: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(2, 2, image::Rgba(tex_rgba));
+        image.save(dir.join("tex.png")).unwrap();
+        let alpha = if mask_material {
+            "\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,"
+        } else {
+            ""
+        };
+        let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Node","mesh":0}],"meshes":[{"name":"Mesh","primitives":[{"attributes":{"POSITION":0},"material":0}]}],"materials":[{"name":"MatA",__ALPHA__"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"baseColorTexture":{"index":0}}}],"textures":[{"source":0}],"images":[{"uri":"tex.png"}],"buffers":[{"uri":"data.bin","byteLength":__BINLEN__}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}],"accessors":[{"bufferView":0,"byteOffset":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]}"#
+            .replace("__BINLEN__", &bin.len().to_string())
+            .replace("__ALPHA__", alpha);
+        let path = dir.join("textured.gltf");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    fn p3vis_import(
+        temp: &std::path::Path,
+        path: &std::path::Path,
+    ) -> (
+        crate::asset_importer::ImportPipeline,
+        crate::asset_database::AssetId,
+    ) {
+        use crate::asset_database::AssetRegistry;
+        let mut config = crate::asset_storage::AssetStorageConfig::default();
+        config.project_root = temp.to_path_buf();
+        config.imported_dir = temp.join("Imported");
+        config.cache_dir = temp.join("Cache");
+        let storage = crate::asset_storage::AssetStorage::new(config).unwrap();
+        let mut pipeline =
+            crate::asset_importer::ImportPipeline::new(AssetRegistry::new(), storage);
+        pipeline.register_importer(Box::new(crate::gltf_importer::GltfImporter));
+        let import = pipeline.import_file(path).expect("fixture must import");
+        assert!(
+            import.errors.is_empty(),
+            "fixture import must be error-free: {:?}",
+            import.errors
+        );
+        (pipeline, import.asset_id)
+    }
+
+    #[test]
+    fn resolver_imported_material_renders() {
+        // Matrix #20: payloads produced by the real ImportPipeline
+        // (MeshData/MaterialData/TextureData) go through the Phase-2
+        // production constructors and render red-dominant.
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping resolver_imported_material_renders: no adapter");
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = p3vis_write_textured_gltf(temp.path(), [255, 0, 0, 255], false);
+        let (pipeline, root) = p3vis_import(temp.path(), &path);
+        let registry = &pipeline.asset_registry;
+        use crate::asset_database::derive_sub_asset_id;
+        let mesh_id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let tex_id = derive_sub_asset_id(root, "texture", 0, None);
+        let mesh_data = registry
+            .get_data::<MeshData>(mesh_id)
+            .expect("imported mesh payload")
+            .clone();
+        let mat_data = registry
+            .get_data::<MaterialData>(mat_id)
+            .expect("imported material payload")
+            .clone();
+        let tex_data = registry
+            .get_data::<TextureData>(tex_id)
+            .expect("imported texture payload")
+            .clone();
+        let base_ref = mat_data
+            .base_color_texture
+            .as_ref()
+            .expect("imported base texture ref");
+        assert_eq!(base_ref.texture_id, tex_id);
+        assert_eq!(base_ref.tex_coord, 0);
+        assert!(matches!(mat_data.alpha_mode, AlphaMode::Opaque));
+
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_revision = registry.get(tex_id).expect("texture meta").revision;
+        uploaded_insert_texture(&mut ctx, tex_id, &tex_data, tex_revision);
+        let material = uploaded_make_material(&ctx, &mat_data);
+        assert_eq!(material.texture_asset_ids[0], Some(tex_id));
+
+        let (mesh_asset, gpu_bytes) =
+            create_mesh_asset(&ctx.device, &ctx.model_layout, mesh_id, &mesh_data);
+        assert_eq!(mesh_asset.vertex_count, 3);
+        assert_eq!(mesh_asset.index_count, 3);
+        assert!(gpu_bytes > 0);
+        assert!(mesh_asset.bounds.is_valid());
+
+        let px = center_pixel(&render_uploaded_material(
+            &ctx,
+            &material,
+            &UploadedRenderOpts::default(),
+        ));
+        assert!(
+            px[0] > 50 && px[0] > px[1] + 40 && px[0] > px[2] + 40,
+            "imported red base texture must render red-dominant at center: {px:?}"
+        );
+        // The imported mesh asset stays drawable-sized after the render.
+        assert_eq!(mesh_asset.index_count, 3);
+    }
+
+    #[test]
+    fn resolver_imported_alpha_mask_shadow() {
+        // Matrix #21: an imported Mask material rendered through the
+        // production bind group in the vs_shadow_uv harness: opaque
+        // texels cast, transparent texels discard, and the same
+        // transparent texture under an Opaque mode still casts (the
+        // discard is the Mask mode, not the texture alone).
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping resolver_imported_alpha_mask_shadow: no adapter");
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = p3vis_write_textured_gltf(temp.path(), [255, 255, 255, 255], true);
+        let (pipeline, root) = p3vis_import(temp.path(), &path);
+        let registry = &pipeline.asset_registry;
+        use crate::asset_database::derive_sub_asset_id;
+        let mat_id = derive_sub_asset_id(root, "material", 0, None);
+        let tex_id = derive_sub_asset_id(root, "texture", 0, None);
+        let mat_data = registry
+            .get_data::<MaterialData>(mat_id)
+            .expect("imported material payload")
+            .clone();
+        let tex_data = registry
+            .get_data::<TextureData>(tex_id)
+            .expect("imported texture payload")
+            .clone();
+        assert!(
+            matches!(mat_data.alpha_mode, AlphaMode::Mask),
+            "fixture material must import as Mask, got {:?}",
+            mat_data.alpha_mode
+        );
+
+        // Transparent variant of the imported texture payload.
+        let mut transparent_tex = tex_data.clone();
+        for byte in transparent_tex.data.iter_mut().skip(3).step_by(4) {
+            *byte = 0;
+        }
+        let transparent_tex_id = crate::asset_database::AssetId::from_u64(987_001);
+
+        let mut transparent_mat = mat_data.clone();
+        transparent_mat
+            .base_color_texture
+            .as_mut()
+            .expect("base texture ref")
+            .texture_id = transparent_tex_id;
+        let mut opaque_mode_mat = transparent_mat.clone();
+        opaque_mode_mat.alpha_mode = AlphaMode::Opaque;
+
+        let mut ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let tex_revision = registry.get(tex_id).expect("texture meta").revision;
+        uploaded_insert_texture(&mut ctx, tex_id, &tex_data, tex_revision);
+        uploaded_insert_texture(&mut ctx, transparent_tex_id, &transparent_tex, 1);
+
+        let mask_opaque = uploaded_make_material(&ctx, &mat_data);
+        let mask_transparent = uploaded_make_material(&ctx, &transparent_mat);
+        let opaque_mode_transparent = uploaded_make_material(&ctx, &opaque_mode_mat);
+
+        assert_eq!(
+            shadow_pixel(&render_uploaded_shadow_alpha(&ctx, &mask_opaque), 8, 8),
+            255,
+            "Mask material with opaque imported texel must cast"
+        );
+        assert_eq!(
+            shadow_pixel(&render_uploaded_shadow_alpha(&ctx, &mask_transparent), 8, 8),
+            0,
+            "Mask material with transparent texel must discard in the shadow pass"
+        );
+        assert_eq!(
+            shadow_pixel(
+                &render_uploaded_shadow_alpha(&ctx, &opaque_mode_transparent),
+                8,
+                8
+            ),
+            255,
+            "Opaque mode must not discard even with a transparent texture"
+        );
+    }
+
+    #[test]
+    fn builtin_tables_cover_pbr_validation_refs() {
+        // Matrix #22 (pure): every mesh/material ref in the PBR
+        // validation scene classifies as Builtin and its name is a
+        // member of the corresponding builtin table.
+        let scene = crate::scene::Scene::pbr_validation_scene();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let mut mesh_names: Vec<String> = Vec::new();
+        let mut material_names: Vec<String> = Vec::new();
+        for entity in &scene.entities {
+            if let Some(mf) = &entity.components.mesh_filter {
+                mesh_names.push(mf.mesh_path.clone());
+            }
+            if let Some(mr) = &entity.components.mesh_renderer
+                && !mr.material_path.is_empty()
+            {
+                material_names.push(mr.material_path.clone());
+            }
+        }
+        assert_eq!(mesh_names.len(), 9, "validation scene has nine spheres");
+        assert_eq!(
+            material_names.len(),
+            9,
+            "validation scene has nine materials"
+        );
+
+        let mut seen_meshes: Vec<String> = Vec::new();
+        for mesh_ref in &mesh_names {
+            match resolve_ref(&registry, mesh_ref, false) {
+                RefResolution::Builtin(name) => {
+                    assert!(
+                        BUILTIN_MESH_NAMES.contains(&name.as_str()),
+                        "mesh ref {mesh_ref} name {name} must be in BUILTIN_MESH_NAMES"
+                    );
+                    assert_eq!(mesh_ref, &format!("builtin/{name}"));
+                    seen_meshes.push(name);
+                }
+                other => panic!("mesh ref {mesh_ref} must classify Builtin, got {other:?}"),
+            }
+        }
+        let mut seen_materials: Vec<String> = Vec::new();
+        for mat_ref in &material_names {
+            match resolve_ref(&registry, mat_ref, true) {
+                RefResolution::Builtin(name) => {
+                    assert!(
+                        BUILTIN_MATERIAL_NAMES.contains(&name.as_str()),
+                        "material ref {mat_ref} name {name} must be in BUILTIN_MATERIAL_NAMES"
+                    );
+                    assert_eq!(mat_ref, &format!("builtin/{name}"));
+                    seen_materials.push(name);
+                }
+                other => panic!("material ref {mat_ref} must classify Builtin, got {other:?}"),
+            }
+        }
+        seen_meshes.sort();
+        seen_meshes.dedup();
+        assert_eq!(seen_meshes, ["sphere"]);
+        seen_materials.sort();
+        seen_materials.dedup();
+        let mut table_pbr: Vec<String> = BUILTIN_MATERIAL_NAMES[4..]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        table_pbr.sort();
+        assert_eq!(
+            seen_materials, table_pbr,
+            "the nine validation materials must be exactly the table's PBR slice"
         );
     }
 }
@@ -5170,6 +11333,66 @@ fn select_shadow_pipe(alpha_mode: AlphaMode, double_sided: bool) -> ShadowPipeKi
         (_, true) => ShadowPipeKind::PlainNoCull,
         (_, false) => ShadowPipeKind::PlainBack,
     }
+}
+
+/// Which main-pass pipeline a material draws with. Wireframe wins
+/// (its variants are already no-cull), then double-sided materials
+/// take the no-cull variants so their back faces reach the shader's
+/// normal flip; everything else takes the normal Back-cull variants.
+/// `msaa4` selects the 4x sample-count variants. Pure so the
+/// msaa×wireframe×sidedness matrix is unit-testable.
+pub(crate) fn select_main_pipe<'a>(
+    pipes: &'a MaterialPipelines,
+    msaa4: bool,
+    wireframe: bool,
+    double_sided: bool,
+) -> &'a wgpu::RenderPipeline {
+    if wireframe {
+        if msaa4 {
+            &pipes.wireframe_pipeline_4x
+        } else {
+            &pipes.wireframe_pipeline_1x
+        }
+    } else if double_sided {
+        if msaa4 {
+            &pipes.pipeline_no_cull_4x
+        } else {
+            &pipes.pipeline_no_cull_1x
+        }
+    } else if msaa4 {
+        &pipes.pipeline_4x
+    } else {
+        &pipes.pipeline_1x
+    }
+}
+
+/// Choose the surface present mode for a VSync request from the modes
+/// the surface/adapter actually advertise. VSync ON prefers `Fifo`
+/// (classic vsync queue). VSync OFF prefers `Immediate` (presents as
+/// soon as a frame is ready — truly uncapped submit/display rate),
+/// then `Mailbox` (latest-frame-wins at vsync pace: uncaps *submission*
+/// and lowers latency, but display updates still occur at refresh),
+/// then `FifoRelaxed`, then `Fifo`. Any other advertised mode is used
+/// before the hard-coded `Fifo` fallback, so an unsupported request
+/// degrades visibly in logs instead of silently pretending to apply.
+/// Pure so the selection matrix is unit-testable without a surface.
+pub(crate) fn select_present_mode(
+    available: &[wgpu::PresentMode],
+    vsync_enabled: bool,
+) -> wgpu::PresentMode {
+    use wgpu::PresentMode::*;
+    if vsync_enabled {
+        if available.contains(&Fifo) {
+            return Fifo;
+        }
+    } else {
+        for preferred in [Immediate, Mailbox, FifoRelaxed, Fifo] {
+            if available.contains(&preferred) {
+                return preferred;
+            }
+        }
+    }
+    available.first().copied().unwrap_or(Fifo)
 }
 
 /// First slot whose state is `Free`, if any. Pure helper so the ring
@@ -5241,12 +11464,61 @@ impl GpuTimestampSlot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TextureFailureDiagnosticKey(String);
+
+#[derive(Default)]
+struct TextureFailureDiagnostics {
+    entries: HashSet<TextureFailureDiagnosticKey>,
+    order: VecDeque<TextureFailureDiagnosticKey>,
+}
+
+impl TextureFailureDiagnostics {
+    const MAX_ENTRIES: usize = 1024;
+
+    fn record(&mut self, key: TextureFailureDiagnosticKey) -> bool {
+        if self.entries.contains(&key) {
+            return false;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &TextureFailureDiagnosticKey) -> bool {
+        self.entries.contains(key)
+    }
+}
+
+#[cfg(test)]
+impl TextureFailureDiagnosticKey {
+    fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+}
+
 #[derive(Resource)]
 pub struct Renderer {
     pub surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
+    /// Present modes advertised by the surface at creation, kept so the
+    /// VSync setting can be re-applied at runtime without re-querying caps.
+    present_modes: Vec<wgpu::PresentMode>,
+    /// Last VSync state requested through [`Renderer::set_vsync`].
+    vsync_enabled: bool,
     pub window_size: winit::dpi::PhysicalSize<u32>,
     pub render_scale_percent: u32,
     pub post_processing: bool,
@@ -5279,6 +11551,12 @@ pub struct Renderer {
     pub fallback_normal_view: wgpu::TextureView,
     pub fallback_black_view: wgpu::TextureView,
     pub material_layout: wgpu::BindGroupLayout,
+    pub(crate) material_pipelines: MaterialPipelines,
+    /// Materials whose bind group could not be rebuilt yet because
+    /// their `Arc<MaterialAsset>` was shared at rebuild time.
+    /// Retried by `process_gpu_cleanup`.
+    pub(crate) pending_material_rebinds: HashSet<Handle<MaterialAsset>>,
+    texture_failure_diagnostics: TextureFailureDiagnostics,
     pub model_layout: wgpu::BindGroupLayout,
     pub camera_buffer: wgpu::Buffer,
     pub camera_bind_group: wgpu::BindGroup,
@@ -5382,9 +11660,12 @@ pub struct Renderer {
     /// Last transform written to each model buffer. Static entities skip the
     /// matrix inverse and uniform upload while their transform is unchanged.
     model_transforms: HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)>,
-    /// Scratch buffer for `sync_world_renderables`; keeps the per-viewport-frame
-    /// entity scan allocation-free.
-    sync_scratch: Vec<(Entity, Option<Renderable>)>,
+    /// Per-entity resolution cache for `sync_world_renderables`
+    /// (RE-005 Phase 3): remembers each entity's ref strings and the
+    /// AssetIds/handles they resolved to, so stable entities skip
+    /// registry lookups and uploads entirely while unresolved
+    /// (fallback) entities are retried every sync.
+    resolution_cache: RenderableResolutionCache,
     /// Living `(mesh, entity)` keys seen by the last cleanup. A full GPU cleanup
     /// scan is only needed when this set changes; pending uploads are retried
     /// independently every frame.
@@ -5498,6 +11779,979 @@ where
     true
 }
 
+// ---------------------------------------------------------------------------
+// RE-005 Phase 3: runtime asset resolver + ECS synchronization.
+//
+// `sync_renderables_with` below is the single production sync path:
+// `Renderer::sync_world_renderables` delegates to it with `Renderer`
+// as the uploader, and tests drive it with a fake uploader (the same
+// free-function extraction precedent as `reconcile_pending_model_uploads`
+// above). Resolution is pure and scan-based over `AssetRegistry` — the
+// registry's single-slot `by_name`/`by_source_path` indexes overwrite
+// on collision and the `by_source_path` winner after a restart is an
+// arbitrary sub-asset, so neither is ever consulted here.
+// ---------------------------------------------------------------------------
+
+/// Outcome of resolving one scene ref string against the registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RefResolution {
+    /// Asset exists with a payload; carries the id and the registry
+    /// revision the GPU upload must match.
+    Resolved {
+        id: crate::asset_database::AssetId,
+        revision: u64,
+    },
+    /// `builtin/<name>` ref, valid for the requested slot kind. The
+    /// uploader maps the name to a registered builtin handle.
+    Builtin(String),
+    /// Metadata exists but no payload yet (imported, not restored).
+    Pending,
+    /// No matching asset in the registry.
+    Missing,
+    /// Malformed ref, empty ref, wrong-kind canonical ref, wrong
+    /// asset type behind a derived id, or unknown/mis-slotted builtin.
+    Invalid,
+    /// Bare name matched more than one asset of the expected type.
+    Ambiguous {
+        candidates: Vec<crate::asset_database::AssetId>,
+    },
+    /// Ref form the runtime resolver does not support (`.obj`).
+    Unsupported,
+}
+
+/// Shared terminal check for a derived/identified asset id: metadata
+/// must exist, match the expected type, and carry a payload of type
+/// `T` (payload absence is `Pending`, absence of metadata `Missing`).
+fn check_resolved<T: crate::assets::AssetData>(
+    registry: &crate::asset_database::AssetRegistry,
+    id: crate::asset_database::AssetId,
+    expected: crate::asset_database::AssetType,
+) -> RefResolution {
+    let Some(meta) = registry.get(id) else {
+        return RefResolution::Missing;
+    };
+    if meta.asset_type != expected {
+        return RefResolution::Invalid;
+    }
+    let revision = meta.revision;
+    if registry.get_data::<T>(id).is_none() {
+        return RefResolution::Pending;
+    }
+    RefResolution::Resolved { id, revision }
+}
+
+/// Resolve one `MeshFilter`/`MeshRenderer` ref string to a registry
+/// asset. Pure: no GPU, no filesystem (except the last-resort
+/// canonicalize tier in root finding), no panics on malformed input.
+///
+/// Kind rules: `want_material` selects the expected asset type.
+/// Builtin names are validated against the slot's table here, so
+/// `builtin/cube` in a material slot, `builtin/pbr_alpha_mask` in a
+/// mesh slot, and any unknown builtin are all `Invalid`.
+#[cfg(test)]
+pub(crate) fn resolve_ref(
+    registry: &crate::asset_database::AssetRegistry,
+    raw: &str,
+    want_material: bool,
+) -> RefResolution {
+    resolve_ref_at(registry, raw, want_material, None)
+}
+
+/// Root-aware variant of [`resolve_ref`]. When `project_root` is
+/// supplied, tier-3 filesystem canonicalization resolves relative
+/// paths against that explicit root instead of process CWD.
+pub(crate) fn resolve_ref_at(
+    registry: &crate::asset_database::AssetRegistry,
+    raw: &str,
+    want_material: bool,
+    project_root: Option<&std::path::Path>,
+) -> RefResolution {
+    use crate::asset_database::{
+        AssetRefKind, AssetType, ParsedAssetRef, RootMatch, derive_sub_asset_id,
+        match_model_roots_at, normalize_source_path, parse_asset_ref,
+    };
+    type Id = crate::asset_database::AssetId;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return RefResolution::Invalid;
+    }
+    let expected = if want_material {
+        AssetType::Material
+    } else {
+        AssetType::Mesh
+    };
+    let sorted = |mut ids: Vec<Id>| -> Vec<Id> {
+        ids.sort_by_key(|id| id.0.as_u128());
+        ids.dedup();
+        ids
+    };
+
+    match parse_asset_ref(raw) {
+        ParsedAssetRef::Empty => RefResolution::Invalid,
+        ParsedAssetRef::Builtin(name) => {
+            let valid = if want_material {
+                BUILTIN_MATERIAL_NAMES.contains(&name.as_str())
+            } else {
+                BUILTIN_MESH_NAMES.contains(&name.as_str())
+            };
+            if valid {
+                RefResolution::Builtin(name)
+            } else {
+                RefResolution::Invalid
+            }
+        }
+        ParsedAssetRef::Canonical(c) => {
+            let root =
+                match match_model_roots_at(project_root, registry, std::path::Path::new(&c.source))
+                {
+                    RootMatch::Unique(root) => root,
+                    RootMatch::None => return RefResolution::Missing,
+                    RootMatch::Ambiguous(candidates) => {
+                        return RefResolution::Ambiguous { candidates };
+                    }
+                };
+            match (want_material, c.kind) {
+                (false, AssetRefKind::Mesh { mesh, primitive }) => {
+                    let id = derive_sub_asset_id(root, "mesh", mesh, Some(primitive));
+                    check_resolved::<MeshData>(registry, id, expected)
+                }
+                (true, AssetRefKind::Material { material }) => {
+                    let id = derive_sub_asset_id(root, "material", material, None);
+                    check_resolved::<MaterialData>(registry, id, expected)
+                }
+                _ => RefResolution::Invalid,
+            }
+        }
+        ParsedAssetRef::LegacyMeshPath { source, mesh_index } => {
+            if source.to_ascii_lowercase().ends_with(".obj") {
+                return RefResolution::Unsupported;
+            }
+            let root =
+                match match_model_roots_at(project_root, registry, std::path::Path::new(&source)) {
+                    RootMatch::Unique(root) => root,
+                    RootMatch::None => return RefResolution::Missing,
+                    RootMatch::Ambiguous(candidates) => {
+                        return RefResolution::Ambiguous { candidates };
+                    }
+                };
+            if want_material {
+                // Legacy `:mat_default` refs arrive here with the
+                // suffix already stripped by the parser. The default
+                // material's index depends on the authored material
+                // count, so it cannot be derived; scan the root's
+                // materials (by source or root dependency) for the
+                // synthesized `default_material` payload instead.
+                let source_norm = normalize_source_path(&source);
+                let root_deps = registry.get_dependencies(root);
+                let mut candidates: Vec<Id> = registry
+                    .get_by_type(AssetType::Material)
+                    .into_iter()
+                    .filter(|id| {
+                        let Some(meta) = registry.get(*id) else {
+                            return false;
+                        };
+                        let by_source = normalize_source_path(&meta.source_path.to_string_lossy())
+                            == source_norm;
+                        if !by_source && !root_deps.contains(id) {
+                            return false;
+                        }
+                        meta.name == "default_material"
+                            || registry
+                                .get_data::<MaterialData>(*id)
+                                .is_some_and(|d| d.name == "default_material")
+                    })
+                    .collect();
+                let candidates = sorted(std::mem::take(&mut candidates));
+                match candidates.len() {
+                    0 => RefResolution::Missing,
+                    1 => check_resolved::<MaterialData>(registry, candidates[0], expected),
+                    _ => RefResolution::Ambiguous { candidates },
+                }
+            } else {
+                match mesh_index {
+                    // Legacy `<path>:mesh_<n>` predates per-primitive
+                    // segmentation: probe primitives of mesh `n` in
+                    // order (bounded) and take the first registered.
+                    Some(n) => {
+                        for p in 0..64u32 {
+                            let id = derive_sub_asset_id(root, "mesh", n, Some(p));
+                            if registry.contains(id) {
+                                return check_resolved::<MeshData>(registry, id, expected);
+                            }
+                        }
+                        RefResolution::Missing
+                    }
+                    None => {
+                        let id = derive_sub_asset_id(root, "mesh", 0, Some(0));
+                        check_resolved::<MeshData>(registry, id, expected)
+                    }
+                }
+            }
+        }
+        ParsedAssetRef::LegacyBareName(name) => {
+            let candidates = sorted(
+                registry
+                    .get_by_type(expected)
+                    .into_iter()
+                    .filter(|id| registry.get(*id).is_some_and(|meta| meta.name == name))
+                    .collect(),
+            );
+            match candidates.len() {
+                0 => RefResolution::Missing,
+                1 => {
+                    if want_material {
+                        check_resolved::<MaterialData>(registry, candidates[0], expected)
+                    } else {
+                        check_resolved::<MeshData>(registry, candidates[0], expected)
+                    }
+                }
+                _ => RefResolution::Ambiguous { candidates },
+            }
+        }
+    }
+}
+
+fn resolve_ref_cached(
+    cache: &mut RenderableResolutionCache,
+    registry: &crate::asset_database::AssetRegistry,
+    raw: &str,
+    want_material: bool,
+    project_root: Option<&std::path::Path>,
+) -> RefResolution {
+    let epoch = registry.resolution_epoch();
+    if let Some(outcome) = cache.negative.get(project_root, raw, want_material, epoch) {
+        return outcome;
+    }
+    let outcome = resolve_ref_at(registry, raw, want_material, project_root);
+    cache
+        .negative
+        .insert(project_root, raw, want_material, epoch, outcome.clone());
+    outcome
+}
+
+/// GPU upload surface the resolver needs. Implemented by `Renderer`
+/// (delegating to the production `upload_*` APIs) and by test fakes.
+/// Handle getters let the resolver reuse an already-uploaded asset
+/// without a redundant `upload_*` call (which would still be a
+/// registry cache hit, but a wasted round-trip through the trait).
+pub(crate) trait RenderableUploader {
+    fn upload_mesh(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        data: &MeshData,
+    ) -> Handle<MeshAsset>;
+    fn upload_material(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        data: &MaterialData,
+    ) -> Handle<MaterialAsset>;
+    fn upload_texture(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        data: &TextureData,
+    ) -> Result<Handle<TextureAsset>, String>;
+    fn mark_texture_failed(
+        &mut self,
+        _id: crate::asset_database::AssetId,
+        _revision: u64,
+        _error: &str,
+    ) {
+    }
+    fn mesh_handle(&self, id: crate::asset_database::AssetId) -> Option<Handle<MeshAsset>>;
+    fn material_handle(&self, id: crate::asset_database::AssetId) -> Option<Handle<MaterialAsset>>;
+    fn builtin_mesh(&self, name: &str) -> Option<Handle<MeshAsset>>;
+    fn builtin_material(&self, name: &str) -> Option<Handle<MaterialAsset>>;
+    fn fallback_mesh(&self) -> Handle<MeshAsset>;
+    fn fallback_material(&self) -> Handle<MaterialAsset>;
+    fn is_up_to_date(&self, id: crate::asset_database::AssetId, revision: u64) -> bool;
+    fn is_settled(&self, id: crate::asset_database::AssetId, revision: u64) -> bool {
+        self.is_up_to_date(id, revision)
+    }
+    /// Record the whole raw ref string as a manager alias key for the
+    /// handle (mirrors the legacy path-key aliasing so external
+    /// `get_by_key` lookups keep working).
+    fn register_mesh_alias(&mut self, key: &str, handle: Handle<MeshAsset>);
+    fn register_material_alias(&mut self, key: &str, handle: Handle<MaterialAsset>);
+}
+
+/// Cumulative resolver counters (cheap to read; no allocations).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolutionCacheStats {
+    /// Entities examined across all syncs.
+    pub scanned: u64,
+    /// Entities skipped via the stable fast path.
+    pub stable_hits: u64,
+    /// `Renderable` writes with both slots resolved.
+    pub resolved_writes: u64,
+    /// `Renderable` writes with at least one fallback slot.
+    pub fallback_writes: u64,
+}
+
+/// Per-entity remembered resolution. An entry is only ever a fast-path
+/// hit when both refs are unchanged, both slots resolved, and both
+/// GPU assets are still up to date; unresolved entries stay in the
+/// map so the next sync retries (there is no sticky fallback).
+#[derive(Clone)]
+pub(crate) struct ResolutionCacheEntry {
+    pub mesh_ref: String,
+    pub material_ref: String,
+    pub mesh_id: Option<crate::asset_database::AssetId>,
+    pub mat_id: Option<crate::asset_database::AssetId>,
+    pub mesh_rev: u64,
+    pub mat_rev: u64,
+    pub mesh_handle: Option<Handle<MeshAsset>>,
+    pub mat_handle: Option<Handle<MaterialAsset>>,
+    pub resolved_mesh: bool,
+    pub resolved_mat: bool,
+    /// Exact resolution recorded for the mesh slot by the last slow
+    /// path (pending payloads as `Pending`, builtin misses as
+    /// `Missing`). Initialized to `Missing` on entry creation.
+    pub mesh_resolution: RefResolution,
+    /// Exact resolution recorded for the material slot by the last
+    /// slow path (empty-ref fallthrough to the mesh payload's own
+    /// material records `Resolved` for that material). Initialized
+    /// to `Missing` on entry creation.
+    pub mat_resolution: RefResolution,
+    /// Last diagnostic emitted for this entity; re-logged only when
+    /// it changes (unresolved entities retry every sync).
+    pub diagnostic: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NegativeResolutionKey {
+    project_root: Option<String>,
+    reference: String,
+    want_material: bool,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct NegativeResolutionCache {
+    entries: HashMap<NegativeResolutionKey, RefResolution>,
+    order: VecDeque<NegativeResolutionKey>,
+}
+
+impl NegativeResolutionCache {
+    const MAX_ENTRIES: usize = 1024;
+
+    fn root_key(project_root: Option<&std::path::Path>) -> Option<String> {
+        project_root.map(|root| root.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn get(
+        &self,
+        project_root: Option<&std::path::Path>,
+        reference: &str,
+        want_material: bool,
+        epoch: u64,
+    ) -> Option<RefResolution> {
+        let key = NegativeResolutionKey {
+            project_root: Self::root_key(project_root),
+            reference: crate::asset_database::normalize_source_path(reference),
+            want_material,
+            epoch,
+        };
+        self.entries.get(&key).cloned()
+    }
+
+    fn insert(
+        &mut self,
+        project_root: Option<&std::path::Path>,
+        reference: &str,
+        want_material: bool,
+        epoch: u64,
+        outcome: RefResolution,
+    ) {
+        if !matches!(
+            outcome,
+            RefResolution::Missing | RefResolution::Ambiguous { .. } | RefResolution::Unsupported
+        ) {
+            return;
+        }
+        let key = NegativeResolutionKey {
+            project_root: Self::root_key(project_root),
+            reference: crate::asset_database::normalize_source_path(reference),
+            want_material,
+            epoch,
+        };
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, outcome);
+        while self.order.len() > Self::MAX_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl Default for ResolutionCacheEntry {
+    fn default() -> Self {
+        Self {
+            mesh_ref: String::new(),
+            material_ref: String::new(),
+            mesh_id: None,
+            mat_id: None,
+            mesh_rev: 0,
+            mat_rev: 0,
+            mesh_handle: None,
+            mat_handle: None,
+            resolved_mesh: false,
+            resolved_mat: false,
+            mesh_resolution: RefResolution::Missing,
+            mat_resolution: RefResolution::Missing,
+            diagnostic: String::new(),
+        }
+    }
+}
+
+/// Per-entity resolution cache owned by `Renderer`. Also carries the
+/// entity-scan scratch vector so per-frame syncs do not allocate.
+#[derive(Default)]
+pub(crate) struct RenderableResolutionCache {
+    entries: HashMap<Entity, ResolutionCacheEntry>,
+    negative: NegativeResolutionCache,
+    scanned: u64,
+    stable_hits: u64,
+    resolved_writes: u64,
+    fallback_writes: u64,
+    scratch: Vec<(Entity, String, String, Option<Renderable>)>,
+}
+
+impl RenderableResolutionCache {
+    pub(crate) fn negative_len(&self) -> usize {
+        self.negative.len()
+    }
+
+    pub(crate) fn clear_negative(&mut self) {
+        self.negative.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn entry(&self, entity: Entity) -> Option<&ResolutionCacheEntry> {
+        self.entries.get(&entity)
+    }
+
+    pub(crate) fn stats(&self) -> ResolutionCacheStats {
+        ResolutionCacheStats {
+            scanned: self.scanned,
+            stable_hits: self.stable_hits,
+            resolved_writes: self.resolved_writes,
+            fallback_writes: self.fallback_writes,
+        }
+    }
+
+    /// Drop entries whose entity no longer exists (despawned or the
+    /// entity lost its `MeshFilter`/`MeshRenderer` pair).
+    pub(crate) fn retain_alive(&mut self, entities: &[Entity]) {
+        let alive: HashSet<Entity> = entities.iter().copied().collect();
+        self.entries.retain(|entity, _| alive.contains(entity));
+    }
+}
+
+/// Upload every effective (`tex_coord == 0`) texture of `material`
+/// that has a registry payload and is not already up to date, in
+/// slot order, deduplicated within the material. Missing payloads
+/// and upload errors leave the slot on its fallback view and never
+/// abort the material upload; a later `upload_texture` rebuilds the
+/// dependent bind group through the Phase-2 rebind path.
+fn upload_material_textures_first<U: RenderableUploader>(
+    registry: &crate::asset_database::AssetRegistry,
+    uploader: &mut U,
+    material: &MaterialData,
+) {
+    use crate::asset_database::AssetId;
+    let slots = [
+        &material.base_color_texture,
+        &material.metallic_roughness_texture,
+        &material.normal_texture,
+        &material.occlusion_texture,
+        &material.emissive_texture,
+    ];
+    let mut seen: HashSet<AssetId> = HashSet::new();
+    for slot in slots {
+        let Some(tex_ref) = effective_texture_ref(slot) else {
+            continue;
+        };
+        let tex_id = tex_ref.texture_id;
+        if !seen.insert(tex_id) {
+            continue;
+        }
+        let Some(texture_data) = registry.get_data::<TextureData>(tex_id) else {
+            continue;
+        };
+        let revision = registry.get(tex_id).map_or(0, |m| m.revision);
+        if uploader.is_settled(tex_id, revision) {
+            continue;
+        }
+        if let Err(error) = uploader.upload_texture(tex_id, revision, texture_data) {
+            uploader.mark_texture_failed(tex_id, revision, &error);
+        }
+    }
+}
+
+/// True when every effective texture of registry material `mat_id`
+/// that has a payload is already uploaded at its current revision.
+/// Part of the fast-path gate so a texture arriving after its
+/// material falls out of the fast path and gets uploaded (and the
+/// material bind group rebuilt) on the next sync.
+fn material_textures_up_to_date<U: RenderableUploader>(
+    registry: &crate::asset_database::AssetRegistry,
+    uploader: &U,
+    mat_id: crate::asset_database::AssetId,
+) -> bool {
+    let Some(material) = registry.get_data::<MaterialData>(mat_id) else {
+        return false;
+    };
+    let slots = [
+        &material.base_color_texture,
+        &material.metallic_roughness_texture,
+        &material.normal_texture,
+        &material.occlusion_texture,
+        &material.emissive_texture,
+    ];
+    slots
+        .iter()
+        .filter_map(|slot| effective_texture_ref(slot))
+        .all(|tex_ref| {
+            if registry
+                .get_data::<TextureData>(tex_ref.texture_id)
+                .is_none()
+            {
+                return true; // no payload yet: fallback slot, nothing to upload
+            }
+            let revision = registry.get(tex_ref.texture_id).map_or(0, |m| m.revision);
+            uploader.is_settled(tex_ref.texture_id, revision)
+        })
+}
+
+/// Synchronize every `MeshFilter`+`MeshRenderer` entity with a
+/// GPU-ready `Renderable`, resolving refs through `registry` and
+/// uploading on demand (textures → material → mesh). Returns the
+/// number of entities whose `Renderable` was inserted or changed.
+/// Unresolved entities get fallback handles and are retried on the
+/// next call; fully-resolved stable entities are skipped without
+/// any registry or upload work.
+#[cfg(test)]
+pub(crate) fn sync_renderables_with<U: RenderableUploader>(
+    world: &mut World,
+    registry: &crate::asset_database::AssetRegistry,
+    cache: &mut RenderableResolutionCache,
+    uploader: &mut U,
+) -> usize {
+    sync_renderables_with_at(world, registry, None, cache, uploader)
+}
+
+/// Root-aware production sync: relative refs canonicalize (tier 3)
+/// against the explicit selected project root instead of process CWD.
+pub(crate) fn sync_renderables_with_at<U: RenderableUploader>(
+    world: &mut World,
+    registry: &crate::asset_database::AssetRegistry,
+    project_root: Option<&std::path::Path>,
+    cache: &mut RenderableResolutionCache,
+    uploader: &mut U,
+) -> usize {
+    use crate::asset_database::AssetId;
+    use crate::core::components::{MeshFilter, MeshRenderer};
+
+    let mut to_sync = std::mem::take(&mut cache.scratch);
+    to_sync.clear();
+    for (entity, mesh_filter, mesh_renderer, renderable) in world
+        .query::<(Entity, &MeshFilter, &MeshRenderer, Option<&Renderable>)>()
+        .iter(world)
+    {
+        to_sync.push((
+            entity,
+            mesh_filter.mesh_path.clone(),
+            mesh_renderer.material_path.clone(),
+            renderable.copied(),
+        ));
+    }
+    let alive: Vec<Entity> = to_sync.iter().map(|(entity, _, _, _)| *entity).collect();
+    cache.retain_alive(&alive);
+
+    let mut inserted = 0usize;
+    for (entity, mesh_ref, material_ref, renderable) in to_sync.drain(..) {
+        cache.scanned += 1;
+
+        // Stable fast path: refs unchanged, both slots resolved,
+        // GPU copies current (including late-arriving textures),
+        // and the live Renderable already carries those handles.
+        if let Some(entry) = cache.entries.get(&entity) {
+            let stable = entry.mesh_ref == mesh_ref
+                && entry.material_ref == material_ref
+                && entry.resolved_mesh
+                && entry.resolved_mat
+                && matches!(renderable, Some(r) if Some(r.mesh) == entry.mesh_handle && Some(r.material) == entry.mat_handle)
+                && entry.mesh_id.is_none_or(|id| {
+                    uploader.is_up_to_date(id, entry.mesh_rev)
+                        && registry
+                            .get(id)
+                            .is_some_and(|m| m.revision == entry.mesh_rev)
+                })
+                && entry.mat_id.is_none_or(|id| {
+                    uploader.is_up_to_date(id, entry.mat_rev)
+                        && registry
+                            .get(id)
+                            .is_some_and(|m| m.revision == entry.mat_rev)
+                        && material_textures_up_to_date(registry, uploader, id)
+                });
+            if stable {
+                cache.stable_hits += 1;
+                continue;
+            }
+        }
+
+        let mut diagnostic = String::new();
+
+        // --- Mesh slot -------------------------------------------------
+        // Resolution happens here, but the mesh *upload* is deferred
+        // until after the material slot so the on-demand order is
+        // always textures -> material -> mesh.
+        let mesh_resolution = resolve_ref_cached(cache, registry, &mesh_ref, false, project_root);
+        let mut mesh_payload_material: Option<AssetId> = None;
+        let mut deferred_mesh_upload: Option<(AssetId, u64)> = None;
+        let (mut mesh_handle, mesh_id, mesh_rev, resolved_mesh, stored_mesh_resolution) =
+            match &mesh_resolution {
+                RefResolution::Resolved { id, revision } => {
+                    match registry.get_data::<MeshData>(*id) {
+                        Some(mesh_data) => {
+                            mesh_payload_material = mesh_data.material;
+                            deferred_mesh_upload = Some((*id, *revision));
+                            (
+                                uploader.fallback_mesh(),
+                                Some(*id),
+                                *revision,
+                                true,
+                                mesh_resolution.clone(),
+                            )
+                        }
+                        None => {
+                            diagnostic.push_str(&format!("mesh ref {mesh_ref:?}: pending payload"));
+                            (
+                                uploader.fallback_mesh(),
+                                None,
+                                0,
+                                false,
+                                RefResolution::Pending,
+                            )
+                        }
+                    }
+                }
+                RefResolution::Builtin(name) => match uploader.builtin_mesh(name) {
+                    Some(handle) => (handle, None, 0, true, mesh_resolution.clone()),
+                    None => {
+                        diagnostic.push_str(&format!("mesh ref {mesh_ref:?}: unknown builtin"));
+                        (
+                            uploader.fallback_mesh(),
+                            None,
+                            0,
+                            false,
+                            RefResolution::Missing,
+                        )
+                    }
+                },
+                other => {
+                    diagnostic.push_str(&format!("mesh ref {mesh_ref:?}: {other:?}"));
+                    (uploader.fallback_mesh(), None, 0, false, other.clone())
+                }
+            };
+
+        // --- Material slot ---------------------------------------------
+        // An empty material ref falls through to the resolved mesh
+        // payload's own material (`MeshData.material`); any explicit
+        // ref outcome overrides it.
+        let (mat_handle, mat_id, mat_rev, resolved_mat, stored_mat_resolution) = if material_ref
+            .trim()
+            .is_empty()
+        {
+            match mesh_payload_material {
+                Some(mid) => match registry.get_data::<MaterialData>(mid) {
+                    Some(material_data) => {
+                        let mrev = registry.get(mid).map_or(0, |m| m.revision);
+                        upload_material_textures_first(registry, uploader, material_data);
+                        let handle = if uploader.is_up_to_date(mid, mrev) {
+                            uploader.material_handle(mid).unwrap_or_else(|| {
+                                uploader.upload_material(mid, mrev, material_data)
+                            })
+                        } else {
+                            uploader.upload_material(mid, mrev, material_data)
+                        };
+                        (
+                            handle,
+                            Some(mid),
+                            mrev,
+                            true,
+                            RefResolution::Resolved {
+                                id: mid,
+                                revision: mrev,
+                            },
+                        )
+                    }
+                    None => {
+                        diagnostic.push_str("material ref empty; mesh payload material pending");
+                        (
+                            uploader.fallback_material(),
+                            None,
+                            0,
+                            false,
+                            RefResolution::Pending,
+                        )
+                    }
+                },
+                None => {
+                    diagnostic.push_str("material ref empty and mesh has no material");
+                    (
+                        uploader.fallback_material(),
+                        None,
+                        0,
+                        false,
+                        RefResolution::Missing,
+                    )
+                }
+            }
+        } else {
+            match resolve_ref_cached(cache, registry, &material_ref, true, project_root) {
+                RefResolution::Resolved { id, revision } => {
+                    match registry.get_data::<MaterialData>(id) {
+                        Some(material_data) => {
+                            upload_material_textures_first(registry, uploader, material_data);
+                            let handle = if uploader.is_up_to_date(id, revision) {
+                                uploader.material_handle(id).unwrap_or_else(|| {
+                                    uploader.upload_material(id, revision, material_data)
+                                })
+                            } else {
+                                uploader.upload_material(id, revision, material_data)
+                            };
+                            uploader.register_material_alias(&material_ref, handle);
+                            (
+                                handle,
+                                Some(id),
+                                revision,
+                                true,
+                                RefResolution::Resolved { id, revision },
+                            )
+                        }
+                        None => {
+                            diagnostic.push_str(&format!(
+                                "material ref {material_ref:?}: pending payload"
+                            ));
+                            (
+                                uploader.fallback_material(),
+                                None,
+                                0,
+                                false,
+                                RefResolution::Pending,
+                            )
+                        }
+                    }
+                }
+                RefResolution::Builtin(name) => match uploader.builtin_material(&name) {
+                    Some(handle) => (handle, None, 0, true, RefResolution::Builtin(name)),
+                    None => {
+                        diagnostic
+                            .push_str(&format!("material ref {material_ref:?}: unknown builtin"));
+                        (
+                            uploader.fallback_material(),
+                            None,
+                            0,
+                            false,
+                            RefResolution::Missing,
+                        )
+                    }
+                },
+                other => {
+                    diagnostic.push_str(&format!("material ref {material_ref:?}: {other:?}"));
+                    (uploader.fallback_material(), None, 0, false, other)
+                }
+            }
+        };
+
+        // --- Deferred mesh upload (after textures + material) ----------
+        if let Some((mid, mrev)) = deferred_mesh_upload {
+            if let Some(mesh_data) = registry.get_data::<MeshData>(mid) {
+                let handle = if uploader.is_up_to_date(mid, mrev) {
+                    uploader
+                        .mesh_handle(mid)
+                        .unwrap_or_else(|| uploader.upload_mesh(mid, mrev, mesh_data))
+                } else {
+                    uploader.upload_mesh(mid, mrev, mesh_data)
+                };
+                uploader.register_mesh_alias(&mesh_ref, handle);
+                mesh_handle = handle;
+            }
+        }
+
+        // --- Write Renderable + remember the resolution ----------------
+        let desired = Renderable {
+            mesh: mesh_handle,
+            material: mat_handle,
+        };
+        let need_insert = match renderable {
+            Some(current) => current.mesh != desired.mesh || current.material != desired.material,
+            None => true,
+        };
+        if need_insert {
+            world.entity_mut(entity).insert(desired);
+            inserted += 1;
+            if resolved_mesh && resolved_mat {
+                cache.resolved_writes += 1;
+            } else {
+                cache.fallback_writes += 1;
+            }
+        }
+
+        let entry = cache.entries.entry(entity).or_default();
+        if entry.diagnostic != diagnostic {
+            if !diagnostic.is_empty() {
+                eprintln!("[resolver] entity {entity:?}: {diagnostic}");
+            }
+            entry.diagnostic = diagnostic;
+        }
+        entry.mesh_ref = mesh_ref;
+        entry.material_ref = material_ref;
+        entry.mesh_id = mesh_id;
+        entry.mat_id = mat_id;
+        entry.mesh_rev = mesh_rev;
+        entry.mat_rev = mat_rev;
+        entry.mesh_handle = Some(mesh_handle);
+        entry.mat_handle = Some(mat_handle);
+        entry.resolved_mesh = resolved_mesh;
+        entry.resolved_mat = resolved_mat;
+        entry.mesh_resolution = stored_mesh_resolution;
+        entry.mat_resolution = stored_mat_resolution;
+    }
+    cache.scratch = to_sync;
+    inserted
+}
+
+/// Production uploader: delegates to the Phase-2 `upload_*` APIs
+/// (which own cache-hit checks, texture-dependent material rebinds,
+/// shadow invalidation, and GPU registry bookkeeping).
+impl RenderableUploader for Renderer {
+    fn mark_texture_failed(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        error: &str,
+    ) {
+        let key = TextureFailureDiagnosticKey(format!("{id}:{revision}:{error}"));
+        if self.texture_failure_diagnostics.record(key) {
+            eprintln!("[texture] asset {id} revision {revision} upload failed: {error}");
+        }
+        self.gpu_registry
+            .mark_failed(id, revision, crate::assets::GpuResourceKind::Texture);
+        // A failed replacement must not leave the previous revision as the
+        // active binding. Remove the manager entry so dependent rebinds use
+        // semantic fallback views; the terminal registry state still allows
+        // a later revision to retry.
+        self.texture_assets.remove_by_asset_id(id);
+        let dependents: Vec<Handle<MaterialAsset>> = self
+            .material_assets
+            .iter()
+            .filter(|(_, material)| material.texture_asset_ids.contains(&Some(id)))
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in dependents {
+            if !self.try_rebind_material(handle) {
+                self.pending_material_rebinds.insert(handle);
+            }
+        }
+        self.invalidate_shadow_map();
+    }
+
+    fn upload_mesh(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        data: &MeshData,
+    ) -> Handle<MeshAsset> {
+        self.upload_mesh(id, revision, data)
+    }
+
+    fn upload_material(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        data: &MaterialData,
+    ) -> Handle<MaterialAsset> {
+        self.upload_material(id, revision, data)
+    }
+
+    fn upload_texture(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        data: &TextureData,
+    ) -> Result<Handle<TextureAsset>, String> {
+        self.upload_texture(id, revision, data)
+    }
+
+    fn mesh_handle(&self, id: crate::asset_database::AssetId) -> Option<Handle<MeshAsset>> {
+        self.mesh_assets.get_by_asset_id(id)
+    }
+
+    fn material_handle(&self, id: crate::asset_database::AssetId) -> Option<Handle<MaterialAsset>> {
+        self.material_assets.get_by_asset_id(id)
+    }
+
+    fn builtin_mesh(&self, name: &str) -> Option<Handle<MeshAsset>> {
+        match name {
+            "cube" => Some(self.cube_mesh),
+            "sphere" => self.mesh_assets.get_by_key(&"builtin/sphere".to_string()),
+            _ => None,
+        }
+    }
+
+    fn builtin_material(&self, name: &str) -> Option<Handle<MaterialAsset>> {
+        self.material_assets.get_by_key(&format!("builtin/{name}"))
+    }
+
+    fn fallback_mesh(&self) -> Handle<MeshAsset> {
+        self.cube_mesh
+    }
+
+    fn fallback_material(&self) -> Handle<MaterialAsset> {
+        self.cube_material
+    }
+
+    fn is_up_to_date(&self, id: crate::asset_database::AssetId, revision: u64) -> bool {
+        self.gpu_registry.is_up_to_date(id, revision)
+    }
+
+    fn is_settled(&self, id: crate::asset_database::AssetId, revision: u64) -> bool {
+        self.gpu_registry.is_settled(id, revision)
+    }
+
+    fn register_mesh_alias(&mut self, key: &str, handle: Handle<MeshAsset>) {
+        self.mesh_assets.insert_key(key.to_string(), handle);
+    }
+
+    fn register_material_alias(&mut self, key: &str, handle: Handle<MaterialAsset>) {
+        self.material_assets.insert_key(key.to_string(), handle);
+    }
+}
+
 impl Renderer {
     pub async fn new(
         window: Arc<Window>,
@@ -5556,14 +12810,22 @@ impl Renderer {
             .copied()
             .find(|format| format.is_srgb())
             .unwrap_or(surface_caps.formats[0]);
-        let present_mode = if surface_caps
-            .present_modes
-            .contains(&wgpu::PresentMode::Fifo)
+        let present_modes = surface_caps.present_modes.clone();
+        // Initial creation is VSync ON; the app applies the persisted
+        // editor setting on the first frame via `set_vsync`.
+        let present_mode = select_present_mode(&present_modes, true);
         {
-            wgpu::PresentMode::Fifo
-        } else {
-            surface_caps.present_modes[0]
-        };
+            let info = adapter.get_info();
+            tracing::info!(
+                adapter = %info.name,
+                backend = ?info.backend,
+                device_type = ?info.device_type,
+                vsync_requested = true,
+                present_mode = ?present_mode,
+                available_present_modes = ?present_modes,
+                "surface present mode selected at creation"
+            );
+        }
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
@@ -5745,106 +13007,7 @@ impl Renderer {
                 count: None,
             }],
         });
-        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("material pbr layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // base_color texture + sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // metallic_roughness texture + sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // normal texture + sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // occlusion texture + sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // emissive texture + sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let material_layout = create_material_layout(&device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene pipeline layout"),
             bind_group_layouts: &[
@@ -5912,6 +13075,18 @@ impl Renderer {
 
         let pipeline_1x = create_scene_pipeline("scene pipeline 1x", primitive, 1);
         let pipeline_4x = create_scene_pipeline("scene pipeline 4x", primitive, 4);
+
+        // Double-sided variants: identical layout/module/entries/
+        // depth/blend, only cull_mode differs (None), so back faces
+        // reach the shader's normal flip in the main pass.
+        let pipeline_no_cull_primitive = wgpu::PrimitiveState {
+            cull_mode: None,
+            ..primitive
+        };
+        let pipeline_no_cull_1x =
+            create_scene_pipeline("scene pipeline no cull 1x", pipeline_no_cull_primitive, 1);
+        let pipeline_no_cull_4x =
+            create_scene_pipeline("scene pipeline no cull 4x", pipeline_no_cull_primitive, 4);
 
         let wireframe_primitive = wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -6071,8 +13246,10 @@ impl Renderer {
                                queue: &wgpu::Queue,
                                color: [f32; 4],
                                pipeline_1x: &wgpu::RenderPipeline,
+                               pipeline_no_cull_1x: &wgpu::RenderPipeline,
                                wireframe_pipeline_1x: &wgpu::RenderPipeline,
                                pipeline_4x: &wgpu::RenderPipeline,
+                               pipeline_no_cull_4x: &wgpu::RenderPipeline,
                                wireframe_pipeline_4x: &wgpu::RenderPipeline,
                                layout: &wgpu::BindGroupLayout|
          -> MaterialAsset {
@@ -6256,8 +13433,10 @@ impl Renderer {
 
             MaterialAsset {
                 pipeline_1x: pipeline_1x.clone(),
+                pipeline_no_cull_1x: pipeline_no_cull_1x.clone(),
                 wireframe_pipeline_1x: wireframe_pipeline_1x.clone(),
                 pipeline_4x: pipeline_4x.clone(),
+                pipeline_no_cull_4x: pipeline_no_cull_4x.clone(),
                 wireframe_pipeline_4x: wireframe_pipeline_4x.clone(),
                 material_buffer,
                 material_bind_group,
@@ -6267,6 +13446,7 @@ impl Renderer {
                 alpha_cutoff: uniform.emissive_and_cutoff[3],
                 base_color_factor: uniform.base_color_factor,
                 texture_asset_ids: [None, None, None, None, None],
+                texture_revisions: [0; 5],
                 texture_views: [
                     white_view.clone(),
                     white_view.clone(),
@@ -6274,8 +13454,25 @@ impl Renderer {
                     black_view.clone(),
                     black_view.clone(),
                 ],
-                material_sampler: sampler.clone(),
+                texture_samplers: [
+                    sampler.clone(),
+                    sampler.clone(),
+                    sampler.clone(),
+                    sampler.clone(),
+                    sampler.clone(),
+                ],
             }
+        };
+
+        // Hoist the cube pipelines so uploaded materials never need
+        // a manager lookup (or a panic) to clone them.
+        let material_pipelines = MaterialPipelines {
+            pipeline_1x: pipeline_1x.clone(),
+            pipeline_no_cull_1x: pipeline_no_cull_1x.clone(),
+            wireframe_pipeline_1x: wireframe_pipeline_1x.clone(),
+            pipeline_4x: pipeline_4x.clone(),
+            pipeline_no_cull_4x: pipeline_no_cull_4x.clone(),
+            wireframe_pipeline_4x: wireframe_pipeline_4x.clone(),
         };
 
         let cube_material = material_assets.insert(
@@ -6285,8 +13482,10 @@ impl Renderer {
                 &queue,
                 [1.0, 1.0, 1.0, 1.0],
                 &pipeline_1x,
+                &pipeline_no_cull_1x,
                 &wireframe_pipeline_1x,
                 &pipeline_4x,
+                &pipeline_no_cull_4x,
                 &wireframe_pipeline_4x,
                 &material_color_layout,
             ),
@@ -6298,8 +13497,10 @@ impl Renderer {
                 &queue,
                 [1.0, 0.0, 0.0, 1.0],
                 &pipeline_1x,
+                &pipeline_no_cull_1x,
                 &wireframe_pipeline_1x,
                 &pipeline_4x,
+                &pipeline_no_cull_4x,
                 &wireframe_pipeline_4x,
                 &material_color_layout,
             ),
@@ -6311,8 +13512,10 @@ impl Renderer {
                 &queue,
                 [0.0, 1.0, 0.0, 1.0],
                 &pipeline_1x,
+                &pipeline_no_cull_1x,
                 &wireframe_pipeline_1x,
                 &pipeline_4x,
+                &pipeline_no_cull_4x,
                 &wireframe_pipeline_4x,
                 &material_color_layout,
             ),
@@ -6324,8 +13527,10 @@ impl Renderer {
                 &queue,
                 [0.0, 0.0, 1.0, 1.0],
                 &pipeline_1x,
+                &pipeline_no_cull_1x,
                 &wireframe_pipeline_1x,
                 &pipeline_4x,
+                &pipeline_no_cull_4x,
                 &wireframe_pipeline_4x,
                 &material_color_layout,
             ),
@@ -6516,6 +13721,8 @@ impl Renderer {
             device,
             queue,
             config,
+            present_modes,
+            vsync_enabled: true,
             window_size: size,
             render_scale_percent: settings.render_scale_percent,
             post_processing: settings.post_processing,
@@ -6602,6 +13809,9 @@ impl Renderer {
             last_applied_settings: None,
             frame_passes: 0,
             material_layout,
+            material_pipelines,
+            pending_material_rebinds: HashSet::new(),
+            texture_failure_diagnostics: TextureFailureDiagnostics::default(),
             model_layout,
             frame_candidates: 0,
             frame_culled: 0,
@@ -6616,9 +13826,13 @@ impl Renderer {
             gpu_shadow_persistent_reuse: false,
             pending_model_uploads: HashMap::new(),
             model_transforms: HashMap::new(),
-            sync_scratch: Vec::new(),
+            resolution_cache: RenderableResolutionCache::default(),
             active_gpu_keys: Vec::new(),
         };
+        // Register the Phase-3 builtins (sphere mesh, checker/flat
+        // textures, nine `builtin/pbr_*` materials) through the
+        // production upload paths before targets are configured.
+        renderer.register_builtins();
         // Initialize render targets (depth, MSAA, scene texture for post-processing)
         renderer.configure_targets();
         Ok(renderer)
@@ -6925,6 +14139,60 @@ impl Renderer {
     /// Size (in physical pixels) the swap chain is currently configured for.
     pub fn surface_size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
+    }
+
+    /// Present mode the surface is currently configured with.
+    pub fn present_mode(&self) -> wgpu::PresentMode {
+        self.config.present_mode
+    }
+
+    /// Last VSync state requested via [`Renderer::set_vsync`].
+    pub fn vsync_enabled(&self) -> bool {
+        self.vsync_enabled
+    }
+
+    /// Apply a VSync request to the live surface. Reconfigures the
+    /// swap chain in place (same size/format/targets); `resize` and
+    /// Lost/Outdated recovery reuse `self.config`, so the chosen mode
+    /// persists across them. No-op when the requested state is already
+    /// active. Must be called outside any acquired frame (the app
+    /// calls it before rendering each frame).
+    pub fn set_vsync(&mut self, enabled: bool) {
+        if self.vsync_enabled == enabled {
+            return;
+        }
+        self.vsync_enabled = enabled;
+        let mode = select_present_mode(&self.present_modes, enabled);
+        if mode != self.config.present_mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+        }
+        match (enabled, mode) {
+            (true, _) => tracing::info!(
+                vsync_requested = true,
+                present_mode = ?mode,
+                available_present_modes = ?self.present_modes,
+                "VSync enabled"
+            ),
+            (false, wgpu::PresentMode::Immediate) => tracing::info!(
+                vsync_requested = false,
+                present_mode = ?mode,
+                available_present_modes = ?self.present_modes,
+                "VSync disabled: Immediate present mode active (uncapped)"
+            ),
+            (false, wgpu::PresentMode::Mailbox) => tracing::warn!(
+                vsync_requested = false,
+                present_mode = ?mode,
+                available_present_modes = ?self.present_modes,
+                "VSync OFF requested but Immediate is not advertised; using Mailbox (display still refresh-paced, submission uncapped)"
+            ),
+            (false, other) => tracing::warn!(
+                vsync_requested = false,
+                present_mode = ?other,
+                available_present_modes = ?self.present_modes,
+                "VSync OFF requested but no unsynchronized present mode is advertised; falling back"
+            ),
+        }
     }
 
     /// Reconfigure the swap chain and the size-dependent render targets.
@@ -7268,6 +14536,11 @@ impl Renderer {
         if self.retry_pending_model_uploads(active_keys) > 0 {
             self.invalidate_shadow_map();
         }
+        // A completed material rebind can change what a caster samples
+        // (e.g. a texture arriving after a shared-Arc rebuild failed).
+        if self.retry_pending_material_rebinds() > 0 {
+            self.invalidate_shadow_map();
+        }
         // Stale GPU resources can only appear when the living key set changes.
         // Keep the last set and skip the full scan while it stays identical.
         if self.active_gpu_keys.as_slice() == active_keys {
@@ -7339,94 +14612,15 @@ impl Renderer {
         }
         self.gpu_registry.record_cache_miss();
 
-        // Defense-in-depth for MeshData that bypassed the importer (e.g.
-        // legacy serialized caches): a single non-finite position makes
-        // the asset non-drawable. Upload a placeholder zero vertex with
-        // zero index count and EMPTY bounds instead of sending NaN or
-        // infinite positions to the GPU.
-        let has_non_finite_position = Self::mesh_data_has_non_finite_positions(mesh_data);
-        if has_non_finite_position {
-            eprintln!(
-                "[bounds] upload_mesh: asset {asset_id} has non-finite vertex positions; \
-                 uploading placeholder geometry with drawing disabled"
-            );
-        }
-        let vertices: Vec<Vertex> = if has_non_finite_position {
-            vec![Vertex::default()]
-        } else {
-            mesh_data
-                .vertices
-                .iter()
-                .map(|mv| Vertex {
-                    position: mv.position,
-                    color: [1.0, 1.0, 1.0],
-                    normal: mv.normal,
-                    uv: mv.tex_coords,
-                    tangent: mv.tangent,
-                })
-                .collect()
-        };
-        let vertex_bytes: &[u8] = bytemuck::cast_slice(&vertices);
-        let vertex_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(&format!("mesh vertices {}", asset_id)),
-                contents: vertex_bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-        let fits_u16 = mesh_data.indices.iter().all(|&idx| idx <= u16::MAX as u32);
-        let (index_buffer, index_format, index_bytes_len) = if fits_u16 {
-            let indices_u16: Vec<u16> = mesh_data.indices.iter().map(|&i| i as u16).collect();
-            let index_bytes: &[u8] = bytemuck::cast_slice(&indices_u16);
-            let buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(&format!("mesh indices {}", asset_id)),
-                    contents: index_bytes,
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-            (buf, wgpu::IndexFormat::Uint16, index_bytes.len())
-        } else {
-            let index_bytes: &[u8] = bytemuck::cast_slice(&mesh_data.indices);
-            let buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(&format!("mesh indices {}", asset_id)),
-                    contents: index_bytes,
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-            (buf, wgpu::IndexFormat::Uint32, index_bytes.len())
-        };
-
-        let mesh_asset = MeshAsset {
-            vertex_buffer,
-            index_buffer,
-            index_count: if has_non_finite_position {
-                0
-            } else {
-                mesh_data.indices.len() as u32
-            },
-            vertex_count: if has_non_finite_position {
-                0
-            } else {
-                mesh_data.vertices.len() as u32
-            },
-            index_format,
-            bounds: if has_non_finite_position {
-                MeshBounds::EMPTY
-            } else {
-                Self::upload_bounds(mesh_data)
-            },
-            model_layout: self.model_layout.clone(),
-            model_buffers: HashMap::new(),
-            model_bind_groups: HashMap::new(),
-        };
+        // Device-only creation (buffers, non-finite placeholder,
+        // bounds) lives in `create_mesh_asset`; the cache check
+        // above and registry bookkeeping below stay here.
+        let (mesh_asset, gpu_bytes) =
+            create_mesh_asset(&self.device, &self.model_layout, asset_id, mesh_data);
 
         let handle = self
             .mesh_assets
             .insert_with_id(asset_id.to_string(), asset_id, mesh_asset);
-        let gpu_bytes = vertex_bytes.len() + index_bytes_len;
         self.gpu_registry.register_upload(
             asset_id,
             revision,
@@ -7451,184 +14645,36 @@ impl Renderer {
     ) -> Handle<MaterialAsset> {
         if self.gpu_registry.is_up_to_date(asset_id, revision) {
             if let Some(handle) = self.material_assets.get_by_asset_id(asset_id) {
+                // A texture may have arrived (or been unloaded) while
+                // this material's Arc was shared, leaving its bind
+                // group stale. Rebind against current texture state
+                // before reporting the cache hit.
+                if self.pending_material_rebinds.contains(&handle)
+                    && self.try_rebind_material(handle)
+                {
+                    self.pending_material_rebinds.remove(&handle);
+                }
                 self.gpu_registry.record_cache_hit();
                 return handle;
             }
         }
         self.gpu_registry.record_cache_miss();
 
-        let (p1, wp1, p4, wp4) =
-            if let Some(cube_mat) = self.material_assets.get(self.cube_material) {
-                (
-                    cube_mat.pipeline_1x.clone(),
-                    cube_mat.wireframe_pipeline_1x.clone(),
-                    cube_mat.pipeline_4x.clone(),
-                    cube_mat.wireframe_pipeline_4x.clone(),
-                )
-            } else {
-                panic!("Cube material missing in Renderer");
-            };
-
-        // Build PBR material uniform
-        let mut uniform = PbrMaterialUniform::default();
-        uniform.base_color_factor = material_data.base_color_factor;
-        uniform.emissive_and_cutoff = [
-            material_data.emissive_factor[0],
-            material_data.emissive_factor[1],
-            material_data.emissive_factor[2],
-            material_data.alpha_cutoff,
-        ];
-        uniform.pbr_factors = [
-            material_data.metallic_factor,
-            material_data.roughness_factor,
-            0.0,
-            0.0,
-        ];
-        // Pack flags in the layout the shaders read (texture bits in
-        // flags[0], alpha mode in flags[1], double-sided in flags[2]).
-        uniform.flags = pack_material_flags(
-            material_data.base_color_texture.is_some(),
-            material_data.metallic_roughness_texture.is_some(),
-            material_data.normal_texture.is_some(),
-            material_data.occlusion_texture.is_some(),
-            material_data.emissive_texture.is_some(),
-            material_data.alpha_mode,
-            material_data.double_sided,
+        let fallbacks = self.fallback_texture_views();
+        let resolved = resolve_material_textures(
+            material_data,
+            &self.texture_assets,
+            &fallbacks,
+            &self.scene_sampler,
         );
-
-        let material_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(&format!("material pbr {}", asset_id)),
-            size: std::mem::size_of::<PbrMaterialUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&material_buffer, 0, bytemuck::bytes_of(&uniform));
-
-        let resolve_view = |tex_ref: &Option<crate::gltf_importer::TextureRef>,
-                            fallback: &wgpu::TextureView|
-         -> wgpu::TextureView {
-            if let Some(tr) = tex_ref {
-                if let Some(h) = self.texture_assets.get_by_asset_id(tr.texture_id) {
-                    if let Some(t) = self.texture_assets.get(h) {
-                        return t.view.clone();
-                    }
-                }
-            }
-            fallback.clone()
-        };
-        let base_color_view =
-            resolve_view(&material_data.base_color_texture, &self.fallback_white_view);
-        let mr_view = resolve_view(
-            &material_data.metallic_roughness_texture,
-            &self.fallback_white_view,
+        let material_asset = create_material_asset(
+            &self.device,
+            &self.queue,
+            material_data,
+            &resolved,
+            &self.material_layout,
+            &self.material_pipelines,
         );
-        let normal_view = resolve_view(&material_data.normal_texture, &self.fallback_normal_view);
-        let occlusion_view =
-            resolve_view(&material_data.occlusion_texture, &self.fallback_white_view);
-        let emissive_view =
-            resolve_view(&material_data.emissive_texture, &self.fallback_black_view);
-
-        let material_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("material bind group {}", asset_id)),
-            layout: &self.material_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &material_buffer,
-                        offset: 0,
-                        size: None,
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&base_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.scene_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&mr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.scene_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&normal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&self.scene_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&occlusion_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(&self.scene_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(&emissive_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&self.scene_sampler),
-                },
-            ],
-        });
-
-        // (fallback handling now done via resolve_view closures above)
-        let texture_asset_ids = [
-            material_data
-                .base_color_texture
-                .as_ref()
-                .map(|tr| tr.texture_id),
-            material_data
-                .metallic_roughness_texture
-                .as_ref()
-                .map(|tr| tr.texture_id),
-            material_data
-                .normal_texture
-                .as_ref()
-                .map(|tr| tr.texture_id),
-            material_data
-                .occlusion_texture
-                .as_ref()
-                .map(|tr| tr.texture_id),
-            material_data
-                .emissive_texture
-                .as_ref()
-                .map(|tr| tr.texture_id),
-        ];
-        let material_asset = MaterialAsset {
-            material_buffer,
-            material_bind_group,
-            material_bind_group_layout: self.material_layout.clone(),
-            pipeline_1x: p1.clone(),
-            pipeline_4x: p4.clone(),
-            wireframe_pipeline_1x: wp1.clone(),
-            wireframe_pipeline_4x: wp4.clone(),
-            alpha_mode: material_data.alpha_mode,
-            double_sided: material_data.double_sided,
-            alpha_cutoff: material_data.alpha_cutoff,
-            base_color_factor: material_data.base_color_factor,
-            texture_asset_ids,
-            texture_views: [
-                base_color_view.clone(),
-                mr_view.clone(),
-                normal_view.clone(),
-                occlusion_view.clone(),
-                emissive_view.clone(),
-            ],
-            material_sampler: self.scene_sampler.clone(),
-        };
         let handle =
             self.material_assets
                 .insert_with_id(asset_id.to_string(), asset_id, material_asset);
@@ -7644,6 +14690,9 @@ impl Renderer {
         // Alpha-masked casters depend on material flags/cutoff, so the shadow
         // map must be rebuilt after a material change.
         self.invalidate_shadow_map();
+        // The fresh asset already resolved against current textures, so
+        // any pending rebind for this handle is satisfied.
+        self.pending_material_rebinds.remove(&handle);
         handle
     }
 
@@ -7660,67 +14709,20 @@ impl Renderer {
                 return Ok(handle);
             }
         }
+        if self.gpu_registry.is_failed_at_revision(asset_id, revision) {
+            self.gpu_registry.record_cache_hit();
+            return Err("texture upload already failed for this revision".into());
+        }
         self.gpu_registry.record_cache_miss();
 
-        let width = texture_data.width.max(1);
-        let height = texture_data.height.max(1);
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(&format!("texture {}", asset_id)),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &texture_data.data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * width),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let texture_asset = TextureAsset {
-            texture,
-            view,
-            sampler,
-            bind_group: None,
-            width,
-            height,
-            is_srgb: true,
-            is_normal_map: false,
-            mip_levels: 1,
-            revision,
-        };
+        // Validate + normalize before any insert/register, so a bad
+        // texture leaves the previous GPU asset intact.
+        let texture_asset =
+            create_texture_asset(&self.device, &self.queue, texture_data, revision)?;
+        let gpu_bytes = (texture_asset.width as usize) * (texture_asset.height as usize) * 4;
         let handle =
             self.texture_assets
                 .insert_with_id(asset_id.to_string(), asset_id, texture_asset);
-        let gpu_bytes = (width * height * 4) as usize;
         self.gpu_registry.register_upload(
             asset_id,
             revision,
@@ -7734,84 +14736,20 @@ impl Renderer {
         // Materials captured the previous TextureView at upload time;
         // rebuild their bind groups against the replacement texture
         // so neither the main pass nor the shadow alpha test keeps
-        // sampling stale content behind the same handle.
-        let new_view = self
-            .texture_assets
-            .get(handle)
-            .map(|texture| texture.view.clone());
-        if let Some(new_view) = new_view {
-            let dependents: Vec<Handle<MaterialAsset>> = self
-                .material_assets
-                .iter()
-                .filter(|(_, material)| material.texture_asset_ids.contains(&Some(asset_id)))
-                .map(|(material_handle, _)| *material_handle)
-                .collect();
-            for material_handle in dependents {
-                let Some(material) = self.material_assets.get_mut(material_handle) else {
-                    continue;
-                };
-                for (view, intended) in material
-                    .texture_views
-                    .iter_mut()
-                    .zip(material.texture_asset_ids.iter())
-                {
-                    if *intended == Some(asset_id) {
-                        *view = new_view.clone();
-                    }
-                }
-                let views = &material.texture_views;
-                let sampler = &material.material_sampler;
-                material.material_bind_group =
-                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("material bind group (texture refreshed)"),
-                        layout: &material.material_bind_group_layout.clone(),
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: material.material_buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&views[0]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(&views[1]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: wgpu::BindingResource::TextureView(&views[2]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 6,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 7,
-                                resource: wgpu::BindingResource::TextureView(&views[3]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 8,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 9,
-                                resource: wgpu::BindingResource::TextureView(&views[4]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 10,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                        ],
-                    });
+        // sampling stale content behind the same handle. Materials
+        // whose Arc is currently shared cannot be rebuilt yet: queue
+        // them for `process_gpu_cleanup` instead of skipping silently.
+        let dependents: Vec<Handle<MaterialAsset>> = self
+            .material_assets
+            .iter()
+            .filter(|(_, material)| material.texture_asset_ids.contains(&Some(asset_id)))
+            .map(|(material_handle, _)| *material_handle)
+            .collect();
+        for material_handle in dependents {
+            if self.try_rebind_material(material_handle) {
+                self.pending_material_rebinds.remove(&material_handle);
+            } else {
+                self.pending_material_rebinds.insert(material_handle);
             }
         }
         Ok(handle)
@@ -7858,11 +14796,98 @@ impl Renderer {
 
     /// Completely unload an asset from GPU buffers, texture views, and asset managers.
     pub fn unload_asset(&mut self, asset_id: crate::asset_database::AssetId) {
+        // Prune any pending rebind for the material being unloaded
+        // (when this id is a material); other dependents are unchanged.
+        if let Some(material_handle) = self.material_assets.get_by_asset_id(asset_id) {
+            self.pending_material_rebinds.remove(&material_handle);
+        }
+        // Materials referencing this texture (when this id is a
+        // texture) must fall back to the placeholder views. Queue
+        // their rebinds; applying one resolves missing slots to the
+        // fallbacks. (One-time scan on unload, not per frame.)
+        let dependents: Vec<Handle<MaterialAsset>> = self
+            .material_assets
+            .iter()
+            .filter(|(_, material)| material.texture_asset_ids.contains(&Some(asset_id)))
+            .map(|(material_handle, _)| *material_handle)
+            .collect();
         self.mesh_assets.remove_by_asset_id(asset_id);
         self.material_assets.remove_by_asset_id(asset_id);
         self.texture_assets.remove_by_asset_id(asset_id);
         self.gpu_registry.mark_unloaded(asset_id);
+        for material_handle in dependents {
+            if self.material_assets.get_ref(material_handle).is_some() {
+                self.pending_material_rebinds.insert(material_handle);
+            }
+        }
         self.invalidate_shadow_map();
+    }
+
+    fn fallback_texture_views(&self) -> FallbackTextureViews {
+        FallbackTextureViews {
+            white: self.fallback_white_view.clone(),
+            normal: self.fallback_normal_view.clone(),
+            black: self.fallback_black_view.clone(),
+        }
+    }
+
+    /// Rebuild a material's bind group from the current texture
+    /// assets state (late texture arrival and texture unload both
+    /// resolve here: missing slots fall back to the placeholder
+    /// views and the scene sampler). Returns `false` without
+    /// touching the material when it does not exist or its
+    /// `Arc<MaterialAsset>` is shared (`get_mut` fails); callers
+    /// queue such handles in `pending_material_rebinds`.
+    pub(crate) fn try_rebind_material(&mut self, handle: Handle<MaterialAsset>) -> bool {
+        let Some(texture_asset_ids) = self
+            .material_assets
+            .get_ref(handle)
+            .map(|material| material.texture_asset_ids)
+        else {
+            return false;
+        };
+        let fallbacks = self.fallback_texture_views();
+        let resolved = resolve_material_textures_from_ids(
+            texture_asset_ids,
+            &self.texture_assets,
+            &fallbacks,
+            &self.scene_sampler,
+        );
+        let device = self.device.clone();
+        let Some(material) = self.material_assets.get_mut(handle) else {
+            return false;
+        };
+        material.texture_revisions = resolved.revisions;
+        rebuild_material_bind_group(
+            &device,
+            material,
+            resolved.views,
+            resolved.samplers,
+            resolved.revisions,
+        );
+        true
+    }
+
+    /// Retry queued material rebinds, dropping entries whose
+    /// material no longer exists and requeueing failures (shared
+    /// Arcs). Returns the number of applied rebinds.
+    fn retry_pending_material_rebinds(&mut self) -> usize {
+        if self.pending_material_rebinds.is_empty() {
+            return 0;
+        }
+        let pending: Vec<Handle<MaterialAsset>> = self.pending_material_rebinds.drain().collect();
+        let mut applied = 0;
+        for handle in pending {
+            if self.material_assets.get_ref(handle).is_none() {
+                continue;
+            }
+            if self.try_rebind_material(handle) {
+                applied += 1;
+            } else {
+                self.pending_material_rebinds.insert(handle);
+            }
+        }
+        applied
     }
 
     /// Render a hardware-accelerated preview of a mesh with a material into an offscreen texture.
@@ -7989,7 +15014,12 @@ impl Renderer {
                 self.material_assets.get(material_handle),
             ) {
                 if let Some(model_group) = mesh.model_bind_groups.get(&key) {
-                    pass.set_pipeline(&material.pipeline_1x);
+                    pass.set_pipeline(select_main_pipe(
+                        &self.material_pipelines,
+                        false,
+                        false,
+                        material.double_sided,
+                    ));
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);
                     pass.set_bind_group(1, model_group, &[]);
                     pass.set_bind_group(2, &self.light_bind_group, &[]);
@@ -8005,117 +15035,123 @@ impl Renderer {
     }
 
     /// Synchronize entities in the world that have `MeshFilter` and `MeshRenderer`
-    /// components with GPU-ready `Renderable` components. If a mesh hasn't been uploaded
-    /// yet or is stale, it will be uploaded to the GPU using its registered `AssetId`.
-    /// Returns the number of entities whose `Renderable` was inserted or
-    /// changed, so callers can tell whether the world gained render content.
-    pub fn sync_world_renderables(&mut self, world: &mut World) -> usize {
-        let mut inserted = 0usize;
-        // Collect only the entity and its current Renderable. The path strings
-        // are cloned below, and only for entities that actually need resolving;
-        // cloning MeshFilter/MeshRenderer for every entity every frame was pure
-        // per-frame allocation. The scan buffer itself is reused across calls.
-        let mut to_sync = std::mem::take(&mut self.sync_scratch);
-        to_sync.clear();
-        for (entity, _mf, _mr, renderable) in world
-            .query::<(
-                Entity,
-                &crate::core::components::MeshFilter,
-                &crate::core::components::MeshRenderer,
-                Option<&Renderable>,
-            )>()
-            .iter(world)
-        {
-            to_sync.push((entity, renderable.copied()));
-        }
-
-        for (entity, renderable) in to_sync.drain(..) {
-            let mut mesh_handle = renderable.map(|r| r.mesh);
-            let mut material_handle = renderable.map(|r| r.material);
-
-            let is_stale = mesh_handle
-                .and_then(|h| self.gpu_registry.get(h.asset_id()))
-                .is_some_and(|e| e.status == crate::assets::GpuResourceStatus::Stale);
-
-            // Stable renderables already point at live handles; skip the path
-            // lookup entirely instead of cloning their components.
-            if renderable.is_some() && !is_stale && material_handle.is_some() {
-                continue;
-            }
-
-            let Some((mesh_path, material_path)) = ({
-                let mesh_path = world.get::<crate::core::components::MeshFilter>(entity);
-                let material_path = world.get::<crate::core::components::MeshRenderer>(entity);
-                mesh_path
-                    .zip(material_path)
-                    .map(|(mf, mr)| (mf.mesh_path.clone(), mr.material_path.clone()))
-            }) else {
-                continue;
-            };
-
-            if mesh_handle.is_none() || is_stale {
-                if let Some(existing) = self.mesh_assets.get_by_key(&mesh_path) {
-                    mesh_handle = Some(existing);
-                } else {
-                    let clean_path = mesh_path.split(':').next().unwrap_or(&mesh_path);
-                    let path = std::path::Path::new(clean_path);
-                    if path.exists() {
-                        let parsed = if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                            e.eq_ignore_ascii_case("gltf") || e.eq_ignore_ascii_case("glb")
-                        }) {
-                            crate::assets_ui::ObjMesh::parse_gltf(path).map(Some)
-                        } else if path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("obj"))
-                        {
-                            match std::fs::read_to_string(path) {
-                                Ok(t) => crate::assets_ui::ObjMesh::parse(&t).map(Some),
-                                Err(e) => Err(format!("failed to read {}: {e}", path.display())),
-                            }
-                        } else {
-                            Ok(None)
-                        };
-
-                        match parsed {
-                            Ok(Some(mesh)) => {
-                                let mesh_data = mesh.to_mesh_data(clean_path.to_string());
-                                let asset_id = crate::asset_database::AssetId::new();
-                                let handle = self.upload_mesh(asset_id, 1, &mesh_data);
-                                self.mesh_assets.insert_key(mesh_path.clone(), handle);
-                                mesh_handle = Some(handle);
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                eprintln!("[bounds] failed to parse mesh {clean_path}: {error}");
-                            }
-                        }
-                    }
-                }
-            }
-
-            if material_handle.is_none() {
-                material_handle = self.material_assets.get_by_key(&material_path);
-            }
-
-            let final_mesh = mesh_handle.unwrap_or(self.cube_mesh);
-            let final_material = material_handle.unwrap_or(self.cube_material);
-
-            let need_insert = match renderable {
-                Some(r) => r.mesh != final_mesh || r.material != final_material,
-                None => true,
-            };
-
-            if need_insert {
-                world.entity_mut(entity).insert(Renderable {
-                    mesh: final_mesh,
-                    material: final_material,
-                });
-                inserted += 1;
-            }
-        }
-        self.sync_scratch = to_sync;
+    /// components with GPU-ready `Renderable` components by resolving their
+    /// ref strings through the asset registry and uploading on demand
+    /// (textures -> material -> mesh). `registry` is the editor-owned
+    /// `AssetDatabase` registry; pass `None` when no editor/import state
+    /// exists, in which case only `builtin/` refs resolve. Returns the
+    /// number of entities whose `Renderable` was inserted or changed.
+    /// Stable entities are skipped via the resolution cache; unresolved
+    /// entities keep fallback handles and are retried on the next call.
+    pub fn sync_world_renderables(
+        &mut self,
+        world: &mut World,
+        registry: Option<&crate::asset_database::AssetRegistry>,
+        project_paths: &crate::project_paths::ProjectPaths,
+    ) -> usize {
+        let owned_empty = crate::asset_database::AssetRegistry::new();
+        let registry = registry.unwrap_or(&owned_empty);
+        let mut cache = std::mem::take(&mut self.resolution_cache);
+        let inserted = sync_renderables_with_at(
+            world,
+            registry,
+            Some(&project_paths.project_root),
+            &mut cache,
+            self,
+        );
+        self.resolution_cache = cache;
         inserted
+    }
+
+    /// Last recorded resolution for `entity` (mesh and material slots,
+    /// with resolved handles/revisions), if the entity has been
+    /// through a sync. Unresolved entities stay in the cache so the
+    /// next sync retries them.
+    pub(crate) fn resolution_entry(&self, entity: Entity) -> Option<&ResolutionCacheEntry> {
+        self.resolution_cache.entry(entity)
+    }
+
+    /// CPU-side summary of the uploaded material behind `handle`:
+    /// retained alpha/sidedness metadata plus, per texture slot, the
+    /// intended asset id and whether that texture is uploaded.
+    pub(crate) fn material_summary(
+        &self,
+        handle: Handle<MaterialAsset>,
+    ) -> Option<MaterialSummary> {
+        let material = self.material_assets.get(handle)?;
+        let texture_asset_ids = material.texture_asset_ids;
+        let texture_uploaded = std::array::from_fn(|slot| {
+            texture_asset_ids[slot]
+                .is_some_and(|id| self.texture_assets.get_by_asset_id(id).is_some())
+        });
+        Some(MaterialSummary {
+            alpha_mode: material.alpha_mode,
+            double_sided: material.double_sided,
+            alpha_cutoff: material.alpha_cutoff,
+            base_color_factor: material.base_color_factor,
+            texture_asset_ids,
+            texture_revisions: material.texture_revisions,
+            texture_uploaded,
+        })
+    }
+
+    /// Register the Phase-3 builtins through the production upload
+    /// paths: sphere mesh (id slot 1), checker + flat-normal textures
+    /// (slots 2, 3), and the nine `builtin/pbr_*` materials (slots
+    /// 10..=18, in `pbr_validation_scene` order), all at revision 1.
+    /// Called once from `Renderer::new` after self-assembly (upload
+    /// methods need the hoisted pipelines/layouts). Textures upload
+    /// before the materials that reference them.
+    fn register_builtins(&mut self) {
+        let sphere_handle = self.upload_mesh(builtin_asset_id(1), 1, &sphere_mesh_data());
+        self.mesh_assets
+            .insert_key("builtin/sphere".to_string(), sphere_handle);
+
+        let checker_id = builtin_asset_id(2);
+        let checker = builtin_texture_data(
+            "builtin/checker",
+            2,
+            2,
+            vec![
+                255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255,
+            ],
+            true,
+            TextureSemantic::Color,
+        );
+        if let Err(error) = self.upload_texture(checker_id, 1, &checker) {
+            eprintln!("[builtins] checker texture upload failed: {error}");
+        }
+
+        let flat_normal_id = builtin_asset_id(3);
+        let flat_normal = builtin_texture_data(
+            "builtin/flat_normal",
+            1,
+            1,
+            vec![128, 128, 255, 255],
+            false,
+            TextureSemantic::NormalMap,
+        );
+        if let Err(error) = self.upload_texture(flat_normal_id, 1, &flat_normal) {
+            eprintln!("[builtins] flat-normal texture upload failed: {error}");
+        }
+
+        const PBR_NAMES: [&str; 9] = [
+            "pbr_red_plastic",
+            "pbr_polished_metal",
+            "pbr_rough_metal",
+            "pbr_matte_dielectric",
+            "pbr_normal_mapped",
+            "pbr_emissive",
+            "pbr_alpha_mask",
+            "pbr_alpha_blend",
+            "pbr_double_sided",
+        ];
+        for (index, name) in PBR_NAMES.iter().enumerate() {
+            let data = builtin_pbr_material_data(name, checker_id, flat_normal_id);
+            let handle = self.upload_material(builtin_asset_id(10 + index as u64), 1, &data);
+            self.material_assets
+                .insert_key(format!("builtin/{name}"), handle);
+        }
     }
 
     /// Render the scene into an offscreen texture sized for the editor's
@@ -8343,13 +15379,14 @@ impl Renderer {
                 if !frustum.intersects_sphere(sphere_center, sphere_radius) {
                     continue;
                 }
-                // Select pipeline based on MSAA sample count and wireframe mode (same as main renderer)
-                let pipeline = match (self.viewport_msaa_samples, self.wireframe_mode) {
-                    (1, true) => &material.wireframe_pipeline_1x,
-                    (1, false) => &material.pipeline_1x,
-                    (_, true) => &material.wireframe_pipeline_4x,
-                    (_, false) => &material.pipeline_4x,
-                };
+                // Select pipeline based on MSAA sample count, wireframe mode
+                // and material sidedness (same as main renderer)
+                let pipeline = select_main_pipe(
+                    &self.material_pipelines,
+                    self.viewport_msaa_samples != 1,
+                    self.wireframe_mode,
+                    material.double_sided,
+                );
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_bind_group(1, model_group, &[]);
@@ -8768,12 +15805,12 @@ impl Renderer {
                 continue;
             }
             frame_visible = frame_visible.saturating_add(1);
-            pass.set_pipeline(match (self.msaa_samples, self.wireframe_mode) {
-                (1, true) => &material.wireframe_pipeline_1x,
-                (1, false) => &material.pipeline_1x,
-                (_, true) => &material.wireframe_pipeline_4x,
-                (_, false) => &material.pipeline_4x,
-            });
+            pass.set_pipeline(select_main_pipe(
+                &self.material_pipelines,
+                self.msaa_samples != 1,
+                self.wireframe_mode,
+                material.double_sided,
+            ));
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
             pass.set_bind_group(1, bind_group, &[]);
             pass.set_bind_group(2, &self.light_bind_group, &[]);

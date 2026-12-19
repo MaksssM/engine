@@ -176,7 +176,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) is_front: bool) -> @locat
         let T = normalize(input.tangent.xyz - dot(input.tangent.xyz, N) * N);
         let handedness = select(input.tangent.w, 1.0, abs(input.tangent.w) < 0.5);
         let B = cross(N, T) * handedness;
-        let normal_raw = textureSample(normal_tex, normal_sampler, input.uv).xyz * 2.0 - 1.0;
+        var normal_raw = textureSample(normal_tex, normal_sampler, input.uv).xyz * 2.0 - 1.0;
+        normal_raw = vec3<f32>(normal_raw.xy * material.pbr_factors.z, normal_raw.z);
         N = normalize(T * normal_raw.x + B * normal_raw.y + N * normal_raw.z);
     }
 
@@ -207,7 +208,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) is_front: bool) -> @locat
 
     var occlusion = 1.0;
     if ((material.flags.x & 8u) != 0u) {
-        occlusion = textureSample(occlusion_tex, occlusion_sampler, input.uv).r;
+        let sampled = textureSample(occlusion_tex, occlusion_sampler, input.uv);
+        occlusion = mix(1.0, sampled.r, material.pbr_factors.w);
     }
 
     var emissive = material.emissive_and_cutoff.xyz;
