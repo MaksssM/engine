@@ -1,4 +1,4 @@
-﻿# Rust Engine — Verification
+# Rust Engine — Verification
 
 ## Automated checks
 
@@ -13,6 +13,28 @@ git diff --check
 ```
 
 Do not claim tests passed if not run. Do not claim the app ran if not run.
+
+## RE-005 P5.2.7 path checks
+
+Automated coverage includes root discovery precedence and fail-fast behavior,
+absolute derived paths, project-relative conversion, atomic database/index
+persistence, legacy index rebasing, managed payload-path derivation, root-aware
+source matching, scene/editor initialization, and existing external glTF
+containment tests.
+
+P5.2.7.2 adds: explicit-root canonical/hierarchy generation from a foreign
+project root and tier-3 `resolve_ref_at` anchoring; real Windows junction
+tests (`mklink /J`) proving store/load/verify/remove/rebuild refuse junctioned
+type dirs, cache roots, redirected roots, and junctioned database parents
+with outside sentinels untouched (symlink creation needs privileges this
+environment lacks, so the final-file symlink test early-returns there);
+legacy `internal_path` policy tests (contained absolute rebased + saved
+relative, external/escaping preserved verbatim and never read, moved-project
+restore from the new computed location); and process-level startup tests
+(`tests/startup.rs`) spawning the binary from a foreign CWD asserting exit
+code 2 with no files created there. Successful windowed startup from a
+foreign CWD remains a manual bounded check (launch, observe resolved-path
+logs and rendering, confirm no project files appear in the foreign CWD).
 
 ## Manual editor checklist
 
@@ -91,7 +113,7 @@ Scenarios: 100 / 1000 / 10000 objects. Distribution: all visible, mostly outside
 
 - GPU tests, manual editor checks, and visual checks are not considered done until actually performed.
 - If impossible, state the reason.
-- Current HEAD: RE-002 directional shadows + RE-003 GPU Profiler + RE-004 shadow hardening complete. PBR integrated into production. 305 tests pass. CI/WARP GPU timestamp capability is NOT verified (see RE-003 checks above).
+- Current HEAD: RE-002 directional shadows + RE-003 GPU Profiler + RE-004 shadow hardening complete; RE-005 P1-11/P5.3 acceptance hardening is implemented in the `engine-re005-worktree` worktree (uncommitted, base `b8dd417`). PBR integrated into production, including runtime ref resolution from ECS/scene strings. 532 unit + 3 startup tests pass (Phase 4 QA suite: importer restart/B4 restore incl. dependency-edge fidelity and storage-failure payload restore, import seams, registry hierarchy + undo/redo, inspector status, content-browser listing, scene canonicalization + save/reopen roundtrip, Play/F5 ref stability, renderer cache resolutions, double-sided backface visual; Phase 4.1: default-scene persistence/selection + external-URI containment policy; Phase 5 hardening: P5.1 shared GPU test device, P5.2.1 transactional reimport + tiered matcher, P5.2.2 single root resolver, P5.2.3 shrink purge + real orphan sweep, P5.2.4 atomic `asset_database.ron`/`asset_index.ron` saves with corrupt-index quarantine and startup index reconciliation from the database, P5.2.5 ownership-safe registry/storage/asset-manager indexes (multi-owner name/source/hash, unique internal path with explicit conflicts, transactional index-save rollback), P5.2.5.1 production registration conflict safety (all production mutation paths use `try_register` with propagated `RegistryConflict` and rollback; `replace_metadata` rejects foreign-owned unique paths wholesale), P5.2.6 dependency-graph completeness (Mesh -> Material, glTF Scene -> root nodes, graph symmetrization on register, `set_dependencies`/`remove_dependency`, shared-dependency preservation through shrink/rollback)). The direct-parse `build_model_hierarchy` compat shim was deleted after its last test caller migrated. P1-11 rollback compensation is covered by injected database-save and filesystem-rollback failure tests; P5.3 active texture-revision/failure-diagnostic checks include bounded FIFO eviction tests. P5.4 and P5.5 were not started. CI/WARP GPU timestamp capability is NOT verified (see RE-003 checks above). GUI acceptance status: see the Phase 4.1 report (scripted real-mouse runs against a temp copy of the project; whatever was not actually exercised is listed there, not claimed).
 
 ## Automated verification
 

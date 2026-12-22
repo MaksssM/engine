@@ -276,11 +276,19 @@ pub fn count_assets(dir: &Path) -> usize {
     count
 }
 
-/// Minimal Wavefront OBJ parser: positions and face indices only. Good enough
-/// for a preview mesh.
+/// Minimal Wavefront OBJ parser: positions, face indices, and (when
+/// present) per-vertex normals (`vn`) and UVs (`vt`) captured from
+/// `v/vt/vn` face tokens. Good enough for a preview mesh: a vertex
+/// referenced with several different vt/vn pairs keeps the last one.
 pub struct ObjMesh {
     pub vertices: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
+    /// Per-vertex normals parallel to `vertices`; empty when the OBJ
+    /// has no `vn` data.
+    pub normals: Vec<[f32; 3]>,
+    /// Per-vertex UVs parallel to `vertices`; empty when the OBJ has
+    /// no `vt` data.
+    pub uvs: Vec<[f32; 2]>,
 }
 
 impl ObjMesh {
@@ -289,11 +297,45 @@ impl ObjMesh {
     /// position must never reach a GPU vertex buffer, and the caller
     /// gets an explicit diagnostic instead of a silent fallback.
     pub fn parse(text: &str) -> Result<Self, String> {
+        /// Resolve a 1-based (or negative relative) OBJ index against a
+        /// list length. `None` for unparseable or out-of-range tokens.
+        fn resolve_index(token: &str, len: usize) -> Option<usize> {
+            let i: i64 = token.parse().ok()?;
+            let len = len as i64;
+            let resolved = if i < 0 { len + i } else { i - 1 };
+            (resolved >= 0 && (resolved as usize) < len as usize).then_some(resolved as usize)
+        }
+
         let mut vertices = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
         let mut indices = Vec::new();
+        // Per-vertex captures, grown on demand alongside `vertices`:
+        // slot i holds the last vt/vn referenced by vertex i.
+        let mut vertex_normals: Vec<[f32; 3]> = Vec::new();
+        let mut vertex_uvs: Vec<[f32; 2]> = Vec::new();
+        let mut has_normals = false;
+        let mut has_uvs = false;
         for line in text.lines() {
             let line = line.trim();
-            if let Some(rest) = line.strip_prefix('v') {
+            if let Some(rest) = line.strip_prefix("vn ") {
+                let mut nums = rest.split_ascii_whitespace();
+                if let (Some(x), Some(y), Some(z)) = (
+                    nums.next().and_then(|s| s.parse::<f32>().ok()),
+                    nums.next().and_then(|s| s.parse::<f32>().ok()),
+                    nums.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    normals.push([x, y, z]);
+                }
+            } else if let Some(rest) = line.strip_prefix("vt ") {
+                let mut nums = rest.split_ascii_whitespace();
+                if let (Some(u), Some(v)) = (
+                    nums.next().and_then(|s| s.parse::<f32>().ok()),
+                    nums.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    uvs.push([u, v]);
+                }
+            } else if let Some(rest) = line.strip_prefix('v') {
                 if rest.starts_with(' ') {
                     let mut nums = rest.split_ascii_whitespace();
                     if let (Some(x), Some(y), Some(z)) = (
@@ -302,18 +344,44 @@ impl ObjMesh {
                         nums.next().and_then(|s| s.parse::<f32>().ok()),
                     ) {
                         vertices.push([x, y, z]);
+                        vertex_normals.push([0.0, 1.0, 0.0]);
+                        vertex_uvs.push([0.0, 0.0]);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix('f') {
                 if rest.starts_with(' ') {
+                    // Resolve every `v/vt/vn` corner first (out-of-range
+                    // corners are skipped, as before), then triangulate
+                    // the polygon as a fan (0, i, i+1).
+                    let mut corners: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
                     for token in rest.split_ascii_whitespace() {
-                        let idx = token.split('/').next().unwrap_or("0");
-                        if let Ok(i) = idx.parse::<i64>() {
-                            let len = vertices.len() as i64;
-                            let resolved = if i < 0 { len + i } else { i - 1 };
-                            if resolved >= 0 && (resolved as usize) < vertices.len() {
-                                indices.push(resolved as u32);
+                        let mut parts = token.split('/');
+                        let v_token = parts.next().unwrap_or("");
+                        let Some(v_index) = resolve_index(v_token, vertices.len()) else {
+                            continue;
+                        };
+                        let vt_index = parts
+                            .next()
+                            .filter(|t| !t.is_empty())
+                            .and_then(|t| resolve_index(t, uvs.len()));
+                        let vn_index = parts
+                            .next()
+                            .filter(|t| !t.is_empty())
+                            .and_then(|t| resolve_index(t, normals.len()));
+                        corners.push((v_index, vt_index, vn_index));
+                    }
+                    for i in 1..corners.len().saturating_sub(1) {
+                        for corner in [corners[0], corners[i], corners[i + 1]] {
+                            let (v_index, vt_index, vn_index) = corner;
+                            if let Some(vt) = vt_index {
+                                vertex_uvs[v_index] = uvs[vt];
+                                has_uvs = true;
                             }
+                            if let Some(vn) = vn_index {
+                                vertex_normals[v_index] = normals[vn];
+                                has_normals = true;
+                            }
+                            indices.push(v_index as u32);
                         }
                     }
                 }
@@ -331,7 +399,16 @@ impl ObjMesh {
         if vertices.is_empty() || indices.is_empty() {
             return Err("OBJ contains no vertices/faces".to_string());
         }
-        Ok(Self { vertices, indices })
+        Ok(Self {
+            vertices,
+            indices,
+            normals: if has_normals {
+                vertex_normals
+            } else {
+                Vec::new()
+            },
+            uvs: if has_uvs { vertex_uvs } else { Vec::new() },
+        })
     }
 
     /// Parse all meshes from a glTF (.gltf or .glb) file into an `ObjMesh` for 3D preview.
@@ -380,7 +457,12 @@ impl ObjMesh {
         if vertices.is_empty() || indices.is_empty() {
             Err("glTF contains no vertices/faces".to_string())
         } else {
-            Ok(Self { vertices, indices })
+            Ok(Self {
+                vertices,
+                indices,
+                normals: Vec::new(),
+                uvs: Vec::new(),
+            })
         }
     }
 
@@ -418,10 +500,11 @@ impl ObjMesh {
         let vertices = self
             .vertices
             .iter()
-            .map(|&pos| crate::gltf_importer::MeshVertex {
+            .enumerate()
+            .map(|(i, &pos)| crate::gltf_importer::MeshVertex {
                 position: pos,
-                normal: [0.0, 1.0, 0.0],
-                tex_coords: [0.0, 0.0],
+                normal: self.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                tex_coords: self.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                 tangent: [1.0, 0.0, 0.0, 1.0],
             })
             .collect();
@@ -431,6 +514,7 @@ impl ObjMesh {
             primitive_type: crate::gltf_importer::PrimitiveType::Triangles,
             bounds,
             name,
+            material: None,
         }
     }
 }
@@ -485,6 +569,56 @@ mod tests {
         assert_eq!(mesh.indices.len(), 3);
         let data = mesh.to_mesh_data("tri".to_string());
         assert!(data.bounds.is_valid());
+    }
+
+    #[test]
+    fn obj_parse_captures_normals_and_uvs_and_fans_quads() {
+        // Quad with per-corner vt/vn: fan triangulation (0,1,2)+(0,2,3),
+        // normals/uvs captured per vertex.
+        let text = "\
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 1
+vn 0 1 0
+vn 1 0 0
+vn 0 0 -1
+f 1/1/1 2/2/2 3/3/3 4/4/4
+";
+        let mesh = ObjMesh::parse(text).expect("valid OBJ");
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(mesh.triangle_count(), 2);
+        assert_eq!(mesh.uvs.len(), 4);
+        assert_eq!(mesh.uvs[2], [1.0, 1.0]);
+        assert_eq!(mesh.normals.len(), 4);
+        assert_eq!(mesh.normals[1], [0.0, 1.0, 0.0]);
+        let data = mesh.to_mesh_data("quad".to_string());
+        assert_eq!(data.vertices[2].tex_coords, [1.0, 1.0]);
+        assert_eq!(data.vertices[3].normal, [0.0, 0.0, -1.0]);
+        assert_eq!(data.vertices[0].tex_coords, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn obj_parse_without_vt_vn_keeps_empty_attributes() {
+        let mesh = ObjMesh::parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1//1 2//1 3//1\nvn 0 0 1\n")
+            .expect("valid OBJ");
+        // vn line after the face is not referenced by any corner yet at
+        // face time, so no normals are captured.
+        assert!(mesh.normals.is_empty());
+        assert!(mesh.uvs.is_empty());
+
+        let mesh = ObjMesh::parse("vn 0 0 1\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1//1 2//1 3//1\n")
+            .expect("valid OBJ");
+        assert_eq!(mesh.normals, vec![[0.0, 0.0, 1.0]; 3]);
+        let data = mesh.to_mesh_data("tri".to_string());
+        assert_eq!(data.vertices[0].normal, [0.0, 0.0, 1.0]);
+        assert_eq!(data.vertices[0].tex_coords, [0.0, 0.0]);
     }
 
     #[test]

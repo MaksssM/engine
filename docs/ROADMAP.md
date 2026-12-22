@@ -1,4 +1,4 @@
-﻿# Rust Engine — Roadmap
+# Rust Engine — Roadmap
 
 Statuses: COMPLETED / PARTIAL / SCAFFOLDING / PLANNED / NEEDS MANUAL VERIFICATION / BLOCKED.
 
@@ -31,6 +31,22 @@ Directional shadow mapping fully implemented (RE-002, hardened in RE-004): singl
 ### RE-003 — GPU Profiler: COMPLETED
 
 GPU timestamp profiling inside Renderer: capability-gated `TIMESTAMP_QUERY`, three ring slots (QuerySet/resolve/readback), capture for Shadow/Viewport Main/Surface Main/Post passes, asynchronous `map_async` + non-blocking `device.poll(Poll)` readback, monotonic frame-id attribution into `FrameSnapshot`s, and Performance Panel GPU passes grid + multi-series GPU graph with gap-preserving `None`s. No GPU total, no opaque/transparent split, no preview profiling. See ARCHITECTURE.md (GPU Profiler) and VERIFICATION.md (RE-003 checks).
+
+### RE-005 P5.2.7 — Project-root path anchoring: COMPLETED (incl. P5.2.7.2 storage containment + legacy path policy)
+
+`ProjectPaths` is resolved once at startup (`--project` > `ENGINE_PROJECT_DIR` >
+nearest ancestor marker) and threaded through bootstrap, editor, database,
+storage, importer, and the renderer sync hot path. Database/index persistence
+remains atomic, legacy relative paths are rebased, external/escaping persisted
+`internal_path`s are preserved verbatim but never used for managed I/O (the
+computed `(AssetId, AssetType)` location is authoritative; recovery is
+reimport, no auto-migration), and managed operations reject
+symlink/junction/reparse components through one containment gate with
+checked-parent atomic writes. External glTF package-relative URI semantics
+are preserved. Known limits: path-based containment is not TOCTOU-race-free
+against a concurrent local writer; context-free legacy helpers remain
+`#[cfg(test)]`-only; dead `ImportPipeline::import_file_multi`/`reimport` were
+deleted (zero callers).
 
 ### RE-004 — Shadow Pipeline Correctness & Hardening: COMPLETED
 
@@ -66,10 +82,12 @@ Frustum::from_view_proj, intersects_sphere. Integrated into render_scene and ren
 - Physics.
 - Audio.
 
-## Current status (RE-002 directional shadows + RE-003 GPU Profiler + RE-004 shadow hardening complete)
+## Current status (RE-002 directional shadows + RE-003 GPU Profiler + RE-004 shadow hardening + RE-005 P1-11/P5.3 acceptance hardening complete in worktree, uncommitted; P5.4/P5.5 not started)
 
-- cargo test: 305 passed.
+- cargo test --all-targets: 532 unit + 3 startup tests passed.
 - cargo build --release: OK.
+- P1-11 rename now compensates filesystem, registry, live-world, and persistence failures where rollback operations are available.
+- P5.3 records active texture revisions per material slot, uses fallback revision `0`, and deduplicates bounded texture-failure diagnostics.
 - cargo fmt --check: OK.
 - git diff --check: OK.
 
