@@ -47,11 +47,83 @@ pub(crate) fn make_junction(link: &Path, target: &Path) -> bool {
 
 /// Remove a junction/symlink itself (never its target). Must run
 /// before the owning tempdirs drop.
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub(crate) fn remove_reparse_link(link: &Path) {
     if std::fs::remove_dir(link).is_err() {
         let _ = std::fs::remove_file(link);
     }
+}
+
+/// Create a directory alias `link -> target` (Windows junction or
+/// Unix symlink). Returns `false` when the environment cannot create
+/// one; callers must early-return rather than claim alias coverage.
+pub(crate) fn make_dir_alias(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        make_junction(link, target)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
+/// Create a dangling directory alias `link -> target` where `target`
+/// does not exist (Windows junction or Unix symlink). Returns `false`
+/// when the environment cannot create one; callers must early-return
+/// rather than claim coverage.
+pub(crate) fn make_dangling_alias(link: &Path, target: &Path) -> bool {
+    if target.exists() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        make_junction(link, target)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
+/// Windows 8.3 short spelling of `path` (e.g. `C:\Users\RUNNER~1\...`),
+/// or `None` when the API fails or the short form equals the long one.
+#[cfg(windows)]
+pub(crate) fn windows_short_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    unsafe extern "system" {
+        fn GetShortPathNameW(
+            lpsz_long_path: *const u16,
+            lpsz_short_path: *mut u16,
+            cch_buffer: u32,
+        ) -> u32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let short = PathBuf::from(OsString::from_wide(&buf));
+    (short != path).then_some(short)
 }
 
 /// A temp dir under the current (project) directory, so

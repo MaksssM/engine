@@ -779,22 +779,16 @@ impl Command for SpawnModelHierarchyCommand {
     }
 }
 
-/// Source path relative to `root` when it lives under it (lexical,
-/// component-wise `strip_prefix`, handling Windows `\\?\` verbatim
-/// prefix mismatches), verbatim otherwise. Registry sources and
-/// spawned canonical refs agree after normalization through this
-/// helper; the resolver's suffix/canonicalize tiers still match
-/// absolute registrations.
+/// Source path relative to `root` when it lives under it, verbatim
+/// otherwise. Delegates to [`crate::project_paths::project_relative_path_with_root`],
+/// which compares both sides lexically and then after resolving
+/// existing ancestors, so registry sources registered under a
+/// non-canonical spelling of the same explicit root (Windows 8.3
+/// short names, junctions/symlinks, verbatim prefixes, case) still
+/// yield project-relative canonical refs. Paths outside the root
+/// stay absolute; no CWD is consulted.
 pub(crate) fn project_relative_path_with_root(path: &Path, root: &Path) -> PathBuf {
-    if let Ok(rel) = path.strip_prefix(root) {
-        return rel.to_path_buf();
-    }
-    let p_stripped = crate::asset_storage::strip_windows_verbatim_prefix(path);
-    let r_stripped = crate::asset_storage::strip_windows_verbatim_prefix(root);
-    p_stripped
-        .strip_prefix(&r_stripped)
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|_| path.to_path_buf())
+    crate::project_paths::project_relative_path_with_root(path, root)
 }
 
 /// Legacy test-only wrapper: relativize against the current directory.
@@ -3483,6 +3477,208 @@ mod tests {
             "missing default must be diagnosed: {:?}",
             build.diagnostics
         );
+    }
+
+    /// Minimal registry with one Model root and its derived primitive
+    /// mesh (0/0) registered at `source`, enough for the canonical-ref
+    /// probe path used by the `p5441_*` tests below.
+    fn canonical_mesh_fixture(source: &Path) -> (AssetRegistry, AssetId) {
+        use crate::asset_database::{AssetMetadata, AssetType};
+        let root_id = AssetId::new();
+        let mesh0 = derive_sub_asset_id(root_id, "mesh", 0, Some(0));
+        let mut registry = AssetRegistry::new();
+        let meta = |id: AssetId, name: &str, ty: AssetType| {
+            AssetMetadata::new(
+                id,
+                name.to_string(),
+                ty,
+                source.to_path_buf(),
+                PathBuf::from(format!("Imported/{id}.asset")),
+            )
+        };
+        registry.register(meta(root_id, "tri", AssetType::Model), None);
+        registry.register(meta(mesh0, "Tri", AssetType::Mesh), None);
+        registry.add_dependency(root_id, mesh0);
+        (registry, mesh0)
+    }
+
+    fn normalized(s: &str) -> String {
+        s.replace('\\', "/")
+    }
+
+    #[test]
+    fn p5441_canonical_refs_agree_for_noncanonical_root_spellings() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw_root = temp.path().join("long_project_directory_name");
+        std::fs::create_dir_all(raw_root.join("assets/models")).unwrap();
+        std::fs::write(raw_root.join("assets/models/tri.glb"), b"glb").unwrap();
+        let paths = crate::project_paths::ProjectPaths::from_root(&raw_root).unwrap();
+
+        // Alias spelling of the SAME root: Windows 8.3 short path when
+        // available, otherwise a junction/symlink. Skip when the
+        // environment cannot produce one.
+        let mut link_guard: Option<PathBuf> = None;
+        #[cfg(windows)]
+        let alias_root = match crate::test_support::windows_short_path(&paths.project_root) {
+            Some(short) => short,
+            None => {
+                let link = temp.path().join("proj_alias");
+                if !crate::test_support::make_dir_alias(&link, &paths.project_root) {
+                    eprintln!("SKIP: no 8.3 short path and no junction available");
+                    return;
+                }
+                link_guard = Some(link.clone());
+                link
+            }
+        };
+        #[cfg(not(windows))]
+        let alias_root = {
+            let link = temp.path().join("proj_alias");
+            if !crate::test_support::make_dir_alias(&link, &paths.project_root) {
+                eprintln!("SKIP: symlink unavailable");
+                return;
+            }
+            link_guard = Some(link.clone());
+            link
+        };
+        assert_ne!(
+            alias_root, paths.project_root,
+            "alias spelling must differ from the canonical root"
+        );
+
+        let canonical_source = paths.project_root.join("assets/models/tri.glb");
+        let alias_source = alias_root.join("assets/models/tri.glb");
+        let want = "assets/models/tri.glb#mesh/0/primitive/0";
+
+        let (canon_registry, canon_mesh) = canonical_mesh_fixture(&canonical_source);
+        let canon_ref =
+            canonical_ref_for_asset_in_project(&canon_registry, canon_mesh, false, &paths)
+                .expect("canonical spelling must probe");
+        assert_eq!(normalized(&canon_ref), want);
+
+        let (alias_registry, alias_mesh) = canonical_mesh_fixture(&alias_source);
+        let alias_ref =
+            canonical_ref_for_asset_in_project(&alias_registry, alias_mesh, false, &paths)
+                .expect("non-canonical spelling of the same root must still probe");
+        assert_eq!(normalized(&alias_ref), want);
+        assert_eq!(normalized(&alias_ref), normalized(&canon_ref));
+        assert!(
+            !alias_ref.contains(&alias_root.to_string_lossy().replace('\\', "/")),
+            "ref must not leak the aliased absolute root: {alias_ref}"
+        );
+
+        // Both directions normalize to the same project-relative path,
+        // including a leaf that does not exist on disk yet.
+        assert_eq!(
+            project_relative_path_with_root(&alias_source, &paths.project_root),
+            PathBuf::from("assets/models/tri.glb")
+        );
+        assert_eq!(
+            project_relative_path_with_root(&canonical_source, &alias_root),
+            PathBuf::from("assets/models/tri.glb")
+        );
+        assert_eq!(
+            project_relative_path_with_root(
+                &alias_root.join("assets/models/not_yet_exported.glb"),
+                &paths.project_root
+            ),
+            PathBuf::from("assets/models/not_yet_exported.glb")
+        );
+
+        if let Some(link) = link_guard {
+            crate::test_support::remove_reparse_link(&link);
+        }
+    }
+
+    #[test]
+    fn p5441_canonical_refs_keep_outside_and_traversal_paths_external() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw_root = temp.path().join("proj");
+        std::fs::create_dir_all(raw_root.join("assets/models")).unwrap();
+        let paths = crate::project_paths::ProjectPaths::from_root(&raw_root).unwrap();
+
+        let outside_dir = temp.path().join("outside/models");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside = outside_dir.join("ext.glb");
+        std::fs::write(&outside, b"glb").unwrap();
+
+        assert_eq!(
+            project_relative_path_with_root(&outside, &paths.project_root),
+            outside,
+            "external asset must stay absolute"
+        );
+        let traversal = paths.project_root.join("..").join("outside/models/ext.glb");
+        assert_eq!(
+            project_relative_path_with_root(&traversal, &paths.project_root),
+            traversal,
+            "path traversal leaving the explicit root must stay external"
+        );
+
+        let (registry, mesh) = canonical_mesh_fixture(&outside);
+        let reference = canonical_ref_for_asset_in_project(&registry, mesh, false, &paths)
+            .expect("external asset keeps its existing canonical probe");
+        let expected_prefix =
+            crate::asset_database::normalize_source_path(&outside.to_string_lossy());
+        assert_eq!(
+            reference,
+            format!("{expected_prefix}#mesh/0/primitive/0"),
+            "external canonical ref stays anchored to its absolute source"
+        );
+        assert!(!reference.starts_with("assets/"));
+    }
+
+    #[test]
+    fn p5441_reparse_alias_leaving_root_stays_external() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw_root = temp.path().join("proj");
+        std::fs::create_dir_all(raw_root.join("assets")).unwrap();
+        let paths = crate::project_paths::ProjectPaths::from_root(&raw_root).unwrap();
+
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("ext.glb"), b"glb").unwrap();
+        let link = paths.project_root.join("assets/escape");
+        if !crate::test_support::make_dir_alias(&link, &outside_dir) {
+            eprintln!("SKIP: cannot create junction/symlink in this environment");
+            return;
+        }
+        let alias_source = link.join("ext.glb");
+        assert_eq!(
+            project_relative_path_with_root(&alias_source, &paths.project_root),
+            alias_source,
+            "a reparse alias that leaves the root must not become project-relative"
+        );
+        let (registry, mesh) = canonical_mesh_fixture(&alias_source);
+        let reference = canonical_ref_for_asset_in_project(&registry, mesh, false, &paths)
+            .expect("external asset keeps its existing canonical probe");
+        assert!(
+            !reference.starts_with("assets/escape"),
+            "reparse escape must not leak a project-relative ref: {reference}"
+        );
+
+        crate::test_support::remove_reparse_link(&link);
+    }
+
+    #[test]
+    fn p5441_dangling_reparse_inside_root_does_not_become_project_relative() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw_root = temp.path().join("proj");
+        std::fs::create_dir_all(raw_root.join("assets")).unwrap();
+        let paths = crate::project_paths::ProjectPaths::from_root(&raw_root).unwrap();
+        let link = paths.project_root.join("assets/dangling");
+        if !crate::test_support::make_dangling_alias(&link, &temp.path().join("missing_target")) {
+            eprintln!("SKIP: cannot create dangling junction/symlink in this environment");
+            return;
+        }
+
+        let unreachable = link.join("child.glb");
+        assert_eq!(
+            project_relative_path_with_root(&unreachable, &paths.project_root),
+            unreachable,
+            "a dangling reparse point must not be treated as a missing component"
+        );
+
+        crate::test_support::remove_reparse_link(&link);
     }
 
     #[test]
