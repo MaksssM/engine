@@ -20,13 +20,16 @@ use crate::{
         AssetKind, ObjMesh, PreviewMode, classify, count_assets, format_bytes, format_modified,
     },
     camera::CameraController,
-    commands::{Command as EditorCommand, DEFAULT_HISTORY_CAPACITY, HistoryManager},
+    commands::{
+        Command as EditorCommand, DEFAULT_HISTORY_CAPACITY, DetachEntityCommand, HistoryManager,
+        ReparentEntityCommand, is_descendant,
+    },
     core::components::{FolderGroup, Locked, Visible},
     dock::{DockAction, EditorTab, WorkspacePreset, editor_dock_style},
     ecs::Name,
     feedback::{
-        ConfirmDialog, DialogResult, NotificationManager, PendingAction, TooltipExt,
-        apply_feedback_styles,
+        ConfirmDialog, DialogResult, EditorHealthState, NotificationManager, PendingAction,
+        PreviewErrorTracker, TooltipExt, apply_feedback_styles, degraded_cause_for_error,
     },
     gltf_importer::{MaterialData, MeshBounds, MeshData, TextureData},
     icons::{IconSize, Icons},
@@ -81,6 +84,22 @@ fn clamp_clip_rects_to_target(
     clamped
 }
 
+/// Join diagnostic/warning reasons for a user-facing notification,
+/// truncating at a char boundary so a long list stays readable in a
+/// toast (full text remains in the Output Log).
+fn join_diagnostic_reasons(reasons: &[String]) -> String {
+    const MAX_NOTIFICATION_REASONS_LEN: usize = 240;
+    let joined = reasons.join("; ");
+    if joined.len() <= MAX_NOTIFICATION_REASONS_LEN {
+        return joined;
+    }
+    let mut end = MAX_NOTIFICATION_REASONS_LEN;
+    while !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &joined[..end])
+}
+
 /// Undo/redo decision for Ctrl+Z / Ctrl+Y chords. Ctrl+Shift+Z is redo:
 /// the shift check must come first, otherwise the plain Ctrl+Z branch
 /// shadows it and redo becomes unreachable. Exactly one action (or
@@ -89,6 +108,30 @@ fn clamp_clip_rects_to_target(
 enum HistoryShortcut {
     Undo,
     Redo,
+}
+
+/// Decision for a request that would replace the current scene
+/// (open / reload / new), shared by all entry points so the dirty
+/// confirmation workflow cannot be bypassed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenRequestDecision {
+    /// Scene is clean and no dialog is open: do it now.
+    ExecuteNow,
+    /// Scene is dirty: ask Save/Discard/Cancel first.
+    AskDirty,
+    /// A dialog is already open: refuse the new request and keep the
+    /// existing pending action intact.
+    RejectPendingKept,
+}
+
+pub(crate) fn open_request_decision(dirty: bool, dialog_open: bool) -> OpenRequestDecision {
+    if dialog_open {
+        OpenRequestDecision::RejectPendingKept
+    } else if dirty {
+        OpenRequestDecision::AskDirty
+    } else {
+        OpenRequestDecision::ExecuteNow
+    }
 }
 
 fn history_shortcut(
@@ -680,10 +723,20 @@ pub(crate) fn copy_import_closure(source: &Path, dest_dir: &Path) -> Result<Path
             Ok(())
         })();
         if let Err(error) = result {
+            let mut cleanup_failures: Vec<String> = Vec::new();
             for path in &copied {
-                let _ = fs::remove_file(path);
+                if let Err(e) = fs::remove_file(path) {
+                    cleanup_failures.push(format!("{}: {e}", path.display()));
+                }
             }
-            return Err(error);
+            return Err(if cleanup_failures.is_empty() {
+                error
+            } else {
+                format!(
+                    "{error} (cleanup of copied file(s) failed for: {})",
+                    cleanup_failures.join("; ")
+                )
+            });
         }
     }
 
@@ -912,7 +965,7 @@ fn apply_imported_source_rewrite(
     ids: &[crate::asset_database::AssetId],
     new_sources: &std::collections::HashMap<crate::asset_database::AssetId, PathBuf>,
     new: &Path,
-) -> usize {
+) -> Result<usize, String> {
     use crate::asset_database::AssetId;
     use std::collections::HashSet;
 
@@ -927,6 +980,7 @@ fn apply_imported_source_rewrite(
     }
 
     let count = ids.len();
+    let mut failures: Vec<String> = Vec::new();
     for id in ids {
         if let Some(mut stored) = registry.remove(*id) {
             stored.metadata.source_path = new_sources
@@ -946,14 +1000,31 @@ fn apply_imported_source_rewrite(
                     error = %conflict,
                     "rename re-registration conflicted; restoring the previous record"
                 );
-                let _ = registry.try_register(previous_metadata, None);
+                match registry.try_register(previous_metadata, None) {
+                    Ok(_) => failures.push(format!(
+                        "asset {id} re-registration conflicted ({conflict}); \
+                         previous record restored"
+                    )),
+                    Err(restore_error) => failures.push(format!(
+                        "asset {id} re-registration conflicted ({conflict}) and restoring \
+                         the previous record also failed ({restore_error})"
+                    )),
+                }
             }
         }
     }
     for (asset, dependency) in edges {
         registry.add_dependency(asset, dependency);
     }
-    count
+    if failures.is_empty() {
+        Ok(count)
+    } else {
+        Err(format!(
+            "source rewrite for {} asset(s) had failures: {}",
+            count,
+            failures.join("; ")
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -1262,20 +1333,17 @@ fn rename_imported_source_impl(
     if ids.is_empty() {
         return Ok(0);
     }
-    Ok(apply_imported_source_rewrite(
-        registry,
-        &ids,
-        &new_sources,
-        new,
-    ))
+    apply_imported_source_rewrite(registry, &ids, &new_sources, new)
 }
 
 /// Remove every registry asset imported from `source` вЂ” for a file,
 /// the dependency closure of its uniquely resolved Model root; for a
 /// folder, every Model root at/under it (plus other assets stored
-/// under it) and their closures вЂ” plus stored payloads (best
-/// effort). An ambiguous file resolution is an error and removes
-/// nothing. Live scene ref strings are NOT rewritten вЂ” they simply
+/// under it) and their closures вЂ” plus stored payloads. An ambiguous
+/// file resolution is an error and removes nothing. If removing a
+/// stored payload fails, registry entries are restored and an
+/// explicit error is returned (already-removed payloads are NOT
+/// restored; reimport repopulates them). Live scene ref strings are NOT rewritten вЂ” they simply
 /// become unresolved. Returns the number of removed registry assets.
 pub(crate) fn delete_imported_source(
     registry: &mut crate::asset_database::AssetRegistry,
@@ -1323,11 +1391,46 @@ pub(crate) fn delete_imported_source(
             }
         };
     let count = ids.len();
+    let mut removed_assets = Vec::with_capacity(count);
     for id in &ids {
-        registry.remove(*id);
+        if let Some(asset) = registry.remove(*id) {
+            removed_assets.push(asset);
+        }
     }
+    // Payload removal is part of the operation's outcome: it must
+    // never be silently ignored (a registry-only delete that leaves
+    // orphaned payloads must not report success).
+    let mut failures: Vec<String> = Vec::new();
     for id in &ids {
-        let _ = storage.remove_asset(*id);
+        if let Err(error) = storage.remove_asset(*id) {
+            failures.push(format!("{id}: {error}"));
+            break; // stop at the first failure: minimise payload loss
+        }
+    }
+    if !failures.is_empty() {
+        // Roll the registry back so the assets are visible again;
+        // payloads removed before the failure are gone for good and
+        // that must be stated explicitly, not hidden.
+        let mut rollback_failures: Vec<String> = Vec::new();
+        for asset in removed_assets {
+            let id = asset.metadata.id;
+            if let Err(conflict) = registry.try_register(asset.metadata, asset.data) {
+                rollback_failures.push(format!("{id}: {conflict:?}"));
+            }
+        }
+        let mut message = format!(
+            "delete failed: could not remove stored payload(s) [{}]. \
+             Registry entries were restored; payloads already removed \
+             before the failure are NOT restored \u{2014} reimport to repopulate.",
+            failures.join("; ")
+        );
+        if !rollback_failures.is_empty() {
+            message.push_str(&format!(
+                " ROLLBACK PARTIAL: registry restore failed for [{}].",
+                rollback_failures.join("; ")
+            ));
+        }
+        return Err(message);
     }
     Ok(count)
 }
@@ -1393,7 +1496,11 @@ fn instantiate_model_from_root_impl(
     }
     let count = build.nodes.len();
     let cmd = crate::commands::SpawnModelHierarchyCommand::new(model_name, build.nodes);
-    history.push(Box::new(cmd), world);
+    // A failed spawn must surface as an instantiation failure, not as
+    // a successful count with nothing (or a partial hierarchy) spawned.
+    history
+        .push(Box::new(cmd), world)
+        .map_err(|e| format!("model instantiation failed: {e}"))?;
     Ok(count)
 }
 
@@ -1902,7 +2009,11 @@ pub struct Editor {
     pub renaming: Option<(PathBuf, String)>,
     pub log_filter: String,
     pub log: Vec<(String, String)>,
-    pub scene_path: PathBuf,
+    /// Path of the currently open scene file, or `None` for a new
+    /// untitled scene that has never been saved. The single source of
+    /// truth for Save/Reload targets: set only by a successful load
+    /// or save, cleared by New Scene.
+    pub scene_path: Option<PathBuf>,
     pub project_paths: crate::project_paths::ProjectPaths,
     pub view_mode: ViewMode,
     pub orbit_target: Vec3,
@@ -1961,6 +2072,15 @@ pub struct Editor {
 
     // Feedback & Notifications
     pub notifications: NotificationManager,
+    /// Fail-stop health state: latched when a rollback fails and the
+    /// World/Registry may be inconsistent. Gates Save/Play/history/
+    /// scene replacement; never auto-clears (restart required).
+    pub health: EditorHealthState,
+    /// Last reported preview/viewport failure key, for once-per-failure
+    /// (not per-frame) preview diagnostics.
+    preview_errors: PreviewErrorTracker,
+    /// One-shot flag for the "viewport unavailable" warning.
+    viewport_prepare_failed: bool,
     pub confirm_dialog: Option<ConfirmDialog>,
 
     // Viewport interaction state
@@ -2009,6 +2129,215 @@ pub struct Editor {
     performance_panel_drawn: bool,
     /// Entity under the cursor, used for the hover highlight.
     pub hovered_entity: Option<Entity>,
+}
+
+/// Successful transactional load: the registered scene description
+/// (UIDs patched to the ones actually spawned), the live spawned
+/// entities in scene order, and non-fatal diagnostics collected on
+/// the way (unresolved refs, replaced entities that could not be
+/// despawned).
+#[derive(Debug)]
+pub(crate) struct LoadedScene {
+    pub scene: Scene,
+    pub spawned: Vec<Entity>,
+    pub warnings: Vec<String>,
+}
+
+/// Successful scene save: the serialized description, the live
+/// entity ids in the same order, and non-fatal ref diagnostics.
+#[derive(Debug)]
+pub(crate) struct SavedScene {
+    pub scene: Scene,
+    pub entity_ids: Vec<Entity>,
+    pub warnings: Vec<String>,
+}
+
+/// Result of one Save As attempt. Only `Saved` changes `scene_path`
+/// and `dirty`; `Cancelled`, `Failed` and `Blocked` leave both fields
+/// (and the previous file on disk) untouched.
+#[derive(Debug)]
+enum SaveAsOutcome {
+    Saved { target: PathBuf, saved: SavedScene },
+    Cancelled,
+    Failed(String),
+    Blocked(String),
+}
+
+/// Compute the duplication roots for a selection: selected entities
+/// whose ancestor chain contains no other selected entity.
+///
+/// Every selected entity's live `Parent` chain is validated first
+/// ([`crate::scene::check_parent_chain`]), so a cyclic hierarchy fails
+/// fast instead of hanging the ancestor climb; the climb itself also
+/// keeps a visited set as a defensive bound. Err means "duplicate
+/// nothing" — callers must not spawn any part of the selection.
+fn duplicate_roots(world: &World, selected: &[Entity]) -> Result<Vec<Entity>, String> {
+    for entity in selected {
+        crate::scene::check_parent_chain(world, *entity)
+            .map_err(|e| format!("cannot duplicate selection: {e}"))?;
+    }
+    let selected_set: std::collections::HashSet<Entity> = selected.iter().copied().collect();
+    let roots: Vec<Entity> = selected
+        .iter()
+        .copied()
+        .filter(|entity| {
+            let mut parent = world
+                .get::<crate::transform::Parent>(*entity)
+                .map(|value| value.0);
+            let mut visited = std::collections::HashSet::new();
+            while let Some(candidate) = parent {
+                if selected_set.contains(&candidate) {
+                    return false;
+                }
+                if !visited.insert(candidate) {
+                    // Unreachable after chain validation; never spin.
+                    return false;
+                }
+                parent = world
+                    .get::<crate::transform::Parent>(candidate)
+                    .map(|value| value.0);
+            }
+            true
+        })
+        .collect();
+    Ok(roots)
+}
+
+/// Collect `roots` and their descendants in parent-before-child DFS
+/// order (the order duplication relies on for parent indices).
+/// Iterative with a visited set: cyclic or shared subtrees terminate
+/// instead of recursing forever, and deep chains use heap, not stack.
+fn collect_subtree_ordered(world: &mut World, roots: &[Entity]) -> Vec<Entity> {
+    let mut ordered: Vec<Entity> = Vec::new();
+    let mut seen: std::collections::HashSet<Entity> = std::collections::HashSet::new();
+    let mut stack: Vec<Entity> = roots.iter().rev().copied().collect();
+    while let Some(entity) = stack.pop() {
+        if !seen.insert(entity) {
+            continue;
+        }
+        ordered.push(entity);
+        let children: Vec<Entity> = world
+            .query::<(Entity, &crate::transform::Parent)>()
+            .iter(world)
+            .filter_map(|(candidate, parent)| (parent.0 == entity).then_some(candidate))
+            .collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    ordered
+}
+
+/// Outliner label for an entity: its `Name`, or a stable fallback for
+/// scene-owned entities without one. `None` means the entity is not
+/// scene-owned (no `Name` and no `Uid`, e.g. the editor camera) and
+/// must not appear in the Outliner. Purely a display computation —
+/// never inserts a `Name` component into the ECS.
+fn outliner_display_name(world: &World, entity: Entity) -> Option<String> {
+    if let Some(name) = world.get::<Name>(entity) {
+        return Some(name.0.clone());
+    }
+    let uid = world.get::<crate::core::uid::Uid>(entity).copied()?;
+    Some(crate::scene::unnamed_entity_name(Some(uid)))
+}
+
+/// Scene-owned children of `entity`, regardless of whether the parent
+/// or the children carry a `Name`.
+fn outliner_children(world: &mut World, entity: Entity) -> Vec<Entity> {
+    world
+        .query::<(Entity, &crate::transform::Parent)>()
+        .iter(world)
+        .filter_map(|(child, p)| {
+            (p.0 == entity && crate::scene::is_scene_owned_entity(world, child)).then_some(child)
+        })
+        .collect()
+}
+
+/// Root-level scene-owned entities for the Outliner: entities whose
+/// parent is absent or not scene-owned (dangling/non-scene parents
+/// stay visible as roots instead of hiding the whole subtree).
+fn outliner_root_entities(world: &mut World, sort: &str) -> Vec<Entity> {
+    let mut items: Vec<(Entity, String, Option<Entity>, String)> = world
+        .query::<(
+            Entity,
+            Option<&Name>,
+            Option<&crate::core::uid::Uid>,
+            Option<&crate::transform::Parent>,
+            Option<&FolderGroup>,
+        )>()
+        .iter(world)
+        .filter_map(|(e, name, uid, parent, group)| {
+            let label = match name {
+                Some(name) => name.0.clone(),
+                None => crate::scene::unnamed_entity_name(uid.copied()),
+            };
+            (name.is_some() || uid.is_some()).then_some((
+                e,
+                label,
+                parent.map(|p| p.0),
+                group.map(|g| g.0.clone()).unwrap_or_else(|| "Actor".into()),
+            ))
+        })
+        .collect();
+
+    match sort {
+        "Name" => items.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())),
+        "Type" => items.sort_by(|a, b| a.3.cmp(&b.3)),
+        _ => {}
+    }
+
+    let owned: std::collections::HashSet<Entity> = items.iter().map(|item| item.0).collect();
+    items
+        .iter()
+        .filter(|item| match item.2 {
+            None => true,
+            Some(parent) => !owned.contains(&parent),
+        })
+        .map(|item| item.0)
+        .collect()
+}
+
+/// Maximum Outliner nesting depth rendered as rows. Deeper levels are
+/// replaced by a diagnostic `Truncated` row instead of recursing (or
+/// iterating) without bound; the traversal itself is iterative.
+pub(crate) const OUTLINER_MAX_DEPTH: usize = 128;
+
+/// One display decision of the iterative Outliner traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutlinerRow {
+    /// Draw the entity at this depth.
+    Node(Entity, usize),
+    /// Entity already visited in this traversal (cycle): diagnostic row.
+    Cycle(Entity, usize),
+    /// Depth limit reached: diagnostic row instead of descending.
+    Truncated(Entity, usize),
+}
+
+/// Flatten the Outliner tree into display rows with an explicit stack
+/// and a visited set: cyclic links yield a `Cycle` row and stop, and
+/// nesting beyond [`OUTLINER_MAX_DEPTH`] yields a `Truncated` row.
+/// Never recurses, so neither cycles nor deep chains can hang the UI
+/// thread or overflow the stack.
+fn outliner_rows(world: &mut World, roots: &[Entity]) -> Vec<OutlinerRow> {
+    let mut rows: Vec<OutlinerRow> = Vec::new();
+    let mut visited: std::collections::HashSet<Entity> = std::collections::HashSet::new();
+    let mut stack: Vec<(Entity, usize)> = roots.iter().rev().map(|&root| (root, 0)).collect();
+    while let Some((entity, depth)) = stack.pop() {
+        if !visited.insert(entity) {
+            rows.push(OutlinerRow::Cycle(entity, depth));
+            continue;
+        }
+        if depth > OUTLINER_MAX_DEPTH {
+            rows.push(OutlinerRow::Truncated(entity, depth));
+            continue;
+        }
+        rows.push(OutlinerRow::Node(entity, depth));
+        let children = outliner_children(world, entity);
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1));
+        }
+    }
+    rows
 }
 
 impl Editor {
@@ -2066,7 +2395,7 @@ impl Editor {
             renaming: None,
             log_filter: String::new(),
             log: vec![("INFO".into(), "Editor session started".into())],
-            scene_path: project_paths.default_scene_path.clone(),
+            scene_path: Some(project_paths.default_scene_path.clone()),
             project_paths: project_paths.clone(),
             view_mode: layout.view_mode,
             orbit_target: Vec3::ZERO,
@@ -2125,6 +2454,9 @@ impl Editor {
             pending_instantiate_model: None,
             pending_reimport_asset: None,
             notifications: NotificationManager::default(),
+            health: EditorHealthState::default(),
+            preview_errors: PreviewErrorTracker::default(),
+            viewport_prepare_failed: false,
             confirm_dialog: None,
             gizmo_interaction: None,
             gizmo_drag_start: None,
@@ -2177,6 +2509,146 @@ impl Editor {
     fn mark_dirty(&mut self) {
         self.dirty = true;
         self.mark_world_modified();
+    }
+
+    /// Surface a failed command operation to the user (Output Log +
+    /// error notification). `HistoryManager` already logs via tracing;
+    /// this is the visible editor-side counterpart so a failure is
+    /// never silent and never presented as success.
+    fn report_command_error(&mut self, title: &str, message: &str) {
+        self.log.push(("ERROR".into(), message.to_string()));
+        self.notifications.error(title, message.to_string());
+        self.check_rollback_failure(message);
+    }
+
+    /// Latch the fail-stop degraded state (first cause wins) and
+    /// surface it as a persistent banner + error notification. Later
+    /// causes are still written to the Output Log, but the latched
+    /// cause is never replaced or auto-cleared.
+    fn enter_degraded(&mut self, cause: String) {
+        if self.health.enter_degraded(cause.clone()) {
+            tracing::error!("editor degraded: {cause}");
+            self.log.push(("ERROR".into(), cause.clone()));
+            self.notifications.error(
+                "Editor Degraded",
+                format!(
+                    "{cause} Editor is now in a safe degraded state: \
+                     save/play/history/scene changes are blocked. \
+                     Restart the editor to recover."
+                ),
+            );
+        } else {
+            self.log.push((
+                "ERROR".into(),
+                format!("additional rollback failure: {cause}"),
+            ));
+        }
+    }
+
+    /// If `message` is a rollback failure that may have left the
+    /// World/Registry inconsistent, enter the degraded state.
+    fn check_rollback_failure(&mut self, message: &str) {
+        if let Some(cause) = degraded_cause_for_error(message) {
+            self.enter_degraded(cause);
+        }
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.health.is_degraded()
+    }
+
+    pub fn degraded_cause(&self) -> Option<&str> {
+        self.health.cause()
+    }
+
+    /// Surface a degraded-gate refusal as status + log + error toast.
+    fn report_gate_error(&mut self, message: String) {
+        self.status = message.clone();
+        self.log.push(("ERROR".into(), message.clone()));
+        self.notifications.error("Editor Degraded", message);
+    }
+
+    /// Report a preview/viewport failure once per distinct failure
+    /// (not once per frame). A successful preview clears the key so
+    /// a later recurrence is reported again.
+    fn report_preview_error(&mut self, key: String, message: String) {
+        if self.preview_errors.should_report(&key) {
+            tracing::warn!("{message}");
+            self.log.push(("WARN".into(), message.clone()));
+            self.notifications
+                .warning("Asset Preview Unavailable", message);
+        }
+    }
+
+    fn clear_preview_error(&mut self) {
+        self.preview_errors.clear();
+    }
+
+    /// Single push dispatch for every user entry point.
+    ///
+    /// Marks the scene dirty only when the command actually executed
+    /// and was recorded in history. On validation/execution failure
+    /// nothing is recorded, dirty/world-modified are left alone, and
+    /// the error is reported visibly. Returns whether the command
+    /// was applied, so callers can gate success-only side effects
+    /// (selection changes, success toasts) on real success.
+    fn push_command(&mut self, command: Box<dyn EditorCommand>, world: &mut World) -> bool {
+        if let Err(e) = self.health.gate("Scene changes") {
+            self.report_command_error("Editor Degraded", &e);
+            return false;
+        }
+        match self.history.push(command, world) {
+            Ok(()) => {
+                self.mark_dirty();
+                true
+            }
+            Err(e) => {
+                self.report_command_error("Operation Failed", &e);
+                false
+            }
+        }
+    }
+
+    /// Single undo dispatch for every user entry point (keyboard,
+    /// menu, toolbar, history panel). Dirty is set only when the
+    /// history actually applied a command (`Some(name)`); an empty
+    /// history leaves dirty/world-modified alone, and a failed undo
+    /// reports an error instead of silently dropping the command.
+    fn undo_history(&mut self, world: &mut World) -> Option<String> {
+        if let Err(e) = self.health.gate("Undo") {
+            self.report_command_error("Editor Degraded", &e);
+            return None;
+        }
+        match self.history.undo(world) {
+            Ok(Some(name)) => {
+                self.mark_dirty();
+                Some(name)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                self.report_command_error("Undo Failed", &e);
+                None
+            }
+        }
+    }
+
+    /// Single redo dispatch (see [`Self::undo_history`]).
+    fn redo_history(&mut self, world: &mut World) -> Option<String> {
+        if let Err(e) = self.health.gate("Redo") {
+            self.report_command_error("Editor Degraded", &e);
+            return None;
+        }
+        match self.history.redo(world) {
+            Ok(Some(name)) => {
+                self.mark_dirty();
+                Some(name)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                self.report_command_error("Redo Failed", &e);
+                None
+            }
+        }
     }
     pub fn apply_view_camera(&mut self, world: &mut World) {
         if self.view_mode != self.last_view_mode {
@@ -2625,15 +3097,35 @@ impl Editor {
                     result.diagnostics.len(),
                     result.warnings.len()
                 ));
-                self.notifications.success(
-                    "Asset Reimported",
-                    format!(
+                if result.diagnostics.is_empty() && result.warnings.is_empty() {
+                    let message = format!(
                         "Reimported {} ({} diagnostic(s), {} warning(s))",
                         path.file_name().unwrap_or_default().to_string_lossy(),
                         result.diagnostics.len(),
                         result.warnings.len()
-                    ),
-                );
+                    );
+                    self.notifications.success("Asset Reimported", message);
+                } else {
+                    // Diagnostics/warnings were produced: the import
+                    // completed, but reporting plain success would
+                    // hide them from the user. Name the reasons here;
+                    // full detail is in the Output Log above.
+                    let mut reasons: Vec<String> = result
+                        .diagnostics
+                        .iter()
+                        .map(|d| format!("{:?}: {}", d.kind, d.message))
+                        .collect();
+                    reasons.extend(result.warnings.iter().cloned());
+                    let message = format!(
+                        "Reimported {} ({} diagnostic(s), {} warning(s)): {}",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        result.diagnostics.len(),
+                        result.warnings.len(),
+                        join_diagnostic_reasons(&reasons),
+                    );
+                    self.notifications
+                        .warning("Reimported With Warnings", message);
+                }
             }
             Err(err) => {
                 self.log
@@ -2695,7 +3187,21 @@ impl Editor {
         // Re-render at the size and camera the viewport panel reported this
         // frame. `draw_ui` only needs the stable texture id.
         if self.viewport_panel_drawn {
-            let _ = self.prepare_viewport_texture(renderer, world, render_snapshot, asset_database);
+            match self.prepare_viewport_texture(renderer, world, render_snapshot, asset_database) {
+                Some(_) => self.viewport_prepare_failed = false,
+                None => {
+                    if !self.viewport_prepare_failed {
+                        self.viewport_prepare_failed = true;
+                        let message = "Viewport rendering is unavailable right now; \
+                                       the 3D view will stay blank until it recovers. \
+                                       See the Output Log if this persists."
+                            .to_string();
+                        tracing::warn!("{message}");
+                        self.log.push(("WARN".into(), message.clone()));
+                        self.notifications.warning("Viewport Unavailable", message);
+                    }
+                }
+            }
         }
         let device = &renderer.device;
         let queue = &renderer.queue;
@@ -2796,17 +3302,13 @@ impl Editor {
 
         match history_action {
             Some(HistoryShortcut::Undo) => {
-                if let Some(name) = self.history.undo(world) {
-                    // History edits bypass `mark_dirty`, so flag the frame here: the
-                    // viewport must re-extract instead of reusing this frame's snapshot.
-                    self.world_modified_this_frame = true;
+                if let Some(name) = self.undo_history(world) {
                     self.notifications
                         .info(format!("Undo: {}", name), "History");
                 }
             }
             Some(HistoryShortcut::Redo) => {
-                if let Some(name) = self.history.redo(world) {
-                    self.world_modified_this_frame = true;
+                if let Some(name) = self.redo_history(world) {
                     self.notifications
                         .info(format!("Redo: {}", name), "History");
                 }
@@ -2843,8 +3345,7 @@ impl Editor {
         // Process pending asset-open requests (e.g. "Open in Scene Editor" button
         // in the Asset Preview panel, which runs outside the world-consuming code path).
         if let Some(path) = self.open_asset_pending.take() {
-            self.current_workspace = WorkspacePreset::LevelEditing;
-            self.load_scene_from_path(world, &path, &asset_database.registry);
+            self.request_open_scene(world, &path, &asset_database.registry);
         }
 
         // Process pending model instantiation requests: ensure the
@@ -2928,6 +3429,10 @@ impl Editor {
                                             ));
                                         }
                                     }
+                                    let import_warning_count =
+                                        imported.as_ref().map_or(0, |result| {
+                                            result.diagnostics.len() + result.warnings.len()
+                                        });
                                     match instantiate_model_from_root_in_project(
                                         world,
                                         &mut self.history,
@@ -2945,12 +3450,20 @@ impl Editor {
                                             self.log_info(&format!(
                                                 "Instantiated model '{model_name}' ({count} entities)"
                                             ));
-                                            self.notifications.success(
-                                                "Model Instantiated",
-                                                format!(
-                                                    "Added '{model_name}' with {count} entity(ies) to scene"
-                                                ),
+                                            let message = format!(
+                                                "Added '{model_name}' with {count} entity(ies) to scene"
                                             );
+                                            if import_warning_count > 0 {
+                                                self.notifications.warning(
+                                                    "Model Instantiated With Warnings",
+                                                    format!(
+                                                        "{message} ({import_warning_count} import warning(s); see log)"
+                                                    ),
+                                                );
+                                            } else {
+                                                self.notifications
+                                                    .success("Model Instantiated", message);
+                                            }
                                         }
                                         Err(err) => {
                                             self.log.push((
@@ -3018,13 +3531,13 @@ impl Editor {
                         .engine_tooltip("Play", "Start simulation mode", None)
                         .clicked()
                     {
-                        let was_editor = world
-                            .get_resource::<crate::core::resources::EngineMode>()
-                            .copied()
-                            == Some(crate::core::resources::EngineMode::Editor);
-                        crate::core::lifecycle::GameLoop::set_playing(world, true);
-                        if was_editor {
-                            self.notifications.info("Simulation", "Play mode activated");
+                        if let Err(e) = self.health.gate("Play") {
+                            self.report_gate_error(e);
+                        } else {
+                            // No success toast here: the app-level play
+                            // sync confirms (or refuses) the transition
+                            // and reports failures itself.
+                            crate::core::lifecycle::GameLoop::set_playing(world, true);
                         }
                     }
                     if ui
@@ -3036,19 +3549,10 @@ impl Editor {
                         .engine_tooltip("Stop", "Stop simulation", None)
                         .clicked()
                     {
-                        let was_playing = matches!(
-                            world
-                                .get_resource::<crate::core::resources::EngineMode>()
-                                .copied(),
-                            Some(
-                                crate::core::resources::EngineMode::Playing
-                                    | crate::core::resources::EngineMode::Paused
-                            )
-                        );
+                        // Stop stays available while degraded (safe
+                        // direction). The app sync reports failures;
+                        // no success toast before it confirms.
                         crate::core::lifecycle::GameLoop::set_playing(world, false);
-                        if was_playing {
-                            self.notifications.info("Simulation", "Simulation stopped");
-                        }
                     }
                     ui.separator();
                     // Menu buttons with icons
@@ -3073,14 +3577,7 @@ impl Editor {
                                         .button(format!("{} New Scene", Icons::FILE_BLANK))
                                         .clicked()
                                     {
-                                        if self.dirty {
-                                            self.confirm_dialog =
-                                                Some(ConfirmDialog::unsaved_changes(
-                                                    PendingAction::NewScene,
-                                                ));
-                                        } else {
-                                            self.new_scene(world);
-                                        }
+                                        self.request_new_scene(world);
                                         ui.close();
                                     }
                                     if ui
@@ -3088,6 +3585,10 @@ impl Editor {
                                         .clicked()
                                     {
                                         self.save_scene(world, &asset_database.registry);
+                                        ui.close();
+                                    }
+                                    if ui.button(format!("{} Save As...", Icons::SAVE)).clicked() {
+                                        self.save_scene_as(world, &asset_database.registry);
                                         ui.close();
                                     }
                                     if ui
@@ -3106,23 +3607,53 @@ impl Editor {
                                     {
                                         let pbr_path =
                                             self.project_paths.pbr_validation_scene_path.clone();
-                                        if !pbr_path.exists() {
+                                        let mut proceed = pbr_path.exists();
+                                        if !proceed {
                                             // If the file does not exist on disk yet, write the default validation scene
-                                            if let Ok(ron_str) =
-                                                crate::scene::Scene::pbr_validation_scene().to_ron()
+                                            match crate::scene::Scene::pbr_validation_scene()
+                                                .to_ron()
                                             {
-                                                if let Some(parent) = pbr_path.parent() {
-                                                    let _ = std::fs::create_dir_all(parent);
+                                                Ok(ron_str) => {
+                                                    match crate::atomic_file::atomic_write(
+                                                        &pbr_path,
+                                                        ron_str.as_bytes(),
+                                                    ) {
+                                                        Ok(()) => proceed = true,
+                                                        Err(error) => {
+                                                            let message = format!(
+                                                                "could not write PBR validation scene {}: {error}",
+                                                                pbr_path.display()
+                                                            );
+                                                            self.log.push((
+                                                                "ERROR".into(),
+                                                                message.clone(),
+                                                            ));
+                                                            self.notifications.error(
+                                                                "PBR Validation Scene Failed",
+                                                                message,
+                                                            );
+                                                        }
+                                                    }
                                                 }
-                                                let _ = std::fs::write(&pbr_path, ron_str);
+                                                Err(error) => {
+                                                    let message = format!(
+                                                        "could not serialize PBR validation scene: {error}"
+                                                    );
+                                                    self.log.push(("ERROR".into(), message.clone()));
+                                                    self.notifications.error(
+                                                        "PBR Validation Scene Failed",
+                                                        message,
+                                                    );
+                                                }
                                             }
                                         }
-                                        self.load_scene_from_path(
-                                            world,
-                                            &pbr_path,
-                                            &asset_database.registry,
-                                        );
-                                        self.log_info("Loaded PBR Validation Scene");
+                                        if proceed {
+                                            self.request_open_scene(
+                                                world,
+                                                &pbr_path,
+                                                &asset_database.registry,
+                                            );
+                                        }
                                         ui.close();
                                     }
                                     ui.separator();
@@ -3131,13 +3662,23 @@ impl Editor {
                                         .clicked()
                                     {
                                         self.dock_state = Some(dock_state.clone());
-                                        self.save_layout();
+                                        let saved = self.save_layout();
                                         self.dock_state = None;
-                                        self.status = "Layout saved".into();
-                                        self.notifications.success(
-                                            "Layout Saved",
-                                            "Saved window dock layout configuration",
-                                        );
+                                        if saved {
+                                            self.status = "Layout saved".into();
+                                            self.notifications.success(
+                                                "Layout Saved",
+                                                "Saved window dock layout configuration",
+                                            );
+                                        } else {
+                                            let message = "Layout save failed: could not \
+                                                           persist the editor layout; \
+                                                           see the Output Log"
+                                                .to_string();
+                                            self.status = message.clone();
+                                            self.log.push(("ERROR".into(), message.clone()));
+                                            self.notifications.error("Layout Save Failed", message);
+                                        }
                                         ui.close();
                                     }
                                     if ui
@@ -3181,8 +3722,7 @@ impl Editor {
                                         )
                                         .clicked()
                                     {
-                                        if let Some(name) = self.history.undo(world) {
-                                            self.mark_dirty();
+                                        if let Some(name) = self.undo_history(world) {
                                             self.log_info(&format!("Undo: {}", name));
                                         }
                                         ui.close();
@@ -3214,8 +3754,7 @@ impl Editor {
                                         )
                                         .clicked()
                                     {
-                                        if let Some(name) = self.history.redo(world) {
-                                            self.mark_dirty();
+                                        if let Some(name) = self.redo_history(world) {
                                             self.log_info(&format!("Redo: {}", name));
                                         }
                                         ui.close();
@@ -3388,13 +3927,15 @@ impl Editor {
                                         .clicked()
                                     {
                                         self.log.push((
-                                            "INFO".into(),
-                                            "Build Lighting completed (0 static lights baked)"
+                                            "WARN".into(),
+                                            "Build Lighting requested but lighting baking is \
+                                             not implemented in this editor build; nothing was baked"
                                                 .into(),
                                         ));
-                                        self.notifications.success(
-                                            "Lighting Built",
-                                            "Static lighting baked successfully (0 warnings)",
+                                        self.notifications.warning(
+                                            "Build Not Available",
+                                            "Lighting baking is not implemented in this editor \
+                                             build; nothing was baked",
                                         );
                                         ui.close();
                                     }
@@ -3403,24 +3944,31 @@ impl Editor {
                                         .clicked()
                                     {
                                         self.log.push((
-                                            "INFO".into(),
-                                            "NavMesh generated (1 polygon island, 24 nodes)".into(),
+                                            "WARN".into(),
+                                            "Build Navigation Mesh requested but navmesh \
+                                             generation is not implemented in this editor build; \
+                                             nothing was generated"
+                                                .into(),
                                         ));
-                                        self.notifications.success(
-                                            "NavMesh Built",
-                                            "Generated 1 polygon island (24 nodes)",
+                                        self.notifications.warning(
+                                            "Build Not Available",
+                                            "Navigation mesh generation is not implemented in \
+                                             this editor build; nothing was generated",
                                         );
                                         ui.close();
                                     }
                                     if ui.button(format!("{} Build All", Icons::COMPILE)).clicked()
                                     {
                                         self.log.push((
-                                            "INFO".into(),
-                                            "Full scene build completed successfully".into(),
+                                            "WARN".into(),
+                                            "Build All requested but scene building is \
+                                             not implemented in this editor build; nothing was built"
+                                                .into(),
                                         ));
-                                        self.notifications.success(
-                                            "Build Complete",
-                                            "Lighting, navigation, and geometry built",
+                                        self.notifications.warning(
+                                            "Build Not Available",
+                                            "Scene building (lighting/navigation/geometry) is \
+                                             not implemented in this editor build; nothing was built",
                                         );
                                         ui.close();
                                     }
@@ -3591,8 +4139,7 @@ impl Editor {
                         )
                         .clicked()
                     {
-                        if let Some(name) = self.history.undo(world) {
-                            self.mark_dirty();
+                        if let Some(name) = self.undo_history(world) {
                             self.log_info(&format!("Undo: {}", name));
                         }
                     }
@@ -3629,8 +4176,7 @@ impl Editor {
                         )
                         .clicked()
                     {
-                        if let Some(name) = self.history.redo(world) {
-                            self.mark_dirty();
+                        if let Some(name) = self.redo_history(world) {
                             self.log_info(&format!("Redo: {}", name));
                         }
                     }
@@ -3796,6 +4342,24 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.style_mut().spacing.item_spacing.x = 8.0;
+
+                    // Persistent degraded-state banner: visible for as
+                    // long as dangerous operations stay gated.
+                    if let Some(cause) = self.health.cause() {
+                        ui.label(
+                            RichText::new(format!("{} DEGRADED", Icons::WARN))
+                                .size(11.0)
+                                .color(Color32::from_rgb(240, 80, 80)),
+                        )
+                        .engine_tooltip(
+                            "Editor Degraded",
+                            format!(
+                                "{cause} Save/play/history/scene changes are blocked until the editor is restarted."
+                            ),
+                            None,
+                        );
+                        ui.separator();
+                    }
 
                     // Scene save / dirty indicator
                     if self.dirty {
@@ -4083,40 +4647,74 @@ impl Editor {
                             ConfirmDialog::DeleteEntities { targets, .. } => {
                                 use crate::commands::{CompositeCommand, DespawnEntityCommand};
 
-                                let target_count = targets.len();
-                                if target_count == 1 {
+                                // Filter targets to only "roots" - entities whose parents are not in the selection.
+                                // This prevents double-deleting subtrees when both a parent and its children are selected.
+                                let target_set: std::collections::HashSet<Entity> =
+                                    targets.iter().copied().collect();
+                                let root_targets: Vec<Entity> = targets
+                                    .iter()
+                                    .filter(|&&e| match world.get::<Parent>(e) {
+                                        Some(p) => !target_set.contains(&p.0),
+                                        None => true,
+                                    })
+                                    .copied()
+                                    .collect();
+
+                                let target_count = root_targets.len();
+                                let mut applied = false;
+                                if root_targets.len() == 1 {
                                     // Single entity deletion
-                                    if let Some(cmd) = DespawnEntityCommand::new(world, targets[0])
-                                    {
-                                        self.history.push(Box::new(cmd), world);
+                                    match DespawnEntityCommand::new(world, root_targets[0]) {
+                                        Some(cmd) => {
+                                            applied = self.push_command(Box::new(cmd), world);
+                                        }
+                                        None => {
+                                            self.report_command_error(
+                                                "Delete Failed",
+                                                "could not build a delete command for the selected actor",
+                                            );
+                                        }
                                     }
-                                } else {
-                                    // Multiple entities - use composite command
+                                } else if !root_targets.is_empty() {
+                                    // Multiple entities - use composite command.
+                                    // Composite execute rolls back already
+                                    // applied subcommands on failure, so a
+                                    // failed composite deletes nothing.
                                     let mut composite = CompositeCommand::new(format!(
                                         "Delete {} Actors",
-                                        target_count
+                                        root_targets.len()
                                     ));
-                                    for e in &targets {
+                                    for e in &root_targets {
                                         if let Some(cmd) = DespawnEntityCommand::new(world, *e) {
                                             composite.add(Box::new(cmd));
                                         }
                                     }
                                     if !composite.is_empty() {
-                                        self.history.push(Box::new(composite), world);
+                                        applied = self.push_command(Box::new(composite), world);
+                                    } else {
+                                        self.report_command_error(
+                                            "Delete Failed",
+                                            "could not build delete commands for the selected actors",
+                                        );
                                     }
                                 }
 
-                                self.selected = None;
-                                self.selected_entities.clear();
-                                self.mark_dirty();
-                                self.status = format!("Deleted {} actor(s)", target_count);
-                                self.notifications.warning(
-                                    "Actor Deleted",
-                                    format!(
-                                        "Permanently removed {} actor(s) from scene",
-                                        targets.len()
-                                    ),
-                                );
+                                // Success side effects (selection clear,
+                                // status, toast) only when the delete was
+                                // actually applied; push_command already
+                                // marked dirty and reported errors.
+                                if applied {
+                                    self.selected = None;
+                                    self.selected_entities.clear();
+                                    self.status = format!("Deleted {} actor(s)", target_count);
+                                    self.notifications.warning(
+                                        "Actor Deleted",
+                                        format!(
+                                            "Permanently removed {} actor(s) from scene",
+                                            targets.len()
+                                        ),
+                                    );
+                                }
                             }
                             ConfirmDialog::DeleteContent { path, .. } => {
                                 let name = path
@@ -4142,6 +4740,7 @@ impl Editor {
                                         // registrations for the deleted
                                         // file; live scene refs to it
                                         // are left untouched (unresolved).
+                                        let mut cleanup_error: Option<String> = None;
                                         match crate::asset_storage::AssetStorage::new(
                                             self.project_paths.storage_config(),
                                         ) {
@@ -4160,6 +4759,7 @@ impl Editor {
                                                                 path.display()
                                                             ),
                                                         ));
+                                                        cleanup_error = Some(e);
                                                         0
                                                     }
                                                 };
@@ -4198,12 +4798,31 @@ impl Editor {
                                                         path.display()
                                                     ),
                                                 ));
+                                                cleanup_error = Some(format!(
+                                                    "could not open asset storage: {error}"
+                                                ));
                                             }
                                         }
-                                        self.notifications.warning(
-                                            "Resource Deleted",
-                                            format!("Permanently deleted '{name}'"),
-                                        );
+                                        match cleanup_error {
+                                            Some(e) => {
+                                                let message = format!(
+                                                    "Deleted '{name}' but imported-asset cleanup failed: {e}. \
+                                                     The file is deleted; registry/payload state may be stale - \
+                                                     restart the editor or reimport to repair."
+                                                );
+                                                self.status = message.clone();
+                                                self.log.push(("ERROR".into(), message.clone()));
+                                                self.notifications
+                                                    .error("Delete Partially Failed", message);
+                                                self.check_rollback_failure(&e);
+                                            }
+                                            None => {
+                                                self.notifications.warning(
+                                                    "Resource Deleted",
+                                                    format!("Permanently deleted '{name}'"),
+                                                );
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         self.status = format!("Failed to delete {name}: {e}");
@@ -4220,42 +4839,31 @@ impl Editor {
                         let saved = self.save_scene(world, &asset_database.registry);
                         if saved {
                             if let ConfirmDialog::UnsavedChanges { action } = dialog {
-                                match action {
-                                    PendingAction::LoadScene => {
-                                        self.load_scene(world, &asset_database.registry)
-                                    }
-                                    PendingAction::NewScene => self.new_scene(world),
-                                    PendingAction::ResetLayout => {
-                                        self.dock_state =
-                                            Some(self.current_workspace.create_dock_state());
-                                    }
-                                }
+                                self.execute_pending_action(
+                                    action,
+                                    world,
+                                    &asset_database.registry,
+                                );
                             }
                             close_dialog = true;
                         } else {
+                            // Save failed: keep the dialog (and its
+                            // pending action) open and do not execute.
                             self.log.push((
                                 "WARN".into(),
-                                "Reload cancelled because the scene could not be saved".into(),
+                                "Pending action cancelled because the scene could not be saved"
+                                    .into(),
                             ));
                             self.notifications.warning(
-                                "Reload Cancelled",
-                                "The scene was not reloaded because saving failed",
+                                "Action Cancelled",
+                                "The pending action was not executed because saving failed",
                             );
                             self.confirm_dialog = Some(dialog);
                         }
                     }
                     DialogResult::DiscardAndProceed => {
                         if let ConfirmDialog::UnsavedChanges { action } = dialog {
-                            match action {
-                                PendingAction::LoadScene => {
-                                    self.load_scene(world, &asset_database.registry)
-                                }
-                                PendingAction::NewScene => self.new_scene(world),
-                                PendingAction::ResetLayout => {
-                                    self.dock_state =
-                                        Some(self.current_workspace.create_dock_state());
-                                }
-                            }
+                            self.execute_pending_action(action, world, &asset_database.registry);
                         }
                         close_dialog = true;
                     }
@@ -4292,45 +4900,33 @@ impl Editor {
         } else {
             return;
         };
-        let selected_set: std::collections::HashSet<Entity> = selected.iter().copied().collect();
-        let roots: Vec<Entity> = selected
-            .iter()
-            .copied()
-            .filter(|entity| {
-                let mut parent = world
-                    .get::<crate::transform::Parent>(*entity)
-                    .map(|value| value.0);
-                while let Some(candidate) = parent {
-                    if selected_set.contains(&candidate) {
-                        return false;
-                    }
-                    parent = world
-                        .get::<crate::transform::Parent>(candidate)
-                        .map(|value| value.0);
-                }
-                true
-            })
-            .collect();
-        let mut ordered = Vec::new();
-        fn collect_subtree(world: &mut World, entity: Entity, ordered: &mut Vec<Entity>) {
-            if ordered.contains(&entity) {
+        // Cyclic ancestor chains fail here, before anything is spawned.
+        let roots = match duplicate_roots(world, &selected) {
+            Ok(roots) => roots,
+            Err(e) => {
+                self.log.push(("ERROR".into(), e.clone()));
+                self.notifications.error("Duplicate Failed", e.clone());
+                self.status = format!("Duplicate failed: {e}");
                 return;
             }
-            ordered.push(entity);
-            let children: Vec<Entity> = world
-                .query::<(Entity, &crate::transform::Parent)>()
-                .iter(world)
-                .filter_map(|(candidate, parent)| (parent.0 == entity).then_some(candidate))
-                .collect();
-            for child in children {
-                collect_subtree(world, child, ordered);
-            }
-        }
-        for root in roots {
-            collect_subtree(world, root, &mut ordered);
-        }
+        };
+        let ordered = collect_subtree_ordered(world, &roots);
         if ordered.is_empty() {
             return;
+        }
+        // A cycle strictly inside the collected subtree (below the
+        // selected roots) is not caught by the ancestor check above;
+        // validate every collected entity before spawning anything so
+        // a broken subtree is never duplicated as if it were valid.
+        for entity in &ordered {
+            if let Err(e) = crate::scene::check_parent_chain(world, *entity) {
+                let message = format!("cannot duplicate selection: {e}");
+                self.log.push(("ERROR".into(), message.clone()));
+                self.notifications
+                    .error("Duplicate Failed", message.clone());
+                self.status = format!("Duplicate failed: {message}");
+                return;
+            }
         }
         let indices: std::collections::HashMap<Entity, usize> = ordered
             .iter()
@@ -4382,26 +4978,26 @@ impl Editor {
             })
             .collect();
         let command = crate::commands::SpawnModelHierarchyCommand::new("Selection", nodes);
-        self.history.push(Box::new(command), world);
+        // On failure push_command has already reported the error and
+        // recorded nothing; do not fall through to the previous undo
+        // entry or present the duplicate as successful.
+        if !self.push_command(Box::new(command), world) {
+            return;
+        }
         let Some(command) = self.history.last_undo_command().and_then(|command| {
             command
                 .as_any()
                 .downcast_ref::<crate::commands::SpawnModelHierarchyCommand>()
         }) else {
-            self.log.push((
-                "ERROR".into(),
-                "Duplicate failed to create an undoable command".into(),
-            ));
-            self.notifications.error(
+            self.report_command_error(
                 "Duplicate Failed",
-                "The selected hierarchy could not be duplicated",
+                "Duplicate failed to create an undoable command",
             );
             return;
         };
         let new_entities = command.spawned_entities().to_vec();
         self.selected_entities = new_entities.iter().copied().collect();
         self.selected = new_entities.first().copied();
-        self.mark_dirty();
         self.status = format!("Duplicated {} entities", new_entities.len());
         self.notifications.info(
             "Actor Duplicated",
@@ -4918,7 +5514,7 @@ impl Editor {
                                 start_transform,
                                 current_transform,
                             ) {
-                                self.history.push(Box::new(cmd), world);
+                                self.push_command(Box::new(cmd), world);
                             }
                         }
                     }
@@ -5326,8 +5922,7 @@ impl Editor {
         let kind = classify(path);
         match kind {
             AssetKind::Scene => {
-                self.load_scene_from_path(world, path, registry);
-                self.log_info("Loaded scene from Content Browser");
+                self.request_open_scene(world, path, registry);
             }
             AssetKind::Folder => {
                 self.navigate_content(path.to_path_buf());
@@ -5352,217 +5947,297 @@ impl Editor {
         path: &Path,
         registry: &crate::asset_database::AssetRegistry,
     ) {
-        let scene = match std::fs::read_to_string(path) {
-            Ok(source) => match Scene::from_ron_validated(&source) {
-                Ok(scene) => scene,
-                Err(error) => {
-                    let message = format!("Failed to load scene '{}': {error}", path.display());
-                    self.status = message.clone();
-                    self.log.push(("ERROR".into(), message.clone()));
-                    self.notifications.error("Scene Load Failed", message);
-                    return;
-                }
-            },
-            Err(error) => {
-                let message = format!("Failed to read scene '{}': {error}", path.display());
+        if let Err(e) = self.health.gate("Scene load") {
+            self.report_gate_error(e);
+            return;
+        }
+        match Self::load_scene_transaction(world, path, registry, &self.project_paths) {
+            Err(message) => {
                 self.status = message.clone();
                 self.log.push(("ERROR".into(), message.clone()));
-                self.notifications.error("Scene Load Failed", message);
-                return;
-            }
-        };
-        // Validation and parsing are complete before any live-world mutation.
-        {
-            for diagnostic in
-                collect_scene_ref_diagnostics_in_project(&scene, registry, &self.project_paths)
-            {
-                self.log.push((
-                    "WARN".into(),
-                    format!(
-                        "Scene ref diagnostic on '{}' ({}): {:?} -> {}",
-                        diagnostic.entity_name,
-                        diagnostic.slot,
-                        diagnostic.raw_ref,
-                        diagnostic.status
-                    ),
-                ));
-                tracing::warn!(
-                    entity = %diagnostic.entity_name,
-                    slot = diagnostic.slot,
-                    raw_ref = %diagnostic.raw_ref,
-                    status = %diagnostic.status,
-                    "unresolved scene ref on load"
-                );
-            }
-            let entities: Vec<Entity> = world
-                .query_filtered::<Entity, (
-                    bevy_ecs::query::With<Transform>,
-                    bevy_ecs::query::With<Name>,
-                )>()
-                .iter(world)
-                .collect();
-            if let Some(conflict) = scene.entities.iter().enumerate().find_map(|(index, item)| {
-                item.uid.and_then(|uid| {
-                    world
-                        .get_resource::<crate::core::resources::PersistentIdRegistry>()
-                        .and_then(|ids| ids.resolve(uid))
-                        .filter(|entity| !entities.contains(entity))
-                        .map(|entity| {
-                            format!("entity {index} UID {uid} is already registered by {entity:?}")
-                        })
-                })
-            }) {
-                self.status = format!("Scene load rejected: {conflict}");
-                self.log.push(("ERROR".into(), self.status.clone()));
                 self.notifications
-                    .error("Scene Load Failed", self.status.clone());
-                return;
+                    .error("Scene Load Failed", message.clone());
+                self.check_rollback_failure(&message);
             }
-            // Keep the old entities alive while the replacement is staged. Their
-            // registry entries are released only after the collision preflight above.
-            let old_uids: Vec<(Entity, crate::core::uid::Uid)> = entities
-                .iter()
-                .filter_map(|entity| {
-                    world
-                        .get::<crate::core::uid::Uid>(*entity)
-                        .copied()
-                        .map(|uid| (*entity, uid))
-                })
-                .collect();
-            if let Some(mut persistent_ids) =
+            Ok(loaded) => {
+                for warning in &loaded.warnings {
+                    self.log.push(("WARN".into(), warning.clone()));
+                    tracing::warn!("{warning}");
+                }
+                let count = loaded.spawned.len();
+                // Commit editor-side scene identity only now that the
+                // world replacement succeeded: a failed load keeps the
+                // previous active path, selection, and history intact.
+                self.scene_path = Some(path.to_path_buf());
+                self.selected = None;
+                self.selected_entities.clear();
+                self.hovered_entity = None;
+                self.history.clear();
+                self.dirty = false;
+                self.mark_world_modified();
+                self.status = "Loaded".into();
+                self.log
+                    .push(("INFO".into(), format!("Loaded scene with {count} actor(s)")));
+                if loaded.warnings.is_empty() {
+                    self.notifications.info(
+                        "Scene Reloaded",
+                        format!(
+                            "Restored {count} actor(s) from {}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    );
+                } else {
+                    self.notifications.warning(
+                        "Scene Loaded With Warnings",
+                        format!(
+                            "Restored {count} actor(s) from {} with {} warning(s): {}",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            loaded.warnings.len(),
+                            join_diagnostic_reasons(&loaded.warnings),
+                        ),
+                    );
+                }
+                // Register the loaded scene with the SceneManager (via
+                // App, which owns it) so Play snapshots/restores exactly
+                // this scene instead of the startup scene.
+                let key = path.to_string_lossy().into_owned();
+                self.manager_scene_key = Some(key.clone());
+                self.pending_scene_sync = Some((key, loaded.scene, loaded.spawned));
+            }
+        }
+    }
+
+    /// Undo a staged scene spawn: release staged UIDs, despawn the
+    /// staged entities, then re-register the old UID mappings.
+    /// Returns every rollback error (empty on full success); the
+    /// caller folds them into the returned error and the Editor
+    /// latches its degraded state when any are present.
+    fn rollback_staged_scene_load(
+        world: &mut World,
+        spawned_entities: &[Entity],
+        spawned_uids: &[crate::core::uid::Uid],
+        old_uids: &[(Entity, crate::core::uid::Uid)],
+    ) -> Vec<String> {
+        let mut rollback_errors = Vec::new();
+        for (spawned, spawned_uid) in spawned_entities
+            .iter()
+            .copied()
+            .zip(spawned_uids.iter().copied())
+            .rev()
+        {
+            if let Some(mut ids) =
                 world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
             {
-                for (_, uid) in &old_uids {
-                    persistent_ids.unregister(*uid);
-                }
+                ids.unregister(spawned_uid);
             }
-            let count = scene.entities.len();
-            let mut spawned_entities = Vec::with_capacity(count);
-            let mut spawned_uids = Vec::with_capacity(count);
-
-            for item in &scene.entities {
-                let mut t = Transform::from_translation(Vec3::from_array(item.translation));
-                t.rotation = glam::Quat::from_array(item.rotation);
-                t.scale = Vec3::from_array(item.scale);
-                let uid = item.uid.unwrap_or_else(crate::core::uid::Uid::new);
-
-                let mut entity_cmds = world.spawn((
-                    Name(item.name.clone()),
-                    t,
-                    uid,
-                    crate::core::components::Visible(item.visible),
-                    crate::core::components::Locked(item.locked),
-                ));
-
-                if let Some(ref folder) = item.folder {
-                    entity_cmds.insert(crate::core::components::FolderGroup(folder.clone()));
-                }
-                if let Some(ref mf) = item.components.mesh_filter {
-                    entity_cmds.insert(mf.clone());
-                }
-                if let Some(ref mr) = item.components.mesh_renderer {
-                    entity_cmds.insert(mr.clone());
-                }
-                if let Some(cam) = item.components.camera {
-                    entity_cmds.insert(cam);
-                }
-                if let Some(light) = item.components.light {
-                    entity_cmds.insert(light);
-                }
-
-                let entity = entity_cmds.id();
-                spawned_entities.push(entity);
-                spawned_uids.push(uid);
-
-                if let Some(mut persistent_ids) =
-                    world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
-                {
-                    if persistent_ids.register(uid, entity).is_err() {
-                        drop(persistent_ids);
-                        for (spawned, spawned_uid) in spawned_entities
-                            .iter()
-                            .copied()
-                            .zip(spawned_uids.iter().copied())
-                            .rev()
-                        {
-                            if let Some(mut ids) = world
-                                .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
-                            {
-                                ids.unregister(spawned_uid);
-                            }
-                            let _ = world.despawn(spawned);
-                        }
-                        if let Some(mut ids) =
-                            world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
-                        {
-                            for (old_entity, old_uid) in &old_uids {
-                                let _ = ids.register(*old_uid, *old_entity);
-                            }
-                        }
-                        let message = format!(
-                            "Scene load rejected: persistent UID {uid} could not be registered"
-                        );
-                        self.status = message.clone();
-                        self.log.push(("ERROR".into(), message.clone()));
-                        self.notifications.error("Scene Load Failed", message);
-                        return;
-                    }
-                }
+            if !world.despawn(spawned) {
+                rollback_errors.push(format!("could not despawn staged entity {spawned:?}"));
             }
-
-            // Restore parent-child hierarchy
-            for (idx, item) in scene.entities.iter().enumerate() {
-                if let Some(parent_idx) = item.parent {
-                    if parent_idx < spawned_entities.len() {
-                        let child_entity = spawned_entities[idx];
-                        let parent_entity = spawned_entities[parent_idx];
-                        world
-                            .entity_mut(child_entity)
-                            .insert(crate::transform::Parent(parent_entity));
-                    }
-                }
-            }
-
-            // Commit the replacement only after every new UID registered and
-            // all hierarchy links were restored successfully.
-            for (old_entity, _) in old_uids {
-                let _ = world.despawn(old_entity);
-            }
-
-            // The scene replaced the world, so re-extract even when the new
-            // scene has no renderables and sync reports nothing inserted.
-            self.mark_world_modified();
-            self.dirty = false;
-            self.status = "Loaded".into();
-            self.log
-                .push(("INFO".into(), format!("Loaded scene with {count} actor(s)")));
-            self.notifications.info(
-                "Scene Reloaded",
-                format!(
-                    "Restored {count} actor(s) from {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ),
-            );
-            // Register the loaded scene with the SceneManager (via
-            // App, which owns it) so Play snapshots/restores exactly
-            // this scene instead of the startup scene. The stashed
-            // scene's UIDs are patched to the ones actually spawned
-            // (missing UIDs got fresh ones above).
-            let key = path.to_string_lossy().into_owned();
-            let mut registered_scene = scene.clone();
-            for (entity, uid) in registered_scene
-                .entities
-                .iter_mut()
-                .zip(spawned_uids.iter())
-            {
-                entity.uid = Some(*uid);
-            }
-            self.manager_scene_key = Some(key.clone());
-            self.pending_scene_sync = Some((key, registered_scene, spawned_entities.clone()));
-
-            // Clear undo/redo history on scene load
-            self.history.clear();
         }
+        for (old_entity, old_uid) in old_uids {
+            if let Some(mut ids) =
+                world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+                && let Err(error) = ids.register(*old_uid, *old_entity)
+            {
+                rollback_errors.push(format!(
+                    "could not restore UID {old_uid} -> {old_entity:?}: {error:?}"
+                ));
+            }
+        }
+        rollback_errors
+    }
+
+    /// Transactional scene load: parse, validate, and UID-preflight
+    /// before touching the live world; spawn the replacement staged
+    /// while the old scene is still alive; only then despawn the old
+    /// scene-owned entities. On any pre-commit failure the staged
+    /// entities are rolled back and the old UID mappings restored
+    /// (errors collected and reported, never swallowed).
+    fn load_scene_transaction(
+        world: &mut World,
+        path: &Path,
+        registry: &crate::asset_database::AssetRegistry,
+        project_paths: &crate::project_paths::ProjectPaths,
+    ) -> Result<LoadedScene, String> {
+        let source = std::fs::read_to_string(path)
+            .map_err(|error| format!("Failed to read scene '{}': {error}", path.display()))?;
+        let scene = Scene::from_ron_validated(&source)
+            .map_err(|error| format!("Failed to load scene '{}': {error}", path.display()))?;
+
+        let mut warnings = Vec::new();
+        for diagnostic in collect_scene_ref_diagnostics_in_project(&scene, registry, project_paths)
+        {
+            warnings.push(format!(
+                "Scene ref diagnostic on '{}' ({}): {:?} -> {}",
+                diagnostic.entity_name, diagnostic.slot, diagnostic.raw_ref, diagnostic.status
+            ));
+        }
+
+        let old_entities: Vec<Entity> = world
+            .query::<Entity>()
+            .iter(world)
+            .filter(|entity| crate::scene::is_scene_owned_entity(world, *entity))
+            .collect();
+        let old_uids: Vec<(Entity, crate::core::uid::Uid)> = old_entities
+            .iter()
+            .filter_map(|entity| {
+                world
+                    .get::<crate::core::uid::Uid>(*entity)
+                    .copied()
+                    .map(|uid| (*entity, uid))
+            })
+            .collect();
+
+        // UID preflight: compute the final UID of every incoming
+        // entity (fresh ones for entities without a stored UID) and
+        // verify validity, intra-scene uniqueness, and freedom from
+        // conflicts outside the replaceable old scene. After this
+        // passes, registration cannot conflict with the old scene or
+        // itself, so the staged spawn below has no rollback-conflict
+        // window.
+        let mut final_uids: Vec<crate::core::uid::Uid> = Vec::with_capacity(scene.entities.len());
+        let mut seen_uids = std::collections::HashSet::new();
+        for (index, item) in scene.entities.iter().enumerate() {
+            let uid = match item.uid {
+                Some(uid) => uid,
+                None => loop {
+                    let fresh = crate::core::uid::Uid::new();
+                    let taken = seen_uids.contains(&fresh)
+                        || world
+                            .get_resource::<crate::core::resources::PersistentIdRegistry>()
+                            .and_then(|ids| ids.resolve(fresh))
+                            .is_some_and(|existing| !old_entities.contains(&existing));
+                    if !taken {
+                        break fresh;
+                    }
+                },
+            };
+            if !uid.is_valid() {
+                return Err(format!(
+                    "Scene load rejected: entity {index} has an invalid persistent UID"
+                ));
+            }
+            if !seen_uids.insert(uid) {
+                return Err(format!(
+                    "Scene load rejected: entity {index} duplicates persistent UID {uid}"
+                ));
+            }
+            if let Some(existing) = world
+                .get_resource::<crate::core::resources::PersistentIdRegistry>()
+                .and_then(|ids| ids.resolve(uid))
+                && !old_entities.contains(&existing)
+            {
+                return Err(format!(
+                    "Scene load rejected: entity {index} UID {uid} is already registered by {existing:?}"
+                ));
+            }
+            final_uids.push(uid);
+        }
+
+        if let Some(mut persistent_ids) =
+            world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+        {
+            for (_, uid) in &old_uids {
+                persistent_ids.unregister(*uid);
+            }
+        }
+
+        let mut spawned_entities: Vec<Entity> = Vec::with_capacity(scene.entities.len());
+        let mut spawned_uids: Vec<crate::core::uid::Uid> = Vec::with_capacity(scene.entities.len());
+        let mut failure: Option<String> = None;
+        for (item, uid) in scene.entities.iter().zip(final_uids.iter().copied()) {
+            let mut t = Transform::from_translation(Vec3::from_array(item.translation));
+            t.rotation = glam::Quat::from_array(item.rotation);
+            t.scale = Vec3::from_array(item.scale);
+            let mut entity_cmds = world.spawn((
+                Name(item.name.clone()),
+                t,
+                uid,
+                crate::core::components::Visible(item.visible),
+                crate::core::components::Locked(item.locked),
+            ));
+            if let Some(ref folder) = item.folder {
+                entity_cmds.insert(crate::core::components::FolderGroup(folder.clone()));
+            }
+            if let Some(ref mf) = item.components.mesh_filter {
+                entity_cmds.insert(mf.clone());
+            }
+            if let Some(ref mr) = item.components.mesh_renderer {
+                entity_cmds.insert(mr.clone());
+            }
+            if let Some(cam) = item.components.camera {
+                entity_cmds.insert(cam);
+            }
+            if let Some(light) = item.components.light {
+                entity_cmds.insert(light);
+            }
+            let entity = entity_cmds.id();
+            let registered =
+                match world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>() {
+                    Some(mut persistent_ids) => persistent_ids.register(uid, entity),
+                    None => Ok(()),
+                };
+            spawned_entities.push(entity);
+            spawned_uids.push(uid);
+            if let Err(error) = registered {
+                failure = Some(format!(
+                    "persistent UID {uid} could not be registered: {error:?}"
+                ));
+                break;
+            }
+        }
+
+        if let Some(message) = failure {
+            // Rollback: release staged UIDs first (so restoring the
+            // old mappings can never conflict with staged ones),
+            // despawn staged entities, then re-register the old
+            // mappings. Every rollback error is collected into the
+            // returned message instead of being swallowed.
+            let rollback_errors = Self::rollback_staged_scene_load(
+                world,
+                &spawned_entities,
+                &spawned_uids,
+                &old_uids,
+            );
+            return Err(if rollback_errors.is_empty() {
+                format!("Scene load rejected: {message}")
+            } else {
+                format!(
+                    "Scene load rejected: {message}; ROLLBACK FAILED: {}",
+                    rollback_errors.join("; ")
+                )
+            });
+        }
+
+        // Parent indices were bounds-checked by Scene::validate and
+        // every entity spawned above, so indexing cannot fail here.
+        for (idx, item) in scene.entities.iter().enumerate() {
+            if let Some(parent_idx) = item.parent {
+                let child_entity = spawned_entities[idx];
+                let parent_entity = spawned_entities[parent_idx];
+                world
+                    .entity_mut(child_entity)
+                    .insert(crate::transform::Parent(parent_entity));
+            }
+        }
+
+        // Commit: despawn the old scene-owned entities only after
+        // the replacement is fully staged and linked.
+        for old in &old_entities {
+            if !world.despawn(*old) {
+                warnings.push(format!("could not despawn replaced scene entity {old:?}"));
+            }
+        }
+
+        let mut registered_scene = scene;
+        for (entity, uid) in registered_scene.entities.iter_mut().zip(final_uids.iter()) {
+            entity.uid = Some(*uid);
+        }
+        Ok(LoadedScene {
+            scene: registered_scene,
+            spawned: spawned_entities,
+            warnings,
+        })
     }
 
     /// Draw the Asset Preview panel (central panel in Asset Editing workspace).
@@ -5705,83 +6380,90 @@ impl Editor {
         }
     }
 
-    fn preview_texture_viewport(&mut self, ui: &mut egui::Ui, data: &[u8]) {
-        if let Ok(decoded) = image::load_from_memory(data) {
-            let rgba = decoded.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-            let texture = ui.ctx().load_texture(
-                "asset_preview_texture",
-                color_image,
-                egui::TextureOptions::LINEAR,
-            );
-            let available = ui.available_size();
-            let aspect = size[0] as f32 / size[1] as f32;
-            let (w, h) = if available.x / available.y > aspect {
-                (
-                    available.y * aspect * self.texture_zoom,
-                    available.y * self.texture_zoom,
-                )
-            } else {
-                (
-                    available.x * self.texture_zoom,
-                    available.x / aspect * self.texture_zoom,
-                )
-            };
-            let rect = ui
-                .allocate_exact_size(egui::vec2(w, h), Sense::click_and_drag())
-                .0;
-            // Checkerboard background
-            let painter = ui.painter_at(rect);
-            let square = 16.0_f32;
-            for x in (0..rect.width() as usize).step_by(square as usize * 2) {
-                for y in (0..rect.height() as usize).step_by(square as usize * 2) {
-                    let r = egui::Rect::from_min_size(
-                        rect.min + egui::vec2(x as f32, y as f32),
-                        egui::vec2(square, square),
-                    );
-                    painter.rect_filled(r, 0.0, Color32::from_rgb(50, 53, 58));
-                    let r2 = egui::Rect::from_min_size(
-                        rect.min + egui::vec2(x as f32 + square, y as f32 + square),
-                        egui::vec2(square, square),
-                    );
-                    painter.rect_filled(r2, 0.0, Color32::from_rgb(50, 53, 58));
+    fn preview_texture_viewport(&mut self, ui: &mut egui::Ui, path: &Path, data: &[u8]) {
+        match image::load_from_memory(data) {
+            Ok(decoded) => {
+                self.clear_preview_error();
+                let rgba = decoded.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                let texture = ui.ctx().load_texture(
+                    "asset_preview_texture",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                let available = ui.available_size();
+                let aspect = size[0] as f32 / size[1] as f32;
+                let (w, h) = if available.x / available.y > aspect {
+                    (
+                        available.y * aspect * self.texture_zoom,
+                        available.y * self.texture_zoom,
+                    )
+                } else {
+                    (
+                        available.x * self.texture_zoom,
+                        available.x / aspect * self.texture_zoom,
+                    )
+                };
+                let rect = ui
+                    .allocate_exact_size(egui::vec2(w, h), Sense::click_and_drag())
+                    .0;
+                // Checkerboard background
+                let painter = ui.painter_at(rect);
+                let square = 16.0_f32;
+                for x in (0..rect.width() as usize).step_by(square as usize * 2) {
+                    for y in (0..rect.height() as usize).step_by(square as usize * 2) {
+                        let r = egui::Rect::from_min_size(
+                            rect.min + egui::vec2(x as f32, y as f32),
+                            egui::vec2(square, square),
+                        );
+                        painter.rect_filled(r, 0.0, Color32::from_rgb(50, 53, 58));
+                        let r2 = egui::Rect::from_min_size(
+                            rect.min + egui::vec2(x as f32 + square, y as f32 + square),
+                            egui::vec2(square, square),
+                        );
+                        painter.rect_filled(r2, 0.0, Color32::from_rgb(50, 53, 58));
+                    }
                 }
-            }
-            ui.put(
-                rect,
-                egui::Image::new(&texture).fit_to_exact_size(rect.size()),
-            );
-            if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
-                if rect.contains(hover_pos) {
-                    let local = hover_pos - rect.min;
-                    let tex_x = (local.x / rect.width() * size[0] as f32) as usize;
-                    let tex_y = (local.y / rect.height() * size[1] as f32) as usize;
-                    if tex_x < size[0] && tex_y < size[1] {
-                        let idx = (tex_y * size[0] + tex_x) * 4;
-                        let raw = rgba.as_raw();
-                        if idx + 3 < raw.len() {
-                            let r = raw[idx];
-                            let g = raw[idx + 1];
-                            let b = raw[idx + 2];
-                            let a = raw[idx + 3];
-                            ui.ctx().debug_painter().text(
-                                hover_pos + egui::vec2(12.0, -20.0),
-                                egui::Align2::LEFT_BOTTOM,
-                                format!("RGBA: {r}, {g}, {b}, {a}"),
-                                egui::FontId::proportional(11.0),
-                                Color32::WHITE,
-                            );
+                ui.put(
+                    rect,
+                    egui::Image::new(&texture).fit_to_exact_size(rect.size()),
+                );
+                if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    if rect.contains(hover_pos) {
+                        let local = hover_pos - rect.min;
+                        let tex_x = (local.x / rect.width() * size[0] as f32) as usize;
+                        let tex_y = (local.y / rect.height() * size[1] as f32) as usize;
+                        if tex_x < size[0] && tex_y < size[1] {
+                            let idx = (tex_y * size[0] + tex_x) * 4;
+                            let raw = rgba.as_raw();
+                            if idx + 3 < raw.len() {
+                                let r = raw[idx];
+                                let g = raw[idx + 1];
+                                let b = raw[idx + 2];
+                                let a = raw[idx + 3];
+                                ui.ctx().debug_painter().text(
+                                    hover_pos + egui::vec2(12.0, -20.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    format!("RGBA: {r}, {g}, {b}, {a}"),
+                                    egui::FontId::proportional(11.0),
+                                    Color32::WHITE,
+                                );
+                            }
                         }
                     }
                 }
             }
-        } else {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Failed to decode image").color(Color32::from_rgb(220, 100, 100)),
+            Err(error) => {
+                let message = format!("Failed to decode image {}: {error}", path.display());
+                self.report_preview_error(
+                    format!("texture-decode|{}|{error}", path.display()),
+                    message.clone(),
                 );
-            });
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(message).color(Color32::from_rgb(220, 100, 100)));
+                });
+            }
         }
     }
 
@@ -5867,29 +6549,34 @@ impl Editor {
     }
 
     fn preview_texture_state(editor: &mut Editor, ui: &mut egui::Ui, path: &Path) {
-        if let Ok(data) = std::fs::read(path) {
-            // Show zoom controls
-            ui.horizontal(|ui| {
-                ui.label("Zoom:");
-                ui.add(
-                    egui::DragValue::new(&mut editor.texture_zoom)
-                        .speed(0.01)
-                        .range(0.1..=10.0)
-                        .suffix("x"),
+        match std::fs::read(path) {
+            Ok(data) => {
+                // Show zoom controls
+                ui.horizontal(|ui| {
+                    ui.label("Zoom:");
+                    ui.add(
+                        egui::DragValue::new(&mut editor.texture_zoom)
+                            .speed(0.01)
+                            .range(0.1..=10.0)
+                            .suffix("x"),
+                    );
+                    if ui.button("Reset").clicked() {
+                        editor.texture_zoom = 1.0;
+                    }
+                });
+                ui.add_space(4.0);
+                editor.preview_texture_viewport(ui, path, &data);
+            }
+            Err(error) => {
+                let message = format!("Failed to read texture file {}: {error}", path.display());
+                editor.report_preview_error(
+                    format!("texture-read|{}|{error}", path.display()),
+                    message.clone(),
                 );
-                if ui.button("Reset").clicked() {
-                    editor.texture_zoom = 1.0;
-                }
-            });
-            ui.add_space(4.0);
-            editor.preview_texture_viewport(ui, &data);
-        } else {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Failed to read texture file")
-                        .color(Color32::from_rgb(220, 100, 100)),
-                );
-            });
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(message).color(Color32::from_rgb(220, 100, 100)));
+                });
+            }
         }
     }
 
@@ -5910,6 +6597,7 @@ impl Editor {
 
         match mesh_result {
             Ok(mesh) => {
+                editor.clear_preview_error();
                 // Show zoom control
                 ui.horizontal(|ui| {
                     ui.label("Zoom:");
@@ -5935,85 +6623,101 @@ impl Editor {
                 editor.preview_mesh_viewport(ui, &mesh);
             }
             Err(error) => {
+                let message = format!(
+                    "Failed to parse 3D model {}: {error} (supported: glTF, GLB, OBJ)",
+                    path.display()
+                );
+                editor.report_preview_error(
+                    format!("model|{}|{error}", path.display()),
+                    message.clone(),
+                );
                 ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Failed to parse 3D model: {error} (supported: glTF, GLB, OBJ)"
-                        ))
-                        .color(Color32::from_rgb(220, 100, 100)),
-                    );
+                    ui.label(RichText::new(message).color(Color32::from_rgb(220, 100, 100)));
                 });
             }
         }
     }
 
-    fn preview_material_state(_editor: &mut Editor, ui: &mut egui::Ui, path: &Path) {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            let mut buffer = content.clone();
-            ui.vertical(|ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new("Material Preview").strong());
-                ui.add_space(8.0);
-                // Simple sphere placeholder
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(200.0, 200.0), Sense::hover());
-                let painter = ui.painter_at(rect);
-                let center = rect.center();
-                let radius = 80.0;
-                painter.circle_filled(center, radius, Color32::from_rgb(180, 140, 100));
-                painter.circle_stroke(
-                    center,
-                    radius,
-                    Stroke::new(2.0_f32, Color32::from_rgb(100, 80, 60)),
+    fn preview_material_state(editor: &mut Editor, ui: &mut egui::Ui, path: &Path) {
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                editor.clear_preview_error();
+                let mut buffer = content.clone();
+                ui.vertical(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Material Preview").strong());
+                    ui.add_space(8.0);
+                    // Simple sphere placeholder
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(200.0, 200.0), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    let center = rect.center();
+                    let radius = 80.0;
+                    painter.circle_filled(center, radius, Color32::from_rgb(180, 140, 100));
+                    painter.circle_stroke(
+                        center,
+                        radius,
+                        Stroke::new(2.0_f32, Color32::from_rgb(100, 80, 60)),
+                    );
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Raw Content:").strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut buffer)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        });
+                });
+            }
+            Err(error) => {
+                let message = format!("Failed to read material file {}: {error}", path.display());
+                editor.report_preview_error(
+                    format!("material-read|{}|{error}", path.display()),
+                    message.clone(),
                 );
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Raw Content:").strong());
-                egui::ScrollArea::vertical()
-                    .max_height(200.0)
-                    .show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(message).color(Color32::from_rgb(220, 100, 100)));
+                });
+            }
+        }
+    }
+
+    fn preview_script_state(editor: &mut Editor, ui: &mut egui::Ui, path: &Path) {
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                editor.clear_preview_error();
+                let mut buffer = content.clone();
+                ui.vertical(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Script Preview").strong());
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut buffer)
                                 .font(egui::TextStyle::Monospace)
                                 .desired_width(f32::INFINITY)
+                                .desired_rows(30)
                                 .interactive(false),
                         );
                     });
-            });
-        } else {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Failed to read material file")
-                        .color(Color32::from_rgb(220, 100, 100)),
-                );
-            });
-        }
-    }
-
-    fn preview_script_state(_editor: &mut Editor, ui: &mut egui::Ui, path: &Path) {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            let mut buffer = content.clone();
-            ui.vertical(|ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new("Script Preview").strong());
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut buffer)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(30)
-                            .interactive(false),
-                    );
                 });
-            });
-        } else {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Failed to read script file")
-                        .color(Color32::from_rgb(220, 100, 100)),
+            }
+            Err(error) => {
+                let message = format!("Failed to read script file {}: {error}", path.display());
+                editor.report_preview_error(
+                    format!("script-read|{}|{error}", path.display()),
+                    message.clone(),
                 );
-            });
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(message).color(Color32::from_rgb(220, 100, 100)));
+                });
+            }
         }
     }
 
@@ -6021,9 +6725,25 @@ impl Editor {
         Self::preview_script_state(_editor, ui, path); // Same as script for now
     }
 
-    fn preview_audio_state(_editor: &mut Editor, ui: &mut egui::Ui, path: &Path) {
+    fn preview_audio_state(editor: &mut Editor, ui: &mut egui::Ui, path: &Path) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let metadata = std::fs::metadata(path).ok();
+        let metadata = match std::fs::metadata(path) {
+            Ok(m) => {
+                editor.clear_preview_error();
+                Some(m)
+            }
+            Err(error) => {
+                let message = format!("Failed to read audio file {}: {error}", path.display());
+                editor.report_preview_error(
+                    format!("audio-read|{}|{error}", path.display()),
+                    message.clone(),
+                );
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(message).color(Color32::from_rgb(220, 100, 100)));
+                });
+                return;
+            }
+        };
         let size = metadata.map(|m| m.len()).unwrap_or(0);
         ui.centered_and_justified(|ui| {
             ui.vertical_centered(|ui| {
@@ -6890,13 +7610,16 @@ impl Editor {
         };
         match result {
             Err(e) => {
+                let message = format!("could not delete {}: {e}", path.display());
                 self.log
                     .push(("ERROR".into(), format!("Delete failed: {e}")));
+                self.notifications.error("Delete Failed", message);
             }
             Ok(()) => {
                 // Drop imported-source registrations for the deleted
                 // file; live scene refs to it are left in place and
                 // simply become unresolved.
+                let mut cleanup_error: Option<String> = None;
                 match crate::asset_storage::AssetStorage::new(self.project_paths.storage_config()) {
                     Ok(mut storage) => {
                         let removed = match delete_imported_source(
@@ -6913,6 +7636,7 @@ impl Editor {
                                         path.display()
                                     ),
                                 ));
+                                cleanup_error = Some(e);
                                 0
                             }
                         };
@@ -6951,7 +7675,19 @@ impl Editor {
                                 path.display()
                             ),
                         ));
+                        cleanup_error = Some(format!("could not open asset storage: {error}"));
                     }
+                }
+                if let Some(e) = cleanup_error {
+                    let message = format!(
+                        "Deleted '{}' but imported-asset cleanup failed: {e}. \
+                         The file is deleted; registry/payload state may be stale - \
+                         restart the editor or reimport to repair.",
+                        path.display()
+                    );
+                    self.log.push(("ERROR".into(), message.clone()));
+                    self.notifications.error("Delete Partially Failed", message);
+                    self.check_rollback_failure(&e);
                 }
             }
         }
@@ -7066,44 +7802,39 @@ impl Editor {
         });
         ui.separator();
 
-        let mut items: Vec<(Entity, String, Option<Entity>, String, bool, bool)> = world
-            .query::<(
-                Entity,
-                &Name,
-                Option<&Parent>,
-                Option<&FolderGroup>,
-                Option<&Visible>,
-                Option<&Locked>,
-            )>()
-            .iter(world)
-            .map(|(e, name, parent, group, vis, lock)| {
-                (
-                    e,
-                    name.0.clone(),
-                    parent.map(|p| p.0),
-                    group.map(|g| g.0.clone()).unwrap_or_else(|| "Actor".into()),
-                    vis.map(|v| v.0).unwrap_or(true),
-                    lock.map(|l| l.0).unwrap_or(false),
-                )
-            })
-            .collect();
-
-        match self.outliner_sort.as_str() {
-            "Name" => items.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase())),
-            "Type" => items.sort_by(|a, b| a.3.cmp(&b.3)),
-            _ => {}
-        }
-
         let query = self.filter.to_lowercase();
-        let roots: Vec<Entity> = items
-            .iter()
-            .filter(|(_, _, parent, _, _, _)| parent.is_none())
-            .map(|item| item.0)
-            .collect();
+        let roots: Vec<Entity> = outliner_root_entities(world, &self.outliner_sort.clone());
 
+        let rows = outliner_rows(world, &roots);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for root in roots {
-                self.draw_outliner_node(ui, world, root, 0, &query);
+            for row in rows {
+                match row {
+                    OutlinerRow::Node(entity, depth) => {
+                        self.draw_outliner_node(ui, world, entity, depth, &query)
+                    }
+                    OutlinerRow::Cycle(entity, depth) => {
+                        ui.horizontal(|ui| {
+                            if depth > 0 {
+                                ui.add_space((depth as f32) * 12.0);
+                            }
+                            ui.label(RichText::new(format!(
+                                "{} Cycle in hierarchy at {entity:?} — subtree truncated",
+                                Icons::WARNING
+                            )));
+                        });
+                    }
+                    OutlinerRow::Truncated(entity, depth) => {
+                        ui.horizontal(|ui| {
+                            if depth > 0 {
+                                ui.add_space((depth as f32) * 12.0);
+                            }
+                            ui.label(RichText::new(format!(
+                                "{} Hierarchy too deep at {entity:?} — subtree truncated",
+                                Icons::WARNING
+                            )));
+                        });
+                    }
+                }
             }
         });
 
@@ -7118,10 +7849,17 @@ impl Editor {
                         let new_name = self.rename_buffer.trim().to_string();
                         if !new_name.is_empty() && new_name != original_name {
                             use crate::commands::RenameEntityCommand;
-                            if let Some(cmd) = RenameEntityCommand::new(world, target, new_name) {
-                                self.history.push(Box::new(cmd), world);
+                            match RenameEntityCommand::new(world, target, new_name) {
+                                Some(cmd) => {
+                                    self.push_command(Box::new(cmd), world);
+                                }
+                                None => {
+                                    self.report_command_error(
+                                        "Rename Failed",
+                                        "could not build a rename command for the selected actor",
+                                    );
+                                }
                             }
-                            self.mark_dirty();
                         }
                         self.rename_entity = None;
                     }
@@ -7143,14 +7881,9 @@ impl Editor {
         depth: usize,
         filter: &str,
     ) {
-        let Some(name) = world.get::<Name>(entity).map(|n| n.0.clone()) else {
+        let Some(name) = outliner_display_name(world, entity) else {
             return;
         };
-        let children: Vec<Entity> = world
-            .query::<(Entity, &Parent)>()
-            .iter(world)
-            .filter_map(|(child, p)| (p.0 == entity).then_some(child))
-            .collect();
         let is_folder = world.get::<FolderGroup>(entity).is_some();
         let visible = world.get::<Visible>(entity).map(|v| v.0).unwrap_or(true);
         let locked = world.get::<Locked>(entity).map(|l| l.0).unwrap_or(false);
@@ -7242,10 +7975,32 @@ impl Editor {
                         .clicked()
                     {
                         if let Some(parent) = self.selected {
-                            if parent != entity {
-                                world.entity_mut(entity).insert(Parent(parent));
-                                self.mark_dirty();
+                            if parent == entity {
+                                self.report_command_error(
+                                    "Reparent Failed",
+                                    "An entity cannot be its own parent",
+                                );
+                            } else if is_descendant(world, parent, entity) {
+                                self.report_command_error(
+                                    "Reparent Failed",
+                                    "Cannot make an entity a child of its own descendant",
+                                );
+                            } else {
+                                match ReparentEntityCommand::new(world, entity, Some(parent)) {
+                                    Some(cmd) => {
+                                        self.push_command(Box::new(cmd), world);
+                                    }
+                                    None => self.report_command_error(
+                                        "Reparent Failed",
+                                        "Entity or parent no longer exists",
+                                    ),
+                                }
                             }
+                        } else {
+                            self.report_command_error(
+                                "Reparent Failed",
+                                "No parent entity is selected",
+                            );
                         }
                         ui.close();
                     }
@@ -7253,8 +8008,15 @@ impl Editor {
                         .button(format!("{} Detach From Parent", Icons::EMPTY_ENTITY))
                         .clicked()
                     {
-                        world.entity_mut(entity).remove::<Parent>();
-                        self.mark_dirty();
+                        match DetachEntityCommand::new(world, entity) {
+                            Some(cmd) => {
+                                self.push_command(Box::new(cmd), world);
+                            }
+                            None => self.report_command_error(
+                                "Detach Failed",
+                                "Entity has no parent to detach from (or no longer exists)",
+                            ),
+                        }
                         ui.close();
                     }
                     if ui.button(format!("{} Delete", Icons::DELETE)).clicked() {
@@ -7265,12 +8027,8 @@ impl Editor {
                 });
             });
         }
-
-        if is_folder || !children.is_empty() {
-            for child in children {
-                self.draw_outliner_node(ui, world, child, depth + 1, filter);
-            }
-        }
+        // Children are drawn by the iterative row loop in
+        // draw_world_outliner (outliner_rows), not by recursion here.
     }
 
     fn draw_details(
@@ -7593,7 +8351,7 @@ impl Editor {
                                 if let Some(cmd) =
                                     SetTransformCommand::from_pair(entity, start, current)
                                 {
-                                    self.history.push(Box::new(cmd), world);
+                                    self.push_command(Box::new(cmd), world);
                                 }
                             }
                         }
@@ -7614,13 +8372,18 @@ impl Editor {
                         if ui.small_button("X").clicked() {
                             use crate::commands::{AddableComponent, RemoveComponentCommand};
                             if let Some(parent) = world.get::<Parent>(entity) {
-                                if let Some(cmd) = RemoveComponentCommand::new(
+                                match RemoveComponentCommand::new(
                                     world,
                                     entity,
                                     AddableComponent::Parent(parent.0),
                                 ) {
-                                    self.history.push(Box::new(cmd), world);
-                                    self.mark_dirty();
+                                    Some(cmd) => {
+                                        self.push_command(Box::new(cmd), world);
+                                    }
+                                    None => self.report_command_error(
+                                        "Remove Component Failed",
+                                        "Parent component could not be removed",
+                                    ),
                                 }
                             }
                         }
@@ -7631,13 +8394,18 @@ impl Editor {
                         ui.label(format!("{} FolderGroup", Icons::FOLDER));
                         if ui.small_button("X").clicked() {
                             use crate::commands::{AddableComponent, RemoveComponentCommand};
-                            if let Some(cmd) = RemoveComponentCommand::new(
+                            match RemoveComponentCommand::new(
                                 world,
                                 entity,
                                 AddableComponent::FolderGroup("".into()),
                             ) {
-                                self.history.push(Box::new(cmd), world);
-                                self.mark_dirty();
+                                Some(cmd) => {
+                                    self.push_command(Box::new(cmd), world);
+                                }
+                                None => self.report_command_error(
+                                    "Remove Component Failed",
+                                    "FolderGroup component could not be removed",
+                                ),
                             }
                         }
                     });
@@ -7647,13 +8415,18 @@ impl Editor {
                         ui.label(format!("{} Visible", Icons::VISIBLE));
                         if ui.small_button("X").clicked() {
                             use crate::commands::{AddableComponent, RemoveComponentCommand};
-                            if let Some(cmd) = RemoveComponentCommand::new(
+                            match RemoveComponentCommand::new(
                                 world,
                                 entity,
                                 AddableComponent::Visible(true),
                             ) {
-                                self.history.push(Box::new(cmd), world);
-                                self.mark_dirty();
+                                Some(cmd) => {
+                                    self.push_command(Box::new(cmd), world);
+                                }
+                                None => self.report_command_error(
+                                    "Remove Component Failed",
+                                    "Visible component could not be removed",
+                                ),
                             }
                         }
                     });
@@ -7663,13 +8436,18 @@ impl Editor {
                         ui.label(format!("{} Locked", Icons::LOCKED));
                         if ui.small_button("X").clicked() {
                             use crate::commands::{AddableComponent, RemoveComponentCommand};
-                            if let Some(cmd) = RemoveComponentCommand::new(
+                            match RemoveComponentCommand::new(
                                 world,
                                 entity,
                                 AddableComponent::Locked(false),
                             ) {
-                                self.history.push(Box::new(cmd), world);
-                                self.mark_dirty();
+                                Some(cmd) => {
+                                    self.push_command(Box::new(cmd), world);
+                                }
+                                None => self.report_command_error(
+                                    "Remove Component Failed",
+                                    "Locked component could not be removed",
+                                ),
                             }
                         }
                     });
@@ -7686,23 +8464,23 @@ impl Editor {
                             entity,
                             AddableComponent::FolderGroup("Folder".into()),
                         );
-                        self.history.push(Box::new(cmd), world);
-                        self.mark_dirty();
-                        ui.close();
+                        if self.push_command(Box::new(cmd), world) {
+                            ui.close();
+                        }
                     }
                     if !has_visible && ui.button(format!("{} Visible", Icons::VISIBLE)).clicked() {
                         use crate::commands::{AddComponentCommand, AddableComponent};
                         let cmd = AddComponentCommand::new(entity, AddableComponent::Visible(true));
-                        self.history.push(Box::new(cmd), world);
-                        self.mark_dirty();
-                        ui.close();
+                        if self.push_command(Box::new(cmd), world) {
+                            ui.close();
+                        }
                     }
                     if !has_locked && ui.button(format!("{} Locked", Icons::LOCKED)).clicked() {
                         use crate::commands::{AddComponentCommand, AddableComponent};
                         let cmd = AddComponentCommand::new(entity, AddableComponent::Locked(false));
-                        self.history.push(Box::new(cmd), world);
-                        self.mark_dirty();
-                        ui.close();
+                        if self.push_command(Box::new(cmd), world) {
+                            ui.close();
+                        }
                     }
                     ui.label("Custom scripts/components ready for expansion");
                 });
@@ -7851,17 +8629,21 @@ impl Editor {
                                         crate::core::components::MeshRenderer::default(),
                                     ),
                                 );
-                                self.history.push(Box::new(cmd), world);
-                                self.mark_dirty();
+                                self.push_command(Box::new(cmd), world);
                             }
                         }
                     });
                     if let Some(reference) = chosen_material {
-                        if let Some(cmd) = crate::commands::SetMeshRendererMaterialCommand::new(
+                        match crate::commands::SetMeshRendererMaterialCommand::new(
                             world, entity, reference,
                         ) {
-                            self.history.push(Box::new(cmd), world);
-                            self.mark_dirty();
+                            Some(cmd) => {
+                                self.push_command(Box::new(cmd), world);
+                            }
+                            None => self.report_command_error(
+                                "Set Material Failed",
+                                "Entity has no MeshRenderer or the material is already assigned",
+                            ),
                         }
                     }
                 }
@@ -7897,19 +8679,22 @@ impl Editor {
             None,
         );
 
-        // Execute the command directly to get the entity
-        let mut cmd_box: Box<dyn EditorCommand> = Box::new(cmd);
-        cmd_box.execute(world);
-
-        if let Some(spawn_cmd) = cmd_box.as_any().downcast_ref::<SpawnEntityCommand>() {
-            if let Some(entity) = spawn_cmd.entity() {
-                self.set_selected_entity(Some(entity), false);
-            }
+        // Push once through the central dispatch: on failure nothing
+        // is recorded, no entity is selected, and no success toast is
+        // shown (push_command already reported the error).
+        if !self.push_command(Box::new(cmd), world) {
+            return;
         }
 
-        self.history.push(cmd_box, world);
+        if let Some(spawn_cmd) = self
+            .history
+            .last_undo_command()
+            .and_then(|command| command.as_any().downcast_ref::<SpawnEntityCommand>())
+            && let Some(entity) = spawn_cmd.entity()
+        {
+            self.set_selected_entity(Some(entity), false);
+        }
 
-        self.mark_dirty();
         self.notifications
             .success("Actor Spawned", "Added 'New Actor' at scene origin");
     }
@@ -7946,26 +8731,140 @@ impl Editor {
         world: &mut World,
         registry: &crate::asset_database::AssetRegistry,
     ) {
-        if self.dirty {
-            self.confirm_dialog = Some(ConfirmDialog::unsaved_changes(PendingAction::LoadScene));
-        } else {
-            self.load_scene(world, registry);
+        match open_request_decision(self.dirty, self.confirm_dialog.is_some()) {
+            OpenRequestDecision::ExecuteNow => self.load_scene(world, registry),
+            OpenRequestDecision::AskDirty => {
+                self.confirm_dialog =
+                    Some(ConfirmDialog::unsaved_changes(PendingAction::LoadScene));
+            }
+            OpenRequestDecision::RejectPendingKept => {
+                self.notifications.warning(
+                    "Reload Ignored",
+                    "A confirmation dialog is already open; finish it first",
+                );
+            }
         }
     }
-    pub fn new_scene(&mut self, world: &mut World) {
-        let entities: Vec<Entity> = world
-            .query_filtered::<Entity, (
-                bevy_ecs::query::With<Transform>,
-                bevy_ecs::query::With<Name>,
-                bevy_ecs::query::Without<CameraController>,
-            )>()
-            .iter(world)
-            .collect();
-        for e in entities {
-            let _ = world.despawn(e);
+
+    /// Centralized scene-open request: every user action that would
+    /// replace the current scene (Content Browser, asset preview,
+    /// PBR validation scene, File menu) funnels through here so the
+    /// dirty confirmation cannot be bypassed. Clean scenes open
+    /// immediately; dirty scenes ask Save/Discard/Cancel with the
+    /// target path stored in the pending action; a request made
+    /// while a dialog is already open is refused without losing the
+    /// dialog's pending action.
+    pub fn request_open_scene(
+        &mut self,
+        world: &mut World,
+        path: &Path,
+        registry: &crate::asset_database::AssetRegistry,
+    ) {
+        if let Err(e) = self.health.gate("Scene open") {
+            self.report_gate_error(e);
+            return;
         }
+        match open_request_decision(self.dirty, self.confirm_dialog.is_some()) {
+            OpenRequestDecision::ExecuteNow => {
+                self.current_workspace = WorkspacePreset::LevelEditing;
+                self.load_scene_from_path(world, path, registry);
+            }
+            OpenRequestDecision::AskDirty => {
+                self.confirm_dialog = Some(ConfirmDialog::unsaved_changes(
+                    PendingAction::OpenScene(path.to_path_buf()),
+                ));
+            }
+            OpenRequestDecision::RejectPendingKept => {
+                let message = format!(
+                    "Scene open ignored: a confirmation dialog is already open \
+                     (requested '{}')",
+                    path.display()
+                );
+                self.log.push(("WARN".into(), message.clone()));
+                self.notifications.warning("Scene Open Ignored", message);
+            }
+        }
+    }
+
+    /// Centralized New Scene request (same dirty workflow as
+    /// [`Self::request_open_scene`]).
+    pub fn request_new_scene(&mut self, world: &mut World) {
+        if let Err(e) = self.health.gate("New scene") {
+            self.report_gate_error(e);
+            return;
+        }
+        match open_request_decision(self.dirty, self.confirm_dialog.is_some()) {
+            OpenRequestDecision::ExecuteNow => self.new_scene(world),
+            OpenRequestDecision::AskDirty => {
+                self.confirm_dialog = Some(ConfirmDialog::unsaved_changes(PendingAction::NewScene));
+            }
+            OpenRequestDecision::RejectPendingKept => {
+                self.notifications.warning(
+                    "New Scene Ignored",
+                    "A confirmation dialog is already open; finish it first",
+                );
+            }
+        }
+    }
+
+    /// Execute a confirmed pending action (Save succeeded, or the
+    /// user chose Discard). The dialog is closed by the caller.
+    fn execute_pending_action(
+        &mut self,
+        action: PendingAction,
+        world: &mut World,
+        registry: &crate::asset_database::AssetRegistry,
+    ) {
+        match action {
+            PendingAction::OpenScene(path) => {
+                self.current_workspace = WorkspacePreset::LevelEditing;
+                self.load_scene_from_path(world, &path, registry);
+            }
+            PendingAction::LoadScene => self.load_scene(world, registry),
+            PendingAction::NewScene => self.new_scene(world),
+            PendingAction::ResetLayout => {
+                self.dock_state = Some(self.current_workspace.create_dock_state());
+            }
+        }
+    }
+
+    /// Despawn every scene-owned entity and unregister its UID.
+    /// Editor-only entities (no `Name` and no `Uid`, e.g. the camera)
+    /// are left untouched. Returns the entities that were removed.
+    fn despawn_scene_owned(world: &mut World) -> Vec<Entity> {
+        let entities: Vec<Entity> = world
+            .query::<Entity>()
+            .iter(world)
+            .filter(|entity| crate::scene::is_scene_owned_entity(world, *entity))
+            .collect();
+        let mut despawned = Vec::with_capacity(entities.len());
+        for entity in &entities {
+            if let Some(uid) = world.get::<crate::core::uid::Uid>(*entity).copied()
+                && let Some(mut registry) =
+                    world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            {
+                registry.unregister(uid);
+            }
+            if world.despawn(*entity) {
+                despawned.push(*entity);
+            } else {
+                tracing::error!("new scene: could not despawn scene-owned entity {entity:?}");
+            }
+        }
+        despawned
+    }
+
+    pub fn new_scene(&mut self, world: &mut World) {
+        Self::despawn_scene_owned(world);
         self.selected = None;
         self.selected_entities.clear();
+        self.hovered_entity = None;
+        self.history.clear();
+        // An untitled scene has no file: Save must not silently
+        // overwrite the previously open scene, and Reload reports
+        // the missing path explicitly.
+        self.scene_path = None;
+        self.reload_requested = false;
         self.dirty = false;
         // Replacing the world is not an unsaved change, but the viewport must
         // not reuse the snapshot that still contains the old entities.
@@ -7974,8 +8873,17 @@ impl Editor {
         self.log.push(("INFO".into(), "Created empty scene".into()));
         self.notifications
             .success("New Scene", "Initialized new empty scene");
-        // Clear undo/redo history on new scene
-        self.history.clear();
+        // Keep the SceneManager's active scene in sync with the empty
+        // world: Play entry requires an active manager scene, and an
+        // empty one snapshots/restores the untitled scene faithfully.
+        let key = self.manager_scene_key.clone().unwrap_or_else(|| {
+            self.project_paths
+                .default_scene_path
+                .to_string_lossy()
+                .into_owned()
+        });
+        self.manager_scene_key = Some(key.clone());
+        self.pending_scene_sync = Some((key, Scene::new(), Vec::new()));
     }
     /// Real import: pick a file from disk, reject unsupported formats
     /// without copying or registering anything, copy supported
@@ -8033,6 +8941,11 @@ impl Editor {
         } else {
             Vec::new()
         };
+        if targets.is_empty() {
+            return;
+        }
+        let mut deleted = 0usize;
+        let mut failures: Vec<String> = Vec::new();
         for e in targets {
             if let Some(uid) = world.get::<crate::core::uid::Uid>(e).copied() {
                 if let Some(mut registry) =
@@ -8041,44 +8954,146 @@ impl Editor {
                     registry.unregister(uid);
                 }
             }
-            let _ = world.despawn(e);
+            if world.despawn(e) {
+                deleted += 1;
+            } else {
+                failures.push(format!("{e:?}"));
+            }
         }
         self.selected = None;
         self.selected_entities.clear();
-        self.mark_dirty();
-        self.log.push(("INFO".into(), "Deleted actor(s)".into()));
+        if failures.is_empty() {
+            self.mark_dirty();
+            self.log.push(("INFO".into(), "Deleted actor(s)".into()));
+        } else if deleted > 0 {
+            self.mark_dirty();
+            let message = format!(
+                "Deleted {deleted} actor(s); failed to despawn: {}",
+                failures.join(", ")
+            );
+            self.status = message.clone();
+            self.log.push(("ERROR".into(), message.clone()));
+            self.notifications.error("Delete Partially Failed", message);
+        } else {
+            let message = format!(
+                "Delete failed: could not despawn actor(s) {}",
+                failures.join(", ")
+            );
+            self.status = message.clone();
+            self.log.push(("ERROR".into(), message.clone()));
+            self.notifications.error("Delete Failed", message);
+        }
     }
     pub(crate) fn take_pending_scene_sync(&mut self) -> Option<(String, Scene, Vec<Entity>)> {
         self.pending_scene_sync.take()
     }
 
-    /// Serialize every named transform entity currently in the world
-    /// into a `Scene`, returning the description and the live entity
-    /// ids in the same order. Used by `save_scene` and by `App` to
-    /// snapshot the live editor world when entering play mode.
-    pub(crate) fn serialize_live_scene(world: &mut World) -> (Scene, Vec<Entity>) {
-        let mut scene = Scene::new();
-        let entities_list: Vec<(Entity, Name, Transform)> = world
-            .query::<(Entity, &Name, &Transform)>()
+    /// Serialize the live scene-owned entities into a `Scene`,
+    /// returning the description and the live entity ids in the same
+    /// order. Used by `save_scene` and by `App` to snapshot the live
+    /// editor world when entering play mode.
+    ///
+    /// Scene-owned means "has a `Name` or a persistent `Uid`" (see
+    /// `crate::scene::is_scene_owned_entity`); editor-only entities
+    /// such as the camera are excluded explicitly, never silently.
+    ///
+    /// Policies (no silent skips or demotions):
+    /// - scene-owned entity without `Transform` → `Err` (the scene
+    ///   format stores transform arrays and cannot represent it);
+    /// - scene-owned entity without `Name` → stable placeholder name
+    ///   derived from its `Uid`;
+    /// - `Parent` pointing at a missing, self, cyclic, or
+    ///   non-scene-owned entity → `Err` (never rewritten to root);
+    /// - the built scene is re-checked with `Scene::validate`.
+    pub(crate) fn serialize_live_scene(world: &mut World) -> Result<(Scene, Vec<Entity>), String> {
+        // (entity, name, transform, uid) for every scene-owned entity.
+        let owned: Vec<(
+            Entity,
+            Option<String>,
+            Option<Transform>,
+            Option<crate::core::uid::Uid>,
+        )> = world
+            .query::<(
+                Entity,
+                Option<&Name>,
+                Option<&Transform>,
+                Option<&crate::core::uid::Uid>,
+            )>()
             .iter(world)
-            .map(|(e, n, t)| (e, n.clone(), *t))
+            .filter_map(|(e, n, t, u)| {
+                (n.is_some() || u.is_some()).then_some((
+                    e,
+                    n.map(|n| n.0.clone()),
+                    t.copied(),
+                    u.copied(),
+                ))
+            })
             .collect();
-        let entity_ids: Vec<Entity> = entities_list.iter().map(|(e, _, _)| *e).collect();
 
-        let entity_to_index: std::collections::HashMap<Entity, usize> = entities_list
+        let entity_ids: Vec<Entity> = owned.iter().map(|(e, _, _, _)| *e).collect();
+        let entity_to_index: std::collections::HashMap<Entity, usize> = owned
             .iter()
             .enumerate()
-            .map(|(idx, (e, _, _))| (*e, idx))
+            .map(|(idx, (e, _, _, _))| (*e, idx))
             .collect();
 
-        for (entity, name, t) in &entities_list {
-            let parent_idx = world
-                .get::<crate::transform::Parent>(*entity)
-                .and_then(|p| entity_to_index.get(&p.0).copied());
+        // Fail before building anything if the live hierarchy cannot be
+        // represented faithfully: unrepresentable transforms, self/cyclic
+        // parents (shared live-chain check), dangling parents, and
+        // parents outside the serialized (scene-owned) set.
+        for (entity, name, transform, uid) in &owned {
+            let label = name
+                .clone()
+                .unwrap_or_else(|| crate::scene::unnamed_entity_name(*uid));
+            if transform.is_none() {
+                return Err(format!(
+                    "scene entity '{label}' ({entity:?}) has no Transform \
+                     and cannot be represented in a scene file"
+                ));
+            }
+            crate::scene::check_parent_chain(world, *entity)
+                .map_err(|e| format!("scene entity '{label}': {e}"))?;
+            if let Some(parent) = world.get::<crate::transform::Parent>(*entity) {
+                if parent.0 == *entity {
+                    return Err(format!(
+                        "scene entity '{label}' ({entity:?}) is its own parent"
+                    ));
+                }
+                if world.get_entity(parent.0).is_err() {
+                    return Err(format!(
+                        "scene entity '{label}' ({entity:?}) has a dangling \
+                         Parent ({:?}); refusing to save it as a root",
+                        parent.0
+                    ));
+                }
+                if !entity_to_index.contains_key(&parent.0) {
+                    return Err(format!(
+                        "scene entity '{label}' ({entity:?}) has parent \
+                         ({:?}) outside the serialized scene; refusing to \
+                         save it as a root",
+                        parent.0
+                    ));
+                }
+            }
+        }
+
+        let mut scene = Scene::new();
+        for (entity, name, transform, uid) in &owned {
+            let t = transform.expect("transform presence validated above");
+            let parent_idx = match world.get::<crate::transform::Parent>(*entity) {
+                None => None,
+                Some(parent) => Some(
+                    *entity_to_index
+                        .get(&parent.0)
+                        .expect("parent representability validated above"),
+                ),
+            };
 
             scene.entities.push(SceneEntity {
-                name: name.0.clone(),
-                uid: world.get::<crate::core::uid::Uid>(*entity).copied(),
+                name: name
+                    .clone()
+                    .unwrap_or_else(|| crate::scene::unnamed_entity_name(*uid)),
+                uid: *uid,
                 translation: t.translation.to_array(),
                 rotation: t.rotation.to_array(),
                 scale: t.scale.to_array(),
@@ -8107,7 +9122,10 @@ impl Editor {
                 },
             });
         }
-        (scene, entity_ids)
+        scene
+            .validate()
+            .map_err(|e| format!("serialized scene is invalid: {e}"))?;
+        Ok((scene, entity_ids))
     }
 
     fn save_scene(
@@ -8115,75 +9133,299 @@ impl Editor {
         world: &mut World,
         registry: &crate::asset_database::AssetRegistry,
     ) -> bool {
-        let (mut scene, entity_ids) = Self::serialize_live_scene(world);
-        // Canonicalize resolvable refs (only to the same asset id)
-        // and surface everything else as diagnostics; unresolved
-        // refs are written back verbatim.
-        for diagnostic in
-            canonicalize_scene_refs_in_project(&mut scene, registry, &self.project_paths)
-        {
-            self.log.push((
-                "WARN".into(),
-                format!(
-                    "Scene ref diagnostic on '{}' ({}): {:?} -> {}",
-                    diagnostic.entity_name, diagnostic.slot, diagnostic.raw_ref, diagnostic.status
-                ),
-            ));
-            tracing::warn!(
-                entity = %diagnostic.entity_name,
-                slot = diagnostic.slot,
-                raw_ref = %diagnostic.raw_ref,
-                status = %diagnostic.status,
-                "scene ref not canonicalized on save"
-            );
+        if let Err(e) = self.health.gate("Save") {
+            self.report_gate_error(e);
+            return false;
         }
-        if let Some(parent) = self.scene_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match scene.to_ron().and_then(|s| {
-            std::fs::write(&self.scene_path, s)
-                .map_err(|_| ron::Error::Message("could not write scene".into()))
-        }) {
-            Ok(()) => {
+        let target = match &self.scene_path {
+            Some(path) => path.clone(),
+            None => match Self::pick_save_path(&self.project_paths, None) {
+                Some(path) => path,
+                None => {
+                    let message =
+                        "Save cancelled: no file chosen for the untitled scene".to_string();
+                    self.status = message.clone();
+                    self.log.push(("ERROR".into(), message.clone()));
+                    self.notifications.warning("Save Cancelled", message);
+                    return false;
+                }
+            },
+        };
+        match Self::save_scene_to_file(world, &target, registry, &self.project_paths) {
+            Ok(saved) => {
+                for warning in &saved.warnings {
+                    self.log.push(("WARN".into(), warning.clone()));
+                    tracing::warn!("{warning}");
+                }
+                let count = saved.scene.entities.len();
+                self.scene_path = Some(target.clone());
                 self.dirty = false;
                 self.status = "Saved".into();
-                self.log.push((
-                    "INFO".into(),
-                    format!("Saved {}", self.scene_path.display()),
-                ));
-                self.notifications.success(
-                    "Scene Saved",
-                    format!(
-                        "Saved {} actor(s) to {}",
-                        scene.entities.len(),
-                        self.scene_path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                    ),
-                );
+                self.log
+                    .push(("INFO".into(), format!("Saved {}", target.display())));
+                if saved.warnings.is_empty() {
+                    self.notifications.success(
+                        "Scene Saved",
+                        format!(
+                            "Saved {count} actor(s) to {}",
+                            target.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    );
+                } else {
+                    // Saved, but not cleanly: plain success would hide
+                    // the diagnostics from the user.
+                    self.notifications.warning(
+                        "Scene Saved With Warnings",
+                        format!(
+                            "Saved {count} actor(s) to {} with {} warning(s): {}",
+                            target.file_name().unwrap_or_default().to_string_lossy(),
+                            saved.warnings.len(),
+                            join_diagnostic_reasons(&saved.warnings),
+                        ),
+                    );
+                }
                 // Keep the SceneManager's stored copy in sync with the
                 // saved file so Play snapshots the saved state.
                 let key = self
                     .manager_scene_key
                     .clone()
-                    .unwrap_or_else(|| self.scene_path.to_string_lossy().into_owned());
+                    .unwrap_or_else(|| target.to_string_lossy().into_owned());
                 self.manager_scene_key = Some(key.clone());
-                self.pending_scene_sync = Some((key, scene, entity_ids));
+                self.pending_scene_sync = Some((key, saved.scene, saved.entity_ids));
                 true
             }
             Err(e) => {
                 self.status = format!("Save failed: {e}");
                 self.log.push(("ERROR".into(), self.status.clone()));
                 self.notifications.error("Save Failed", format!("{e}"));
+                tracing::error!("scene save failed: {e}");
                 false
             }
         }
     }
-    fn load_scene(&mut self, world: &mut World, registry: &crate::asset_database::AssetRegistry) {
-        self.load_scene_from_path(world, &self.scene_path.clone(), registry);
+
+    /// Serialize the live scene and write it to `path` atomically:
+    /// serialize (and validate) in memory first, ensure the parent
+    /// directory exists, then hand the bytes to the shared
+    /// `atomic_write` (temp sibling + sync + replace; the previous
+    /// file is untouched on any failure). Every failure returns the
+    /// underlying error with path/operation context; nothing is
+    /// written — and no success is reported by callers — on `Err`.
+    fn save_scene_to_file(
+        world: &mut World,
+        path: &Path,
+        registry: &crate::asset_database::AssetRegistry,
+        project_paths: &crate::project_paths::ProjectPaths,
+    ) -> Result<SavedScene, String> {
+        let (mut scene, entity_ids) = Self::serialize_live_scene(world)?;
+        // Canonicalize resolvable refs (only to the same asset id)
+        // and surface everything else as diagnostics; unresolved
+        // refs are written back verbatim.
+        let mut warnings = Vec::new();
+        for diagnostic in canonicalize_scene_refs_in_project(&mut scene, registry, project_paths) {
+            warnings.push(format!(
+                "Scene ref diagnostic on '{}' ({}): {:?} -> {}",
+                diagnostic.entity_name, diagnostic.slot, diagnostic.raw_ref, diagnostic.status
+            ));
+        }
+        let ron = scene
+            .to_ron()
+            .map_err(|e| format!("could not serialize scene: {e}"))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "could not create scene directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        crate::atomic_file::atomic_write(path, ron.as_bytes())
+            .map_err(|e| format!("could not write scene to '{}': {e}", path.display()))?;
+        Ok(SavedScene {
+            scene,
+            entity_ids,
+            warnings,
+        })
     }
-    fn save_layout(&self) {
+
+    /// Native Save-As chooser. With an active scene path the dialog
+    /// opens in its folder with the current file name prefilled; for
+    /// an untitled scene it opens in the project's scenes directory
+    /// with `untitled.ron`. `None` = cancelled.
+    fn pick_save_path(
+        project_paths: &crate::project_paths::ProjectPaths,
+        current_path: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let dialog = rfd::FileDialog::new().set_title("Save Scene As");
+        let dialog = match current_path {
+            Some(path) => {
+                let mut dialog = dialog.set_file_name(
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("untitled.ron"),
+                );
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    dialog = dialog.set_directory(parent);
+                }
+                dialog
+            }
+            None => dialog
+                .set_directory(&project_paths.scenes_root)
+                .set_file_name("untitled.ron"),
+        };
+        dialog.save_file()
+    }
+
+    /// Gate for Save As: the same degraded check as Save, named after
+    /// the Save As operation so the refusal message is actionable.
+    fn save_as_gate(health: &EditorHealthState) -> Result<(), String> {
+        health.gate("Save As")
+    }
+
+    /// Commit editor-side scene identity after a successful write:
+    /// the active path moves to the new file and the scene is clean.
+    fn commit_scene_save(scene_path: &mut Option<PathBuf>, dirty: &mut bool, target: &Path) {
+        *scene_path = Some(target.to_path_buf());
+        *dirty = false;
+    }
+
+    /// Surface a failed scene write as status + log + error toast.
+    fn report_save_failure(&mut self, title: &str, error: &str) {
+        self.status = format!("Save failed: {error}");
+        self.log.push(("ERROR".into(), self.status.clone()));
+        self.notifications.error(title, error.to_string());
+        tracing::error!("{title}: {error}");
+    }
+
+    /// Core Save As flow with an injected path chooser, so every
+    /// outcome (blocked, cancelled, failed, saved) is testable
+    /// without opening the native dialog. Only a successful atomic
+    /// write commits `scene_path`/`dirty`.
+    #[allow(clippy::too_many_arguments)]
+    fn save_as_scene<F>(
+        health: &EditorHealthState,
+        project_paths: &crate::project_paths::ProjectPaths,
+        scene_path: &mut Option<PathBuf>,
+        dirty: &mut bool,
+        world: &mut World,
+        registry: &crate::asset_database::AssetRegistry,
+        pick: F,
+    ) -> SaveAsOutcome
+    where
+        F: FnOnce(&crate::project_paths::ProjectPaths, Option<&Path>) -> Option<PathBuf>,
+    {
+        if let Err(error) = Self::save_as_gate(health) {
+            return SaveAsOutcome::Blocked(error);
+        }
+        let Some(target) = pick(project_paths, scene_path.as_deref()) else {
+            return SaveAsOutcome::Cancelled;
+        };
+        match Self::save_scene_to_file(world, &target, registry, project_paths) {
+            Ok(saved) => {
+                Self::commit_scene_save(scene_path, dirty, &target);
+                SaveAsOutcome::Saved { target, saved }
+            }
+            Err(error) => SaveAsOutcome::Failed(error),
+        }
+    }
+
+    /// Apply a successful Save As to the editor: warnings log, status,
+    /// success toast and the SceneManager sync, exactly once.
+    fn apply_saved_scene(&mut self, target: &Path, saved: SavedScene) {
+        for warning in &saved.warnings {
+            self.log.push(("WARN".into(), warning.clone()));
+            tracing::warn!("{warning}");
+        }
+        let count = saved.scene.entities.len();
+        self.status = "Saved".into();
+        self.log
+            .push(("INFO".into(), format!("Saved As {}", target.display())));
+        if saved.warnings.is_empty() {
+            self.notifications.success(
+                "Scene Saved As",
+                format!(
+                    "Saved {count} actor(s) to {}",
+                    target.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            );
+        } else {
+            self.notifications.warning(
+                "Scene Saved As With Warnings",
+                format!(
+                    "Saved {count} actor(s) to {} with {} warning(s): {}",
+                    target.file_name().unwrap_or_default().to_string_lossy(),
+                    saved.warnings.len(),
+                    join_diagnostic_reasons(&saved.warnings),
+                ),
+            );
+        }
+        // Keep the SceneManager's stored copy in sync with the new
+        // file so Play snapshots the saved state under the new key.
+        let key = target.to_string_lossy().into_owned();
+        self.manager_scene_key = Some(key.clone());
+        self.pending_scene_sync = Some((key, saved.scene, saved.entity_ids));
+    }
+
+    /// Save As entry point: native chooser, then apply the outcome.
+    /// Success switches the active path and clears dirty; cancel and
+    /// failure keep both (and the old file) unchanged.
+    fn save_scene_as(
+        &mut self,
+        world: &mut World,
+        registry: &crate::asset_database::AssetRegistry,
+    ) -> bool {
+        match Self::save_as_scene(
+            &self.health,
+            &self.project_paths,
+            &mut self.scene_path,
+            &mut self.dirty,
+            world,
+            registry,
+            |paths, current| Self::pick_save_path(paths, current),
+        ) {
+            SaveAsOutcome::Saved { target, saved } => {
+                self.apply_saved_scene(&target, saved);
+                true
+            }
+            SaveAsOutcome::Cancelled => {
+                let message = "Save As cancelled: no file chosen".to_string();
+                self.status = message.clone();
+                self.log.push(("INFO".into(), message.clone()));
+                self.notifications.warning("Save As Cancelled", message);
+                false
+            }
+            SaveAsOutcome::Failed(error) => {
+                self.report_save_failure("Save As Failed", &error);
+                false
+            }
+            SaveAsOutcome::Blocked(error) => {
+                self.report_gate_error(error);
+                false
+            }
+        }
+    }
+
+    fn load_scene(&mut self, world: &mut World, registry: &crate::asset_database::AssetRegistry) {
+        match &self.scene_path {
+            Some(path) => {
+                let path = path.clone();
+                self.load_scene_from_path(world, &path, registry);
+            }
+            None => {
+                let message =
+                    "Cannot reload: this scene has no file yet (save it first to choose a path)"
+                        .to_string();
+                self.status = message.clone();
+                self.log.push(("ERROR".into(), message.clone()));
+                self.notifications.error("Reload Failed", message);
+            }
+        }
+    }
+    fn save_layout(&self) -> bool {
         let state = LayoutSettings {
             graphics_preset: self.graphics_preset,
             graphics_msaa: self.render_overrides().msaa_samples,
@@ -8210,9 +9452,17 @@ impl Editor {
             details_width: 285.0,
             log_height: 145.0,
         };
-        if let Ok(s) = ron::to_string(&state) {
-            if let Err(error) = std::fs::write(&self.project_paths.editor_layout_path, s) {
-                tracing::warn!(?error, "failed to save editor layout");
+        match ron::to_string(&state) {
+            Ok(s) => match std::fs::write(&self.project_paths.editor_layout_path, s) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::error!(?error, "failed to save editor layout");
+                    false
+                }
+            },
+            Err(error) => {
+                tracing::error!(?error, "failed to serialize editor layout");
+                false
             }
         }
     }
@@ -8743,7 +9993,7 @@ impl Editor {
     }
 
     fn draw_perf_snapshot_inspector(ui: &mut egui::Ui, perf: &mut PerformanceMonitor) {
-        use crate::performance::{CpuStage, GpuPassTimings};
+        use crate::performance::CpuStage;
         ui.label(RichText::new("Frame Snapshots").strong());
         ui.label(format!("Buffered: {}", perf.snapshots().len()));
         let latest = perf.latest_snapshot().cloned();
@@ -8807,7 +10057,6 @@ impl Editor {
                     ui.end_row();
                 }
             });
-        let _ = GpuPassTimings::default();
     }
 
     fn draw_perf_renderer(ui: &mut egui::Ui, perf: &PerformanceMonitor) {
@@ -9118,8 +10367,7 @@ impl Editor {
                 )
                 .clicked()
             {
-                if let Some(name) = self.history.undo(world) {
-                    self.mark_dirty();
+                if let Some(name) = self.undo_history(world) {
                     self.log_info(&format!("Undo: {}", name));
                 }
             }
@@ -9150,8 +10398,7 @@ impl Editor {
                 )
                 .clicked()
             {
-                if let Some(name) = self.history.redo(world) {
-                    self.mark_dirty();
+                if let Some(name) = self.redo_history(world) {
                     self.log_info(&format!("Redo: {}", name));
                 }
             }
@@ -9816,7 +11063,8 @@ mod tests {
             ))
             .id();
 
-        let (scene, ids) = Editor::serialize_live_scene(&mut world);
+        let (scene, ids) =
+            Editor::serialize_live_scene(&mut world).expect("valid scene must serialize");
         assert_eq!(ids, vec![entity]);
         assert_eq!(scene.entities.len(), 1);
         let serialized = &scene.entities[0];
@@ -9835,6 +11083,1167 @@ mod tests {
         let live_uid = world.get::<crate::core::uid::Uid>(entity).copied().unwrap();
         let stored_uid = serialized.uid.expect("uid serialized");
         assert_eq!((stored_uid.hi, stored_uid.lo), (live_uid.hi, live_uid.lo));
+    }
+
+    fn spawn_named_actor(world: &mut World, name: &str, parent: Option<Entity>) -> Entity {
+        let entity = world
+            .spawn((
+                Name(name.to_string()),
+                Transform::default(),
+                crate::core::uid::Uid::new(),
+            ))
+            .id();
+        if let Some(parent) = parent {
+            world
+                .entity_mut(entity)
+                .insert(crate::transform::Parent(parent));
+        }
+        entity
+    }
+
+    #[test]
+    fn serialize_preserves_multilevel_parent_links() {
+        let mut world = World::new();
+        let root = spawn_named_actor(&mut world, "root", None);
+        let child = spawn_named_actor(&mut world, "child", Some(root));
+        let _grandchild = spawn_named_actor(&mut world, "grandchild", Some(child));
+
+        let (scene, ids) =
+            Editor::serialize_live_scene(&mut world).expect("valid hierarchy must serialize");
+        assert_eq!(ids.len(), 3);
+        let index_of = |e: Entity| ids.iter().position(|&x| x == e).unwrap();
+        let by_name = |n: &str| {
+            scene
+                .entities
+                .iter()
+                .find(|e| e.name == n)
+                .expect("entity serialized")
+        };
+        assert_eq!(by_name("root").parent, None);
+        assert_eq!(by_name("child").parent, Some(index_of(root)));
+        assert_eq!(by_name("grandchild").parent, Some(index_of(child)));
+        assert!(scene.validate().is_ok());
+    }
+
+    #[test]
+    fn serialize_rejects_dangling_parent() {
+        let mut world = World::new();
+        let parent = spawn_named_actor(&mut world, "parent", None);
+        let child = spawn_named_actor(&mut world, "child", Some(parent));
+        world.despawn(parent);
+
+        let err = Editor::serialize_live_scene(&mut world)
+            .expect_err("dangling parent must refuse serialization");
+        assert!(
+            err.contains("dangling"),
+            "error must name the defect, got: {err}"
+        );
+        // The failed serialization is read-only: the child stays intact.
+        assert!(world.get::<Name>(child).is_some());
+        assert!(world.get::<crate::transform::Parent>(child).is_some());
+    }
+
+    #[test]
+    fn serialize_rejects_self_parent() {
+        let mut world = World::new();
+        let entity = spawn_named_actor(&mut world, "selfish", None);
+        world
+            .entity_mut(entity)
+            .insert(crate::transform::Parent(entity));
+
+        let err = Editor::serialize_live_scene(&mut world)
+            .expect_err("self-parent must refuse serialization");
+        assert!(
+            err.contains("its own parent") || err.contains("cycle"),
+            "error must name the defect, got: {err}"
+        );
+    }
+
+    #[test]
+    fn serialize_rejects_two_and_three_node_cycles() {
+        // Two-node cycle A <-> B.
+        let mut world = World::new();
+        let a = spawn_named_actor(&mut world, "a", None);
+        let b = spawn_named_actor(&mut world, "b", Some(a));
+        world.entity_mut(a).insert(crate::transform::Parent(b));
+        let err = Editor::serialize_live_scene(&mut world)
+            .expect_err("two-node cycle must refuse serialization");
+        assert!(err.contains("cycle"), "error must name the cycle: {err}");
+
+        // Three-node cycle A -> B -> C -> A.
+        let mut world = World::new();
+        let a = spawn_named_actor(&mut world, "a", None);
+        let b = spawn_named_actor(&mut world, "b", Some(a));
+        let c = spawn_named_actor(&mut world, "c", Some(b));
+        world.entity_mut(a).insert(crate::transform::Parent(c));
+        let err = Editor::serialize_live_scene(&mut world)
+            .expect_err("three-node cycle must refuse serialization");
+        assert!(err.contains("cycle"), "error must name the cycle: {err}");
+    }
+
+    #[test]
+    fn serialize_error_leaves_existing_scene_file_untouched() {
+        // save_scene serializes BEFORE any file write and returns false
+        // on Err without touching the destination; pin the sentinel file
+        // against the same failing serialization here.
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        let scene_path = temp.path().join("level.ron");
+        std::fs::write(&scene_path, "SENTINEL").expect("write sentinel scene");
+
+        let mut world = World::new();
+        let parent = spawn_named_actor(&mut world, "parent", None);
+        let _child = spawn_named_actor(&mut world, "child", Some(parent));
+        world.despawn(parent);
+
+        assert!(Editor::serialize_live_scene(&mut world).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&scene_path).expect("read sentinel back"),
+            "SENTINEL",
+            "failed serialization must not overwrite the existing file"
+        );
+    }
+
+    #[test]
+    fn unnamed_entity_with_uid_survives_round_trip() {
+        let mut world = World::new();
+        let uid = crate::core::uid::Uid::new();
+        let parent = world.spawn((Transform::default(), uid)).id();
+        let child = spawn_named_actor(&mut world, "child", Some(parent));
+
+        let (scene, ids) =
+            Editor::serialize_live_scene(&mut world).expect("unnamed scene entity must save");
+        assert_eq!(ids.len(), 2, "unnamed entity must not be dropped");
+        let stored_parent = scene
+            .entities
+            .iter()
+            .find(|e| e.uid == Some(uid))
+            .expect("unnamed entity serialized");
+        assert_eq!(
+            stored_parent.name,
+            crate::scene::unnamed_entity_name(Some(uid))
+        );
+
+        // Round-trip through RON + the validated spawn path.
+        let ron = scene.to_ron().expect("scene RON");
+        let restored = crate::scene::Scene::from_ron_validated(&ron)
+            .expect("serialized scene must validate on load");
+        let mut manager = crate::scene::SceneManager::default();
+        manager.insert("copy", restored);
+        assert!(manager.activate("copy"));
+        let mut fresh = World::new();
+        fresh.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        let spawned = manager
+            .spawn_active(&mut fresh)
+            .expect("restored scene must spawn");
+        assert_eq!(spawned.len(), 2);
+        let spawned_parent = spawned
+            .iter()
+            .copied()
+            .find(|&e| fresh.get::<crate::core::uid::Uid>(e).copied() == Some(uid))
+            .expect("unnamed entity restored with its UID");
+        assert_eq!(
+            fresh.get::<Name>(spawned_parent).map(|n| n.0.as_str()),
+            Some(crate::scene::unnamed_entity_name(Some(uid)).as_str())
+        );
+        let spawned_child = spawned
+            .iter()
+            .copied()
+            .find(|&e| e != spawned_parent)
+            .expect("child restored");
+        assert_eq!(
+            fresh.get::<crate::transform::Parent>(spawned_child),
+            Some(&crate::transform::Parent(spawned_parent))
+        );
+        assert_eq!(
+            fresh.get::<Name>(child).map(|n| n.0.as_str()),
+            Some("child")
+        );
+    }
+
+    #[test]
+    fn serialize_rejects_named_entity_without_transform() {
+        let mut world = World::new();
+        let _entity = world
+            .spawn((
+                Name("no-transform".to_string()),
+                crate::core::uid::Uid::new(),
+            ))
+            .id();
+
+        let err = Editor::serialize_live_scene(&mut world)
+            .expect_err("entity without Transform cannot be represented");
+        assert!(
+            err.contains("no Transform"),
+            "error must explain the missing Transform: {err}"
+        );
+    }
+
+    #[test]
+    fn serialize_excludes_non_scene_owned_entities() {
+        let mut world = World::new();
+        let actor = spawn_named_actor(&mut world, "actor", None);
+        // Editor camera shape: Transform+CameraController, no Name/Uid.
+        let _camera = world
+            .spawn((
+                Transform::default(),
+                crate::camera::Camera3D::default(),
+                crate::camera::CameraController::default(),
+            ))
+            .id();
+        // Bare transform ghost: no Name, no Uid.
+        let _ghost = world.spawn((Transform::default(),)).id();
+
+        let (scene, ids) = Editor::serialize_live_scene(&mut world).expect("actor must serialize");
+        assert_eq!(ids, vec![actor]);
+        assert_eq!(scene.entities.len(), 1);
+        assert_eq!(scene.entities[0].name, "actor");
+    }
+
+    #[test]
+    fn play_snapshot_gate_rejects_cyclic_live_hierarchy() {
+        // The app builds its Play snapshot through serialize_live_scene;
+        // a refusal there must keep Play off (snapshot None) and leave
+        // the live world intact.
+        let mut world = World::new();
+        let a = spawn_named_actor(&mut world, "a", None);
+        let b = spawn_named_actor(&mut world, "b", Some(a));
+        world.entity_mut(a).insert(crate::transform::Parent(b));
+
+        let snapshot = match Editor::serialize_live_scene(&mut world) {
+            Ok((scene, _)) => Some(scene),
+            Err(_) => None,
+        };
+        assert!(snapshot.is_none(), "cyclic hierarchy must not snapshot");
+
+        let mut manager = crate::scene::SceneManager::default();
+        let playing = crate::app::sync_play_mode_with(&mut manager, &mut world, true, snapshot);
+        assert!(
+            playing.is_err(),
+            "play without a snapshot must be an explicit error, not a silent no-op"
+        );
+        assert!(!manager.is_playing());
+        assert!(world.get::<Name>(a).is_some());
+        assert!(world.get::<Name>(b).is_some());
+    }
+
+    #[test]
+    fn outliner_shows_unnamed_entity_and_its_named_child() {
+        let mut world = World::new();
+        let uid = crate::core::uid::Uid::new();
+        let parent = world.spawn((Transform::default(), uid)).id();
+        let child = spawn_named_actor(&mut world, "kid", Some(parent));
+
+        // Fallback label without inserting a Name into the ECS.
+        assert_eq!(
+            outliner_display_name(&world, parent),
+            Some(crate::scene::unnamed_entity_name(Some(uid)))
+        );
+        assert!(world.get::<Name>(parent).is_none());
+        assert_eq!(
+            outliner_display_name(&world, child),
+            Some("kid".to_string())
+        );
+
+        // Named child stays reachable under the unnamed parent, and the
+        // parent is a root while the child is not.
+        assert_eq!(outliner_children(&mut world, parent), vec![child]);
+        let roots = outliner_root_entities(&mut world, "Default");
+        assert!(roots.contains(&parent));
+        assert!(!roots.contains(&child));
+    }
+
+    #[test]
+    fn outliner_excludes_editor_only_and_keeps_orphans_visible() {
+        let mut world = World::new();
+        let camera = world
+            .spawn((
+                Transform::default(),
+                crate::camera::Camera3D::default(),
+                crate::camera::CameraController::default(),
+            ))
+            .id();
+        let dead_parent = spawn_named_actor(&mut world, "gone", None);
+        let orphan = spawn_named_actor(&mut world, "orphan", Some(dead_parent));
+        world.despawn(dead_parent);
+
+        assert_eq!(outliner_display_name(&world, camera), None);
+        let roots = outliner_root_entities(&mut world, "Default");
+        assert!(!roots.contains(&camera), "editor camera must not list");
+        assert!(
+            roots.contains(&orphan),
+            "child of a missing parent stays visible as a root"
+        );
+    }
+
+    // --- P5.4.3 lifecycle: active path / dirty workflow / atomic
+    // save / transactional load ---
+
+    #[test]
+    fn open_request_decision_clean_dirty_and_dialog_open() {
+        assert_eq!(
+            open_request_decision(false, false),
+            OpenRequestDecision::ExecuteNow,
+            "clean scene with no dialog opens immediately"
+        );
+        assert_eq!(
+            open_request_decision(true, false),
+            OpenRequestDecision::AskDirty,
+            "dirty scene must ask Save/Discard/Cancel"
+        );
+        assert_eq!(
+            open_request_decision(true, true),
+            OpenRequestDecision::RejectPendingKept,
+            "second request must not lose the dialog's pending action"
+        );
+        assert_eq!(
+            open_request_decision(false, true),
+            OpenRequestDecision::RejectPendingKept
+        );
+    }
+
+    fn lifecycle_world() -> (World, Entity, Entity, crate::core::uid::Uid) {
+        let mut world = World::new();
+        world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        // Editor-only stand-in: Transform only (no Name, no Uid).
+        let camera = world.spawn((Transform::default(),)).id();
+        let old_uid = crate::core::uid::Uid::new();
+        let old_actor = world
+            .spawn((Name("old".to_string()), Transform::default(), old_uid))
+            .id();
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .register(old_uid, old_actor)
+            .expect("register old actor uid");
+        (world, camera, old_actor, old_uid)
+    }
+
+    fn resolve_uid(world: &World, uid: crate::core::uid::Uid) -> Option<Entity> {
+        world
+            .get_resource::<crate::core::resources::PersistentIdRegistry>()
+            .and_then(|registry| registry.resolve(uid))
+    }
+
+    fn write_lifecycle_scene(
+        dir: &Path,
+        file_name: &str,
+        entities: &[(&str, Option<usize>)],
+    ) -> (PathBuf, Vec<crate::core::uid::Uid>) {
+        let mut scene = Scene::new();
+        for (name, parent) in entities {
+            scene.add_entity(*name, Vec3::ZERO, *parent);
+        }
+        let uids: Vec<crate::core::uid::Uid> = scene
+            .entities
+            .iter()
+            .map(|e| e.uid.expect("add_entity assigns a uid"))
+            .collect();
+        let path = dir.join(file_name);
+        std::fs::write(&path, scene.to_ron().expect("scene ron")).expect("write scene file");
+        (path, uids)
+    }
+
+    fn lifecycle_paths(dir: &Path) -> crate::project_paths::ProjectPaths {
+        crate::project_paths::ProjectPaths::from_root(dir).expect("temp project root is a dir")
+    }
+
+    // --- P5.4.4.1: File -> Save As... ---
+
+    #[test]
+    fn save_as_works_for_untitled_scene() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, _camera, _old_actor, _old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let health = EditorHealthState::default();
+        let mut scene_path: Option<PathBuf> = None;
+        let mut dirty = true;
+        let target = paths.scenes_root.join("fresh.ron");
+        let outcome = Editor::save_as_scene(
+            &health,
+            &paths,
+            &mut scene_path,
+            &mut dirty,
+            &mut world,
+            &registry,
+            |paths, current| {
+                assert!(current.is_none(), "untitled scene has no active path");
+                assert!(
+                    paths
+                        .scenes_root
+                        .ends_with(Path::new("assets").join("scenes")),
+                    "untitled Save As starts in the project scenes directory: {:?}",
+                    paths.scenes_root
+                );
+                Some(target.clone())
+            },
+        );
+        match outcome {
+            SaveAsOutcome::Saved {
+                target: saved_target,
+                saved,
+            } => {
+                assert_eq!(saved_target, target);
+                assert_eq!(saved.scene.entities.len(), 1);
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        assert_eq!(scene_path.as_deref(), Some(target.as_path()));
+        assert!(!dirty, "successful Save As clears dirty");
+        assert!(target.exists(), "new scene file must be written");
+        let reloaded = Scene::from_ron_validated(&std::fs::read_to_string(&target).unwrap())
+            .expect("written scene validates");
+        assert_eq!(reloaded.entities.len(), 1);
+    }
+
+    #[test]
+    fn save_as_cancel_keeps_path_dirty_and_old_file() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, _camera, _old_actor, _old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let health = EditorHealthState::default();
+        let old = paths.scenes_root.join("scene_a.ron");
+        std::fs::create_dir_all(&paths.scenes_root).expect("scenes dir");
+        std::fs::write(&old, "original-bytes").expect("old file");
+        let mut scene_path = Some(old.clone());
+        let mut dirty = true;
+        let outcome = Editor::save_as_scene(
+            &health,
+            &paths,
+            &mut scene_path,
+            &mut dirty,
+            &mut world,
+            &registry,
+            |_paths, current| {
+                assert_eq!(
+                    current,
+                    Some(old.as_path()),
+                    "chooser sees the active scene path"
+                );
+                None
+            },
+        );
+        assert!(
+            matches!(outcome, SaveAsOutcome::Cancelled),
+            "got {outcome:?}"
+        );
+        assert_eq!(scene_path.as_deref(), Some(old.as_path()));
+        assert!(dirty, "cancel must not clear dirty");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "original-bytes");
+    }
+
+    #[test]
+    fn save_as_write_failure_keeps_path_dirty_and_old_file() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, _camera, _old_actor, _old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let health = EditorHealthState::default();
+
+        // First save: an untitled scene gets a real file (scene_a.ron).
+        let old = paths.scenes_root.join("scene_a.ron");
+        let mut scene_path: Option<PathBuf> = None;
+        let mut dirty = true;
+        let first = Editor::save_as_scene(
+            &health,
+            &paths,
+            &mut scene_path,
+            &mut dirty,
+            &mut world,
+            &registry,
+            |_paths, _current| Some(old.clone()),
+        );
+        assert!(
+            matches!(first, SaveAsOutcome::Saved { .. }),
+            "got {first:?}"
+        );
+        let bytes_before = std::fs::read(&old).expect("saved file readable");
+
+        // Second Save As onto a path that is a directory: atomic_write
+        // cannot replace it, so the write fails.
+        let blocked = temp.path().join("blocked.ron");
+        std::fs::create_dir_all(&blocked).expect("blocked target dir");
+        dirty = true;
+        let outcome = Editor::save_as_scene(
+            &health,
+            &paths,
+            &mut scene_path,
+            &mut dirty,
+            &mut world,
+            &registry,
+            |_paths, _current| Some(blocked.clone()),
+        );
+        let SaveAsOutcome::Failed(error) = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert!(error.contains("could not write scene"), "got: {error}");
+        assert_eq!(
+            scene_path.as_deref(),
+            Some(old.as_path()),
+            "active path unchanged on failure"
+        );
+        assert!(dirty, "dirty stays set on failure");
+        assert_eq!(
+            std::fs::read(&old).unwrap(),
+            bytes_before,
+            "old file must stay byte-identical"
+        );
+        assert!(blocked.is_dir(), "failed target must be untouched");
+    }
+
+    #[test]
+    fn save_as_gate_matches_save_when_degraded() {
+        let healthy = EditorHealthState::default();
+        assert!(Editor::save_as_gate(&healthy).is_ok());
+
+        let mut degraded = EditorHealthState::default();
+        degraded.enter_degraded("Scene load rejected: boom; ROLLBACK FAILED: x");
+        let err = Editor::save_as_gate(&degraded).expect_err("Save As must be gated");
+        assert!(err.contains("Save As blocked"), "{err}");
+        assert!(err.contains("restart the editor"), "{err}");
+
+        // The gated flow must not pick a path or touch path/dirty.
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, _camera, _old_actor, _old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let old = paths.scenes_root.join("scene_a.ron");
+        let mut scene_path = Some(old.clone());
+        let mut dirty = true;
+        let outcome = Editor::save_as_scene(
+            &degraded,
+            &paths,
+            &mut scene_path,
+            &mut dirty,
+            &mut world,
+            &registry,
+            |_paths, _current| panic!("chooser must not open while degraded"),
+        );
+        assert!(
+            matches!(outcome, SaveAsOutcome::Blocked(_)),
+            "got {outcome:?}"
+        );
+        assert_eq!(scene_path.as_deref(), Some(old.as_path()));
+        assert!(dirty);
+    }
+
+    #[test]
+    fn save_as_success_switches_active_path_and_preserves_old_file() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, _camera, _old_actor, _old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let health = EditorHealthState::default();
+        let old = paths.scenes_root.join("scene_a.ron");
+        let new = paths.scenes_root.join("scene_b.ron");
+
+        let mut scene_path: Option<PathBuf> = None;
+        let mut dirty = true;
+        let first = Editor::save_as_scene(
+            &health,
+            &paths,
+            &mut scene_path,
+            &mut dirty,
+            &mut world,
+            &registry,
+            |_paths, _current| Some(old.clone()),
+        );
+        assert!(
+            matches!(first, SaveAsOutcome::Saved { .. }),
+            "got {first:?}"
+        );
+        let bytes_a = std::fs::read(&old).expect("scene A readable");
+
+        // Add an actor, mark dirty, then Save As to a new file.
+        let uid = crate::core::uid::Uid::new();
+        let added = world
+            .spawn((Name("added".to_string()), Transform::default(), uid))
+            .id();
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .register(uid, added)
+            .expect("register added uid");
+        dirty = true;
+        let outcome = Editor::save_as_scene(
+            &health,
+            &paths,
+            &mut scene_path,
+            &mut dirty,
+            &mut world,
+            &registry,
+            |_paths, current| {
+                assert_eq!(current, Some(old.as_path()));
+                Some(new.clone())
+            },
+        );
+        let saved_count = match outcome {
+            SaveAsOutcome::Saved { target, saved } => {
+                assert_eq!(target, new);
+                saved.scene.entities.len()
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        };
+        assert_eq!(saved_count, 2, "both actors written to the new file");
+        assert_eq!(
+            scene_path.as_deref(),
+            Some(new.as_path()),
+            "active path moves to the new file"
+        );
+        assert!(!dirty, "clean after Save As");
+        assert_eq!(
+            std::fs::read(&old).unwrap(),
+            bytes_a,
+            "old scene A must stay byte-identical"
+        );
+        assert_ne!(new, old);
+        let reloaded_b = Scene::from_ron_validated(&std::fs::read_to_string(&new).unwrap())
+            .expect("B validates");
+        assert_eq!(reloaded_b.entities.len(), 2);
+        let reloaded_a = Scene::from_ron_validated(&std::fs::read_to_string(&old).unwrap())
+            .expect("A validates");
+        assert_eq!(
+            reloaded_a.entities.len(),
+            1,
+            "A keeps only its original actor"
+        );
+    }
+
+    #[test]
+    fn join_diagnostic_reasons_joins_and_truncates_on_char_boundary() {
+        assert_eq!(join_diagnostic_reasons(&[]), "");
+        assert_eq!(
+            join_diagnostic_reasons(&["one".to_string(), "two".to_string()]),
+            "one; two"
+        );
+        let long = "x".repeat(300);
+        let joined = join_diagnostic_reasons(&[long]);
+        assert!(joined.ends_with('…'), "{joined}");
+        assert!(
+            joined.chars().count() <= 241,
+            "truncated: {}",
+            joined.chars().count()
+        );
+        // Multi-byte chars must not panic mid-codepoint.
+        let wide = "é".repeat(200);
+        let joined = join_diagnostic_reasons(&[wide]);
+        assert!(joined.ends_with('…'), "{joined}");
+    }
+
+    #[test]
+    fn rollback_staged_scene_load_restores_old_mappings() {
+        let (mut world, _camera, old_actor, old_uid) = lifecycle_world();
+        let staged_uid = crate::core::uid::Uid::new();
+        let staged = world
+            .spawn((Name("staged".to_string()), Transform::default(), staged_uid))
+            .id();
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .register(staged_uid, staged)
+            .expect("register staged uid");
+        // Simulate the transaction having already detached the old
+        // mapping (it unregisters old UIDs before staging).
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .unregister(old_uid);
+
+        let errors = Editor::rollback_staged_scene_load(
+            &mut world,
+            &[staged],
+            &[staged_uid],
+            &[(old_actor, old_uid)],
+        );
+
+        assert!(errors.is_empty(), "clean rollback: {errors:?}");
+        assert_eq!(world.get::<Name>(staged), None, "staged entity despawned");
+        assert_eq!(resolve_uid(&world, staged_uid), None);
+        assert_eq!(resolve_uid(&world, old_uid), Some(old_actor));
+    }
+
+    #[test]
+    fn rollback_staged_scene_load_injected_restore_conflict_reports_errors() {
+        let (mut world, camera, old_actor, old_uid) = lifecycle_world();
+        // Failure injection: an intruder entity grabs the old UID, so
+        // restoring old_uid -> old_actor must conflict.
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .unregister(old_uid);
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .register(old_uid, camera)
+            .expect("intruder takes old uid");
+
+        let staged_uid = crate::core::uid::Uid::new();
+        let staged = world.spawn((Transform::default(), staged_uid)).id();
+
+        let errors = Editor::rollback_staged_scene_load(
+            &mut world,
+            &[staged],
+            &[staged_uid],
+            &[(old_actor, old_uid)],
+        );
+
+        assert!(!errors.is_empty(), "restore conflict must be reported");
+        assert!(
+            errors.iter().any(|e| e.contains("could not restore UID")),
+            "conflict named: {errors:?}"
+        );
+        // Staged cleanup still happened; the intruder mapping is intact.
+        assert_eq!(world.get::<Transform>(staged), None, "staged despawned");
+        assert_eq!(resolve_uid(&world, old_uid), Some(camera));
+        // The transaction folds these into "ROLLBACK FAILED", which
+        // the editor classifies as a degraded (fail-stop) cause.
+        let message = format!(
+            "Scene load rejected: injected; ROLLBACK FAILED: {}",
+            errors.join("; ")
+        );
+        assert!(crate::feedback::degraded_cause_for_error(&message).is_some());
+    }
+
+    #[test]
+    fn load_transaction_replaces_old_scene_and_unregisters_old_uids() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, camera, old_actor, old_uid) = lifecycle_world();
+        let (path, uids) = write_lifecycle_scene(
+            temp.path(),
+            "level.ron",
+            &[("root", None), ("child", Some(0))],
+        );
+        let registry = crate::asset_database::AssetRegistry::new();
+        let loaded = Editor::load_scene_transaction(
+            &mut world,
+            &path,
+            &registry,
+            &lifecycle_paths(temp.path()),
+        )
+        .expect("valid scene must load transactionally");
+
+        assert_eq!(loaded.spawned.len(), 2);
+        assert!(
+            world.get_entity(old_actor).is_err(),
+            "replaced scene actor must be despawned"
+        );
+        assert_eq!(
+            resolve_uid(&world, old_uid),
+            None,
+            "old scene UID must be unregistered"
+        );
+        assert!(
+            world.get_entity(camera).is_ok(),
+            "editor-only entity must survive a scene load"
+        );
+        assert_eq!(
+            world.get::<crate::transform::Parent>(loaded.spawned[1]),
+            Some(&crate::transform::Parent(loaded.spawned[0])),
+            "parent link must be restored on the spawned entities"
+        );
+        assert_eq!(resolve_uid(&world, uids[0]), Some(loaded.spawned[0]));
+        assert_eq!(resolve_uid(&world, uids[1]), Some(loaded.spawned[1]));
+        assert_eq!(loaded.scene.entities[1].uid, Some(uids[1]));
+    }
+
+    #[test]
+    fn load_transaction_failures_leave_world_and_registry_untouched() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, camera, old_actor, old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let count_before = world.query::<Entity>().iter(&world).count();
+
+        // Parse failure.
+        let garbage = temp.path().join("garbage.ron");
+        std::fs::write(&garbage, "this is not a scene !!!").expect("write garbage");
+        let err = Editor::load_scene_transaction(&mut world, &garbage, &registry, &paths)
+            .expect_err("garbage file must be rejected");
+        assert!(err.contains("Failed to load scene"), "got: {err}");
+
+        // Validation failure: parent cycle in the file.
+        let mut cyclic = Scene::new();
+        cyclic.add_entity("a", Vec3::ZERO, Some(1));
+        cyclic.add_entity("b", Vec3::ZERO, Some(0));
+        let cyclic_path = temp.path().join("cyclic.ron");
+        std::fs::write(
+            &cyclic_path,
+            cyclic.to_ron().expect("cyclic scene still serializes"),
+        )
+        .expect("write cyclic scene");
+        let err = Editor::load_scene_transaction(&mut world, &cyclic_path, &registry, &paths)
+            .expect_err("cyclic scene must be rejected");
+        assert!(err.contains("Failed to load scene"), "got: {err}");
+
+        assert_eq!(
+            world.query::<Entity>().iter(&world).count(),
+            count_before,
+            "failed loads must not spawn or despawn anything"
+        );
+        assert!(world.get_entity(old_actor).is_ok());
+        assert!(world.get_entity(camera).is_ok());
+        assert_eq!(
+            resolve_uid(&world, old_uid),
+            Some(old_actor),
+            "old UID mapping must survive failed loads"
+        );
+    }
+
+    #[test]
+    fn load_transaction_uid_conflict_outside_old_scene_is_rejected() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, camera, old_actor, old_uid) = lifecycle_world();
+        // Incoming scene reuses a UID currently registered to the
+        // editor-only entity (not part of the replaceable scene).
+        let conflict_uid = crate::core::uid::Uid::new();
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .register(conflict_uid, camera)
+            .expect("register conflict uid to camera");
+        let (path, _uids) = write_lifecycle_scene(temp.path(), "conflict.ron", &[("new", None)]);
+        // Patch the file's stored UID to the conflicting one.
+        let mut stored: Scene =
+            crate::scene::Scene::from_ron_validated(&std::fs::read_to_string(&path).unwrap())
+                .expect("fresh scene validates");
+        stored.entities[0].uid = Some(conflict_uid);
+        std::fs::write(&path, stored.to_ron().expect("ron")).expect("rewrite");
+
+        let registry = crate::asset_database::AssetRegistry::new();
+        let err = Editor::load_scene_transaction(
+            &mut world,
+            &path,
+            &registry,
+            &lifecycle_paths(temp.path()),
+        )
+        .expect_err("UID conflict outside the old scene must reject the load");
+        assert!(err.contains("already registered"), "got: {err}");
+        assert!(world.get_entity(old_actor).is_ok());
+        assert_eq!(resolve_uid(&world, old_uid), Some(old_actor));
+        assert_eq!(resolve_uid(&world, conflict_uid), Some(camera));
+    }
+
+    #[test]
+    fn load_transaction_second_load_switches_scene_cleanly() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, _camera, old_actor, old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let (path_a, uids_a) =
+            write_lifecycle_scene(temp.path(), "a.ron", &[("a1", None), ("a2", None)]);
+        let (path_b, uids_b) = write_lifecycle_scene(temp.path(), "b.ron", &[("b1", None)]);
+
+        let loaded_a =
+            Editor::load_scene_transaction(&mut world, &path_a, &registry, &paths).expect("load A");
+        let loaded_b =
+            Editor::load_scene_transaction(&mut world, &path_b, &registry, &paths).expect("load B");
+
+        assert!(world.get_entity(old_actor).is_err());
+        assert!(world.get_entity(loaded_a.spawned[0]).is_err());
+        assert!(world.get_entity(loaded_a.spawned[1]).is_err());
+        assert_eq!(resolve_uid(&world, old_uid), None);
+        assert_eq!(resolve_uid(&world, uids_a[0]), None);
+        assert_eq!(resolve_uid(&world, uids_a[1]), None);
+        assert_eq!(resolve_uid(&world, uids_b[0]), Some(loaded_b.spawned[0]));
+    }
+
+    #[test]
+    fn despawn_scene_owned_removes_uids_keeps_editor_only_and_is_repeatable() {
+        let (mut world, camera, old_actor, old_uid) = lifecycle_world();
+        // Unnamed scene-owned actor (Uid only) must also be removed.
+        let unnamed_uid = crate::core::uid::Uid::new();
+        let unnamed = world.spawn((Transform::default(), unnamed_uid)).id();
+        world
+            .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+            .expect("registry resource")
+            .register(unnamed_uid, unnamed)
+            .expect("register unnamed uid");
+
+        let despawned = Editor::despawn_scene_owned(&mut world);
+        assert_eq!(despawned.len(), 2);
+        assert!(world.get_entity(old_actor).is_err());
+        assert!(world.get_entity(unnamed).is_err());
+        assert!(world.get_entity(camera).is_ok(), "editor-only must survive");
+        assert_eq!(resolve_uid(&world, old_uid), None);
+        assert_eq!(resolve_uid(&world, unnamed_uid), None);
+
+        // Repeated New Scene is a no-op, not an accumulation of stale state.
+        let again = Editor::despawn_scene_owned(&mut world);
+        assert!(again.is_empty());
+        assert!(world.get_entity(camera).is_ok());
+    }
+
+    #[test]
+    fn new_scene_cleanup_then_reopen_same_file_has_no_uid_conflict() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (mut world, _camera, _old_actor, _old_uid) = lifecycle_world();
+        let registry = crate::asset_database::AssetRegistry::new();
+        let paths = lifecycle_paths(temp.path());
+        let (path, uids) = write_lifecycle_scene(temp.path(), "level.ron", &[("only", None)]);
+
+        let first =
+            Editor::load_scene_transaction(&mut world, &path, &registry, &paths).expect("load");
+        // New Scene cleanup via the same helper new_scene uses.
+        Editor::despawn_scene_owned(&mut world);
+        assert_eq!(resolve_uid(&world, uids[0]), None);
+
+        // Reopening the same file must not collide with stale UIDs.
+        let second = Editor::load_scene_transaction(&mut world, &path, &registry, &paths)
+            .expect("reopen after new-scene cleanup must succeed");
+        assert_eq!(resolve_uid(&world, uids[0]), Some(second.spawned[0]));
+        assert!(world.get_entity(first.spawned[0]).is_err());
+    }
+
+    #[test]
+    fn save_to_file_replaces_existing_file_on_success() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut world = World::new();
+        let _root = spawn_named_actor(&mut world, "root", None);
+        let target = temp.path().join("level.ron");
+        std::fs::write(&target, "SENTINEL").expect("write sentinel");
+
+        let registry = crate::asset_database::AssetRegistry::new();
+        let saved = Editor::save_scene_to_file(
+            &mut world,
+            &target,
+            &registry,
+            &lifecycle_paths(temp.path()),
+        )
+        .expect("save must succeed");
+        assert_eq!(saved.scene.entities.len(), 1);
+
+        let text = std::fs::read_to_string(&target).expect("read back");
+        assert_ne!(text, "SENTINEL", "successful save must replace the file");
+        let reparsed = Scene::from_ron_validated(&text).expect("saved scene must validate");
+        assert_eq!(reparsed.entities.len(), 1);
+        assert_eq!(reparsed.entities[0].name, "root");
+    }
+
+    #[test]
+    fn save_to_file_serialization_error_leaves_existing_file_untouched() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut world = World::new();
+        let parent = spawn_named_actor(&mut world, "parent", None);
+        let _child = spawn_named_actor(&mut world, "child", Some(parent));
+        world.despawn(parent);
+        let target = temp.path().join("level.ron");
+        std::fs::write(&target, "SENTINEL").expect("write sentinel");
+
+        let registry = crate::asset_database::AssetRegistry::new();
+        let err = Editor::save_scene_to_file(
+            &mut world,
+            &target,
+            &registry,
+            &lifecycle_paths(temp.path()),
+        )
+        .expect_err("dangling parent must refuse the save");
+        assert!(!err.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read back"),
+            "SENTINEL",
+            "failed save must not touch the existing file"
+        );
+    }
+
+    #[test]
+    fn save_to_file_parent_creation_failure_is_reported() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut world = World::new();
+        let _root = spawn_named_actor(&mut world, "root", None);
+        // Blocker: a regular file where a directory is required.
+        let blocker = temp.path().join("blocker");
+        std::fs::write(&blocker, "BLOCKER").expect("write blocker file");
+        let target = blocker.join("scene.ron");
+
+        let registry = crate::asset_database::AssetRegistry::new();
+        let err = Editor::save_scene_to_file(
+            &mut world,
+            &target,
+            &registry,
+            &lifecycle_paths(temp.path()),
+        )
+        .expect_err("un-creatable parent directory must fail the save");
+        assert!(
+            err.contains("could not create scene directory"),
+            "error must carry operation context: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&blocker).expect("read blocker"),
+            "BLOCKER"
+        );
+    }
+
+    #[test]
+    fn save_to_file_creates_missing_parent_directories() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut world = World::new();
+        let _root = spawn_named_actor(&mut world, "root", None);
+        let target = temp.path().join("deep").join("nested").join("scene.ron");
+
+        let registry = crate::asset_database::AssetRegistry::new();
+        Editor::save_scene_to_file(
+            &mut world,
+            &target,
+            &registry,
+            &lifecycle_paths(temp.path()),
+        )
+        .expect("missing parents must be created");
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn duplicate_roots_rejects_cyclic_ancestors_without_spawning() {
+        let mut world = World::new();
+        // Cycle above the selection: A <-> B, C hangs below A. This is
+        // the ancestor climb that used to spin forever.
+        let a = spawn_named_actor(&mut world, "a", None);
+        let b = spawn_named_actor(&mut world, "b", Some(a));
+        let c = spawn_named_actor(&mut world, "c", Some(a));
+        world.entity_mut(a).insert(crate::transform::Parent(b));
+
+        let before = world.query::<Entity>().iter(&world).count();
+        let err = duplicate_roots(&world, &[c])
+            .expect_err("cyclic ancestors must refuse duplication roots");
+        assert!(err.contains("cycle"), "error must name the cycle: {err}");
+        // No partial duplication: the helper spawns nothing, and
+        // duplicate_selected returns before building any spawn command.
+        assert_eq!(world.query::<Entity>().iter(&world).count(), before);
+    }
+
+    #[test]
+    fn duplicate_roots_picks_only_outermost_selection() {
+        let mut world = World::new();
+        let root = spawn_named_actor(&mut world, "root", None);
+        let child = spawn_named_actor(&mut world, "child", Some(root));
+        let grandchild = spawn_named_actor(&mut world, "grandchild", Some(child));
+
+        assert_eq!(
+            duplicate_roots(&world, &[root, child]).expect("valid selection"),
+            vec![root]
+        );
+        assert_eq!(
+            duplicate_roots(&world, &[grandchild]).expect("valid selection"),
+            vec![grandchild]
+        );
+    }
+
+    #[test]
+    fn duplicate_subtree_cycle_is_detected_before_spawning() {
+        // Cycle strictly inside the subtree (below the selected root):
+        // duplicate_selected validates every collected entity with
+        // check_parent_chain before building spawn nodes.
+        let mut world = World::new();
+        let root = spawn_named_actor(&mut world, "root", None);
+        let a = spawn_named_actor(&mut world, "a", Some(root));
+        let b = spawn_named_actor(&mut world, "b", Some(a));
+        world.entity_mut(a).insert(crate::transform::Parent(b));
+
+        assert!(crate::scene::check_parent_chain(&world, a).is_err());
+        assert!(crate::scene::check_parent_chain(&world, root).is_ok());
+    }
+
+    #[test]
+    fn outliner_rows_truncate_deep_chain_without_recursion() {
+        let mut world = World::new();
+        let root = spawn_named_actor(&mut world, "n0", None);
+        let mut parent = root;
+        for i in 1..300 {
+            parent = spawn_named_actor(&mut world, &format!("n{i}"), Some(parent));
+        }
+
+        let rows = outliner_rows(&mut world, &[root]);
+        let nodes: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r, OutlinerRow::Node(..)))
+            .collect();
+        assert_eq!(
+            nodes.len(),
+            OUTLINER_MAX_DEPTH + 1,
+            "nodes render exactly to the documented depth limit"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, OutlinerRow::Truncated(_, d) if *d == OUTLINER_MAX_DEPTH + 1)),
+            "one diagnostic Truncated row at the limit: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| matches!(r, OutlinerRow::Cycle(..))),
+            "deep valid chain has no cycle rows"
+        );
+    }
+
+    #[test]
+    fn outliner_rows_stop_at_cycle_with_diagnostic_row() {
+        let mut world = World::new();
+        let a = spawn_named_actor(&mut world, "a", None);
+        let b = spawn_named_actor(&mut world, "b", Some(a));
+        world.entity_mut(a).insert(crate::transform::Parent(b));
+
+        // Roots are passed explicitly here: in production cycle members
+        // are never roots, but the traversal must still terminate with
+        // a diagnostic row if a cycle is ever entered.
+        let rows = outliner_rows(&mut world, &[a]);
+        assert_eq!(
+            rows,
+            vec![
+                OutlinerRow::Node(a, 0),
+                OutlinerRow::Node(b, 1),
+                OutlinerRow::Cycle(a, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn outliner_rows_expand_orphan_of_dead_parent() {
+        let mut world = World::new();
+        let gone = spawn_named_actor(&mut world, "gone", None);
+        let orphan = spawn_named_actor(&mut world, "orphan", Some(gone));
+        let kid = spawn_named_actor(&mut world, "kid", Some(orphan));
+        world.despawn(gone);
+
+        let roots = outliner_root_entities(&mut world, "Default");
+        assert_eq!(roots, vec![orphan]);
+        let rows = outliner_rows(&mut world, &roots);
+        assert_eq!(
+            rows,
+            vec![OutlinerRow::Node(orphan, 0), OutlinerRow::Node(kid, 1)]
+        );
+    }
+
+    #[test]
+    fn collect_subtree_ordered_parent_before_child_and_cycle_safe() {
+        let mut world = World::new();
+        let root = spawn_named_actor(&mut world, "root", None);
+        let child = spawn_named_actor(&mut world, "child", Some(root));
+        let grandchild = spawn_named_actor(&mut world, "grandchild", Some(child));
+
+        let ordered = collect_subtree_ordered(&mut world, &[root]);
+        assert_eq!(ordered, vec![root, child, grandchild]);
+
+        // Starting inside a cycle terminates with each entity once
+        // (production duplicate flow rejects such selections earlier
+        // via check_parent_chain; the collector itself must not spin).
+        let mut world = World::new();
+        let a = spawn_named_actor(&mut world, "a", None);
+        let b = spawn_named_actor(&mut world, "b", Some(a));
+        world.entity_mut(a).insert(crate::transform::Parent(b));
+        let ordered = collect_subtree_ordered(&mut world, &[a]);
+        assert_eq!(ordered, vec![a, b]);
+    }
+
+    #[test]
+    fn collect_subtree_ordered_handles_deep_chain_iteratively() {
+        let mut world = World::new();
+        let root = spawn_named_actor(&mut world, "n0", None);
+        let mut parent = root;
+        for i in 1..500 {
+            parent = spawn_named_actor(&mut world, &format!("n{i}"), Some(parent));
+        }
+        let ordered = collect_subtree_ordered(&mut world, &[root]);
+        assert_eq!(ordered.len(), 500);
+        assert_eq!(ordered[0], root);
+        assert_eq!(*ordered.last().unwrap(), parent);
     }
 
     fn fly_input(
@@ -10295,8 +12704,17 @@ mod tests {
         );
     }
 
+    // Both rename-transaction tests below arm process-global failure
+    // injection flags (`fail_next_*`); run concurrently, one test's
+    // injected failure leaks into the other's transaction. Serialize
+    // them on this lock (test-only).
+    static RENAME_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn rename_transaction_rolls_back_after_injected_database_save_failure() {
+        let _hook_guard = RENAME_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let (registry, root, old_path) = p4_import_two_mesh(temp.path());
         let paths = crate::project_paths::ProjectPaths::from_root(temp.path()).unwrap();
@@ -10351,6 +12769,9 @@ mod tests {
 
     #[test]
     fn rename_transaction_reports_injected_filesystem_rollback_failure() {
+        let _hook_guard = RENAME_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let (registry, root, old_path) = p4_import_two_mesh(temp.path());
         let paths = crate::project_paths::ProjectPaths::from_root(temp.path()).unwrap();
@@ -10419,6 +12840,41 @@ mod tests {
             assert!(!registry.contains(*id), "asset {id} must be removed");
         }
         assert_eq!(match_model_roots(&registry, &old_source), RootMatch::None);
+    }
+
+    #[test]
+    fn delete_imported_source_storage_failure_restores_registry_and_errors() {
+        // P5.4.4 Stage B: a storage.remove_asset failure must not be
+        // swallowed. The delete returns an explicit error and the
+        // registry entries are restored (payloads removed before the
+        // failure are documented as not restored).
+        let temp = tempfile::tempdir().unwrap();
+        let (mut registry, root, _path) = p4_import_two_mesh(temp.path());
+        let old_source = registry.get(root).expect("root meta").source_path.clone();
+        let len_before = registry.len();
+
+        let mut storage = crate::test_support::temp_storage(temp.path());
+        storage
+            .store_asset(root, AssetType::Mesh, b"payload")
+            .expect("store payload");
+        storage.fail_next_index_save();
+
+        let error = delete_imported_source(&mut registry, &mut storage, &old_source)
+            .expect_err("storage failure must abort the delete with an error");
+        assert!(
+            error.contains("delete failed"),
+            "error must identify the failed operation: {error}"
+        );
+        assert_eq!(
+            registry.len(),
+            len_before,
+            "registry entries must be restored after a storage failure"
+        );
+        assert!(registry.contains(root), "root asset must be restored");
+        assert!(
+            storage.has_asset(root),
+            "payload whose removal failed must remain stored"
+        );
     }
 
     // --- Inspector status ------------------------------------------
@@ -11186,7 +13642,8 @@ mod tests {
             .expect("instantiate must succeed");
         assert_eq!(count, 8);
 
-        let (mut scene, _ids) = Editor::serialize_live_scene(&mut world);
+        let (mut scene, _ids) =
+            Editor::serialize_live_scene(&mut world).expect("instantiated scene must serialize");
         let mut pre_pairs: Vec<(String, String)> = scene
             .entities
             .iter()

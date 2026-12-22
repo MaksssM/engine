@@ -36,15 +36,36 @@ pub trait Command: Send + Sync {
         ""
     }
 
+    /// Validate the command against the current world before execution.
+    ///
+    /// `HistoryManager::push`/`redo` refuse commands whose validation
+    /// fails (nothing is executed or recorded), so an invalid command
+    /// can never masquerade as a successful history entry. Direct
+    /// `execute` callers should treat a failed validation as "do not
+    /// run"; implementations also re-check defensively in `execute`.
+    fn validate(&self, _world: &World) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Execute the command on the given world.
-    fn execute(&mut self, world: &mut World);
+    ///
+    /// Returns `Err` when the operation could not be applied (missing
+    /// entity/component, registry conflict, ...). Implementations must
+    /// leave the world unchanged on failure where feasible; callers
+    /// must not treat a failed command as an applied one.
+    fn execute(&mut self, world: &mut World) -> Result<(), String>;
 
     /// Undo the command, restoring the previous state.
-    fn undo(&mut self, world: &mut World);
+    ///
+    /// Returns `Err` when the inverse operation could not be applied.
+    /// `HistoryManager` keeps the command on its stack on failure so
+    /// the operation can be retried or diagnosed instead of silently
+    /// moving to the redo stack.
+    fn undo(&mut self, world: &mut World) -> Result<(), String>;
 
     /// Redo the command. Defaults to re-executing.
-    fn redo(&mut self, world: &mut World) {
-        self.execute(world);
+    fn redo(&mut self, world: &mut World) -> Result<(), String> {
+        self.execute(world)
     }
 
     /// Downcast to Any for accessing command-specific data.
@@ -84,41 +105,99 @@ impl HistoryManager {
 
     /// Push a new command to the history.
     /// This executes the command and clears the redo stack.
-    pub fn push(&mut self, mut command: Box<dyn Command>, world: &mut World) {
-        command.execute(world);
+    ///
+    /// Returns `Err` (and records nothing) when validation refuses the
+    /// command or execution fails: a failed command must never appear
+    /// as a successful history entry. The redo stack is cleared only
+    /// after a successful execution.
+    pub fn push(&mut self, mut command: Box<dyn Command>, world: &mut World) -> Result<(), String> {
+        let name = command.name().to_string();
+        if let Err(e) = command.validate(world) {
+            tracing::error!("command '{name}' refused: {e}");
+            return Err(format!("command '{name}' refused: {e}"));
+        }
+        if let Err(e) = command.execute(world) {
+            tracing::error!("command '{name}' failed: {e}");
+            return Err(format!("command '{name}' failed: {e}"));
+        }
 
         self.undo_stack.push(command);
 
         // Clear redo stack when a new command is executed
         self.redo_stack.clear();
 
-        // Trim if exceeding capacity
-        if self.undo_stack.len() > self.capacity {
+        self.trim_stacks();
+        Ok(())
+    }
+
+    /// Enforce `capacity` on *both* stacks (the field contract is
+    /// "maximum number of commands to keep in each stack"). Oldest
+    /// entries are dropped first: front of the undo stack, front of
+    /// the redo stack (the end popped by `redo` stays newest).
+    fn trim_stacks(&mut self) {
+        while self.undo_stack.len() > self.capacity {
             self.undo_stack.remove(0);
+        }
+        while self.redo_stack.len() > self.capacity {
+            self.redo_stack.remove(0);
         }
     }
 
     /// Undo the last command.
     /// Returns the name of the undone command, or None if nothing to undo.
-    pub fn undo(&mut self, world: &mut World) -> Option<String> {
-        let mut command = self.undo_stack.pop()?;
+    ///
+    /// On failure the command is restored to the undo stack (not moved
+    /// to redo) and `Err` is returned, so the failure is visible and
+    /// the operation stays retryable instead of being silently lost.
+    pub fn undo(&mut self, world: &mut World) -> Result<Option<String>, String> {
+        let Some(mut command) = self.undo_stack.pop() else {
+            return Ok(None);
+        };
         let name = command.name().to_string();
-        command.undo(world);
-        self.redo_stack.push(command);
-        Some(name)
+        match command.undo(world) {
+            Ok(()) => {
+                self.redo_stack.push(command);
+                self.trim_stacks();
+                Ok(Some(name))
+            }
+            Err(e) => {
+                tracing::error!("undo of '{name}' failed: {e}");
+                self.undo_stack.push(command);
+                Err(format!("undo of '{name}' failed: {e}"))
+            }
+        }
     }
 
     /// Redo the last undone command.
     /// Returns the name of the redone command, or None if nothing to redo.
-    pub fn redo(&mut self, world: &mut World) -> Option<String> {
-        let mut command = self.redo_stack.pop()?;
+    ///
+    /// On validation or execution failure the command is restored to
+    /// the redo stack and `Err` is returned (previously it was dropped
+    /// with only a log line, losing the operation silently).
+    pub fn redo(&mut self, world: &mut World) -> Result<Option<String>, String> {
+        let Some(mut command) = self.redo_stack.pop() else {
+            return Ok(None);
+        };
         let name = command.name().to_string();
-        command.redo(world);
-        self.undo_stack.push(command);
-        if self.undo_stack.len() > self.capacity {
-            self.undo_stack.remove(0);
+        // The world may have changed (outside history) since undo;
+        // re-validate instead of blindly re-applying.
+        if let Err(e) = command.validate(world) {
+            tracing::error!("redo of '{name}' refused: {e}");
+            self.redo_stack.push(command);
+            return Err(format!("redo of '{name}' refused: {e}"));
         }
-        Some(name)
+        match command.redo(world) {
+            Ok(()) => {
+                self.undo_stack.push(command);
+                self.trim_stacks();
+                Ok(Some(name))
+            }
+            Err(e) => {
+                tracing::error!("redo of '{name}' failed: {e}");
+                self.redo_stack.push(command);
+                Err(format!("redo of '{name}' failed: {e}"))
+            }
+        }
     }
 
     /// Check if undo is available.
@@ -147,12 +226,11 @@ impl HistoryManager {
         self.redo_stack.last().map(|c| c.name())
     }
 
-    /// Set a new capacity (truncates if new capacity is smaller).
+    /// Set a new capacity (truncates both stacks if the new capacity
+    /// is smaller than their current lengths).
     pub fn set_capacity(&mut self, new_capacity: usize) {
         self.capacity = new_capacity;
-        while self.undo_stack.len() > self.capacity {
-            self.undo_stack.remove(0);
-        }
+        self.trim_stacks();
     }
 
     /// Get the current capacity.
@@ -259,15 +337,21 @@ impl Command for SetTransformCommand {
         "Set Transform"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if let Some(mut t) = world.get_mut::<Transform>(self.entity) {
             *t = self.new_transform;
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no Transform", self.entity))
         }
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if let Some(mut t) = world.get_mut::<Transform>(self.entity) {
             *t = self.old_transform;
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no Transform", self.entity))
         }
     }
 
@@ -353,9 +437,26 @@ impl Command for SpawnEntityCommand {
         "Create a new entity in the scene"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn validate(&self, world: &World) -> Result<(), String> {
+        // A freshly spawned entity has no descendants and cannot be
+        // its own ancestor, so no cycle check is needed — but the
+        // requested parent must exist at execution time.
+        if let Some(parent) = self.parent
+            && world.get_entity(parent).is_err()
+        {
+            return Err(format!("parent entity {parent:?} does not exist"));
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if self.executed {
-            return;
+            return Ok(());
+        }
+        // Defensive re-check for direct execute() callers: refuse to
+        // spawn at all rather than attach to a missing parent.
+        if let Err(e) = self.validate(world) {
+            return Err(format!("Spawn Entity refused: {e}"));
         }
 
         let mut cmd = world.spawn_empty();
@@ -409,21 +510,24 @@ impl Command for SpawnEntityCommand {
         // Register in PersistentIdRegistry
         if let Some(uid) = self.uid {
             if let Some(mut registry) = world.get_resource_mut::<PersistentIdRegistry>() {
-                if registry.register(uid, new_entity).is_err() {
+                if let Err(e) = registry.register(uid, new_entity) {
                     drop(registry);
-                    let _ = world.despawn(new_entity);
-                    return;
+                    world.despawn(new_entity);
+                    return Err(format!(
+                        "Spawn Entity failed: could not register persistent UID {uid:?}: {e:?}"
+                    ));
                 }
             }
         }
 
         self.entity = Some(new_entity);
         self.executed = true;
+        Ok(())
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if !self.executed {
-            return;
+            return Ok(());
         }
         if let Some(entity) = self.entity {
             if let Some(uid) = self.uid {
@@ -431,10 +535,13 @@ impl Command for SpawnEntityCommand {
                     registry.unregister(uid);
                 }
             }
+            // bevy 0.16 despawn returns bool, not Result; an already-gone
+            // entity already satisfies the undo end-state (absent).
             world.despawn(entity);
             self.entity = None;
         }
         self.executed = false;
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -487,6 +594,66 @@ impl SpawnModelHierarchyCommand {
     }
 }
 
+/// Validate a spawn-hierarchy node graph before anything is spawned:
+/// every `parent_index` must be in range, must not be the node itself,
+/// the parent graph must be acyclic (three-color walk, iterative),
+/// and any effective `external_parent` (no internal parent overriding
+/// it) must reference an existing entity.
+fn validate_model_node_graph(nodes: &[ModelNodeDesc], world: &World) -> Result<(), String> {
+    for (i, node) in nodes.iter().enumerate() {
+        if let Some(parent_idx) = node.parent_index {
+            if parent_idx >= nodes.len() {
+                return Err(format!(
+                    "node {i} ('{}') has parent_index {parent_idx} out of range ({} nodes)",
+                    node.name,
+                    nodes.len()
+                ));
+            }
+            if parent_idx == i {
+                return Err(format!("node {i} ('{}') is its own parent", node.name));
+            }
+        } else if let Some(external) = node.external_parent
+            && world.get_entity(external).is_err()
+        {
+            return Err(format!(
+                "node {i} ('{}') has external_parent {external:?} which does not exist",
+                node.name
+            ));
+        }
+    }
+
+    // Three-color cycle detection over the parent-index graph.
+    const DONE: u8 = 2;
+    let mut state = vec![0u8; nodes.len()];
+    for start in 0..nodes.len() {
+        if state[start] == DONE {
+            continue;
+        }
+        let mut path: Vec<usize> = Vec::new();
+        let mut current = Some(start);
+        while let Some(idx) = current {
+            match state[idx] {
+                DONE => break,
+                1 => {
+                    return Err(format!(
+                        "parent_index graph contains a cycle involving node {idx} ('{}')",
+                        nodes[idx].name
+                    ));
+                }
+                _ => {
+                    state[idx] = 1;
+                    path.push(idx);
+                    current = nodes[idx].parent_index;
+                }
+            }
+        }
+        for idx in path {
+            state[idx] = DONE;
+        }
+    }
+    Ok(())
+}
+
 impl Command for SpawnModelHierarchyCommand {
     fn name(&self) -> &str {
         &self.name
@@ -496,9 +663,18 @@ impl Command for SpawnModelHierarchyCommand {
         "Spawn imported model hierarchy into the scene"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn validate(&self, world: &World) -> Result<(), String> {
+        validate_model_node_graph(&self.nodes, world)
+    }
+
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if self.executed {
-            return;
+            return Ok(());
+        }
+        // Validate the whole graph before the first spawn so an
+        // invalid hierarchy can never leak partial entities.
+        if let Err(e) = self.validate(world) {
+            return Err(format!("Spawn Model Hierarchy refused: {e}"));
         }
 
         self.spawned_entities.clear();
@@ -537,7 +713,7 @@ impl Command for SpawnModelHierarchyCommand {
 
             let entity = cmd.id();
             if let Some(mut registry) = world.get_resource_mut::<PersistentIdRegistry>() {
-                if registry.register(uid, entity).is_err() {
+                if let Err(e) = registry.register(uid, entity) {
                     drop(registry);
                     world.despawn(entity);
                     for spawned in new_entities.drain(..).rev() {
@@ -547,9 +723,12 @@ impl Command for SpawnModelHierarchyCommand {
                         {
                             registry.unregister(old_uid);
                         }
-                        let _ = world.despawn(spawned);
+                        world.despawn(spawned);
                     }
-                    return;
+                    return Err(format!(
+                        "Spawn Model Hierarchy failed: could not register UID for node '{}': {e:?}",
+                        node.name
+                    ));
                 }
             }
             new_entities.push(entity);
@@ -569,11 +748,12 @@ impl Command for SpawnModelHierarchyCommand {
 
         self.spawned_entities = new_entities;
         self.executed = true;
+        Ok(())
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if !self.executed {
-            return;
+            return Ok(());
         }
 
         // Despawn in reverse order (children before parents)
@@ -587,6 +767,7 @@ impl Command for SpawnModelHierarchyCommand {
 
         self.spawned_entities.clear();
         self.executed = false;
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -828,22 +1009,33 @@ where
     FNode: Fn(AssetId) -> Option<NodeData>,
     FLeaf: FnMut(AssetId, &mut Vec<String>) -> Result<Option<HierarchyLeaf>, String>,
 {
-    fn visit<FNode, FLeaf>(
+    // Iterative DFS with an explicit stack (enter/exit frames) so deep
+    // asset hierarchies cannot overflow the call stack. Emission order
+    // and the ancestor-stack cycle guard match the former recursion:
+    // a node already on the ancestor path skips its subtree, while the
+    // same node reached via a sibling subtree is emitted again.
+    enum Frame {
+        Enter(AssetId, usize),
+        Exit(AssetId),
+    }
+
+    fn emit_node<FNode, FLeaf>(
         node_id: AssetId,
         parent_idx: usize,
         get_node: &FNode,
         resolve_leaf: &mut FLeaf,
         nodes: &mut Vec<ModelNodeDesc>,
         diagnostics: &mut Vec<String>,
-        stack: &mut Vec<AssetId>,
-    ) -> Result<(), String>
+        ancestor_stack: &[AssetId],
+        work: &mut Vec<Frame>,
+    ) -> Result<bool, String>
     where
         FNode: Fn(AssetId) -> Option<NodeData>,
         FLeaf: FnMut(AssetId, &mut Vec<String>) -> Result<Option<HierarchyLeaf>, String>,
     {
-        if stack.contains(&node_id) {
+        if ancestor_stack.contains(&node_id) {
             diagnostics.push(format!("cycle detected at node {node_id}; subtree skipped"));
-            return Ok(());
+            return Ok(false);
         }
         let data = get_node(node_id).ok_or_else(|| format!("node {node_id} has no payload"))?;
         let current_idx = nodes.len();
@@ -894,20 +1086,11 @@ where
             }
         }
 
-        stack.push(node_id);
-        for child in &data.children {
-            visit(
-                *child,
-                current_idx,
-                get_node,
-                resolve_leaf,
-                nodes,
-                diagnostics,
-                stack,
-            )?;
+        work.push(Frame::Exit(node_id));
+        for child in data.children.iter().rev() {
+            work.push(Frame::Enter(*child, current_idx));
         }
-        stack.pop();
-        Ok(())
+        Ok(true)
     }
 
     let mut nodes = vec![ModelNodeDesc {
@@ -921,17 +1104,34 @@ where
         group: None,
         components: crate::scene::SerializedComponents::default(),
     }];
-    let mut stack: Vec<AssetId> = Vec::new();
-    for root_node in &root_nodes {
-        visit(
-            *root_node,
-            0,
-            &get_node,
-            &mut resolve_leaf,
-            &mut nodes,
-            &mut diagnostics,
-            &mut stack,
-        )?;
+    let mut ancestor_stack: Vec<AssetId> = Vec::new();
+    let mut work: Vec<Frame> = root_nodes
+        .iter()
+        .rev()
+        .map(|id| Frame::Enter(*id, 0))
+        .collect();
+    while let Some(frame) = work.pop() {
+        match frame {
+            Frame::Enter(node_id, parent_idx) => {
+                let emitted = emit_node(
+                    node_id,
+                    parent_idx,
+                    &get_node,
+                    &mut resolve_leaf,
+                    &mut nodes,
+                    &mut diagnostics,
+                    &ancestor_stack,
+                    &mut work,
+                )?;
+                if emitted {
+                    ancestor_stack.push(node_id);
+                }
+            }
+            Frame::Exit(node_id) => {
+                debug_assert_eq!(ancestor_stack.last(), Some(&node_id));
+                ancestor_stack.pop();
+            }
+        }
     }
     Ok(HierarchyBuild { nodes, diagnostics })
 }
@@ -1163,15 +1363,21 @@ impl Command for SetMeshRendererMaterialCommand {
         "Set MeshRenderer Material"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if let Some(mut renderer) = world.get_mut::<MeshRenderer>(self.entity) {
             *renderer = self.new.clone();
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no MeshRenderer", self.entity))
         }
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if let Some(mut renderer) = world.get_mut::<MeshRenderer>(self.entity) {
             *renderer = self.old.clone();
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no MeshRenderer", self.entity))
         }
     }
 
@@ -1262,66 +1468,254 @@ fn imported_material_ref_for_mesh_impl(
     }
 }
 
-/// Command to despawn an entity.
-pub struct DespawnEntityCommand {
-    entity: Entity,
-    // Store enough to recreate the entity
+/// Snapshot of one entity in a despawned subtree, in parent-before-child order.
+struct DespawnedNode {
+    entity: Entity, // Live handle at snapshot time
     uid: Option<Uid>,
     name: Option<String>,
     transform: Option<Transform>,
-    parent: Option<Entity>,
-    children: Vec<Entity>,
+    /// Parent index inside the same snapshot. `None` means an external parent.
+    parent_index: Option<usize>,
+    external_parent: Option<Entity>,
     visible: bool,
     locked: bool,
     group: Option<String>,
-    // Serialized components
     components: crate::scene::SerializedComponents,
+}
+
+/// Command to despawn an entity and its full descendant subtree.
+pub struct DespawnEntityCommand {
+    entity: Entity,
+    nodes: Vec<DespawnedNode>,
+    /// Live handles of the restored subtree, aligned with `nodes`.
+    restored: Vec<Entity>,
+    executed: bool,
 }
 
 impl DespawnEntityCommand {
     pub fn new(world: &mut World, entity: Entity) -> Option<Self> {
-        let name = world.get::<Name>(entity).map(|n| n.0.clone());
-        let transform = world.get::<Transform>(entity).copied();
-        let uid = world.get::<Uid>(entity).copied();
-        let parent = world.get::<Parent>(entity).map(|p| p.0);
-        let visible = world.get::<Visible>(entity).map(|v| v.0).unwrap_or(true);
-        let locked = world.get::<Locked>(entity).map(|l| l.0).unwrap_or(false);
-        let group = world.get::<FolderGroup>(entity).map(|g| g.0.clone());
+        // Collect children recursively, parent-before-child order
+        let mut ordered: Vec<Entity> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(entity);
+        while let Some(current) = queue.pop_front() {
+            if !visited.insert(current) {
+                continue;
+            }
+            ordered.push(current);
+            let children: Vec<Entity> = world
+                .query::<(Entity, &Parent)>()
+                .iter(world)
+                .filter_map(|(child, child_parent)| (child_parent.0 == current).then_some(child))
+                .collect();
+            for child in children {
+                queue.push_back(child);
+            }
+        }
+        if ordered.is_empty() {
+            return None;
+        }
 
-        // Collect children
-        let children: Vec<Entity> = world
-            .query::<(Entity, &Parent)>()
-            .iter(world)
-            .filter_map(|(child, child_parent)| (child_parent.0 == entity).then_some(child))
-            .collect();
+        // Map every entity to its snapshot index.
+        let index_of: std::collections::HashMap<Entity, usize> =
+            ordered.iter().enumerate().map(|(i, e)| (*e, i)).collect();
 
-        // Serialize components using scene serialization
-        let mut components = crate::scene::SerializedComponents::default();
-        if let Some(mesh_filter) = world.get::<crate::core::components::MeshFilter>(entity) {
-            components.mesh_filter = Some(mesh_filter.clone());
-        }
-        if let Some(mesh_renderer) = world.get::<crate::core::components::MeshRenderer>(entity) {
-            components.mesh_renderer = Some(mesh_renderer.clone());
-        }
-        if let Some(camera) = world.get::<crate::camera::Camera3D>(entity) {
-            components.camera = Some(*camera);
-        }
-        if let Some(light) = world.get::<crate::core::components::Light>(entity) {
-            components.light = Some(*light);
+        let mut nodes: Vec<DespawnedNode> = Vec::with_capacity(ordered.len());
+        for e in ordered {
+            let uid = world.get::<Uid>(e).copied();
+            let name = world.get::<Name>(e).map(|n| n.0.clone());
+            let transform = world.get::<Transform>(e).copied();
+            let visible = world.get::<Visible>(e).map(|v| v.0).unwrap_or(true);
+            let locked = world.get::<Locked>(e).map(|l| l.0).unwrap_or(false);
+            let group = world.get::<FolderGroup>(e).map(|g| g.0.clone());
+
+            let parent_entity = world.get::<Parent>(e).map(|p| p.0);
+            let parent_index = parent_entity.and_then(|p| index_of.get(&p).copied());
+            let external_parent = if parent_index.is_some() {
+                None
+            } else {
+                parent_entity
+            };
+
+            let mut components = crate::scene::SerializedComponents::default();
+            if let Some(mesh_filter) = world.get::<crate::core::components::MeshFilter>(e) {
+                components.mesh_filter = Some(mesh_filter.clone());
+            }
+            if let Some(mesh_renderer) = world.get::<crate::core::components::MeshRenderer>(e) {
+                components.mesh_renderer = Some(mesh_renderer.clone());
+            }
+            if let Some(camera) = world.get::<crate::camera::Camera3D>(e).copied() {
+                components.camera = Some(camera);
+            }
+            if let Some(light) = world.get::<crate::core::components::Light>(e).copied() {
+                components.light = Some(light);
+            }
+
+            nodes.push(DespawnedNode {
+                entity: e,
+                uid,
+                name,
+                transform,
+                parent_index,
+                external_parent,
+                visible,
+                locked,
+                group,
+                components,
+            });
         }
 
         Some(Self {
             entity,
-            uid,
-            name,
-            transform,
-            parent,
-            children,
-            visible,
-            locked,
-            group,
-            components,
+            nodes,
+            restored: Vec::new(),
+            executed: false,
         })
+    }
+
+    /// Despawn the full subtree and unregister all UIDs.
+    fn execute_despawn(&mut self, world: &mut World) -> Result<(), String> {
+        // Unregister all UIDs in the subtree before despawning.
+        for node in &self.nodes {
+            if let Some(uid) = node.uid {
+                if let Some(mut registry) = world.get_resource_mut::<PersistentIdRegistry>() {
+                    registry.unregister(uid);
+                }
+            }
+        }
+
+        // Despawn all nodes in reverse order (children before parents).
+        for node in self.nodes.iter().rev() {
+            world.despawn(node.entity);
+        }
+
+        self.executed = true;
+        Ok(())
+    }
+
+    /// Restore the full subtree by spawning all nodes again.
+    ///
+    /// If any UID registration fails, every entity spawned by this
+    /// restore is despawned again (rollback) and `Err` is returned, so
+    /// a failed undo never leaves a partial, unregistered subtree.
+    fn redo_spawn(&mut self, world: &mut World) -> Result<(), String> {
+        // Spawn all nodes in parent-before-child order.
+        self.restored.clear();
+        let mut spawned: Vec<(Entity, Option<Uid>, Option<usize>, Option<Entity>)> =
+            Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let mut cmd = world.spawn_empty();
+            cmd.insert(Transform::default());
+
+            if let Some(uid) = node.uid {
+                cmd.insert(uid);
+            }
+            if let Some(name) = &node.name {
+                cmd.insert(Name(name.clone()));
+            }
+            if let Some(t) = node.transform {
+                cmd.insert(t);
+            }
+            if node.visible {
+                cmd.insert(Visible(true));
+            } else {
+                cmd.insert(Visible(false));
+            }
+            if node.locked {
+                cmd.insert(Locked(true));
+            } else {
+                cmd.insert(Locked(false));
+            }
+            if let Some(group) = &node.group {
+                cmd.insert(FolderGroup(group.clone()));
+            }
+
+            if let Some(mesh_filter) = &node.components.mesh_filter {
+                cmd.insert(mesh_filter.clone());
+            }
+            if let Some(mesh_renderer) = &node.components.mesh_renderer {
+                cmd.insert(mesh_renderer.clone());
+            }
+            if let Some(camera) = node.components.camera {
+                cmd.insert(camera);
+            }
+            if let Some(light) = node.components.light {
+                cmd.insert(light);
+            }
+
+            let new_entity = cmd.id();
+            spawned.push((
+                new_entity,
+                node.uid,
+                node.parent_index,
+                node.external_parent,
+            ));
+        }
+
+        // Register UIDs and set parent relationships after all spawns.
+        let mut register_failures: Vec<String> = Vec::new();
+        for &(new_entity, uid, parent_index, external_parent) in &spawned {
+            // Unregister old mapping if it exists (collision case)
+            if let Some(uid) = uid {
+                if let Some(mut registry) = world.get_resource_mut::<PersistentIdRegistry>() {
+                    registry.unregister(uid);
+                }
+            }
+
+            // Restore parent relationship
+            if let Some(parent_idx) = parent_index {
+                if let Some(&parent) = self.restored.get(parent_idx) {
+                    world.entity_mut(new_entity).insert(Parent(parent));
+                }
+            } else if let Some(parent) = external_parent {
+                // The external parent may have been despawned since the
+                // snapshot; never resurrect a dangling Parent link.
+                if world.get_entity(parent).is_ok() {
+                    world.entity_mut(new_entity).insert(Parent(parent));
+                } else {
+                    tracing::warn!(
+                        "Despawn undo: external parent {parent:?} no longer \
+                         exists; restored entity {:?} stays at root",
+                        new_entity
+                    );
+                }
+            }
+
+            // Register in PersistentIdRegistry if we had a UID
+            if let Some(uid) = uid {
+                if let Some(mut registry) = world.get_resource_mut::<PersistentIdRegistry>() {
+                    if let Err(e) = registry.register(uid, new_entity) {
+                        register_failures.push(format!("UID {uid:?} -> {new_entity:?}: {e:?}"));
+                    }
+                }
+            }
+
+            self.restored.push(new_entity);
+        }
+
+        if !register_failures.is_empty() {
+            // Rollback: despawn every restored entity again (children
+            // first, i.e. reverse spawn order) and drop their UID
+            // registrations so no partial subtree remains.
+            for &(entity, uid, _, _) in spawned.iter().rev() {
+                if let Some(uid) = uid
+                    && let Some(mut registry) = world.get_resource_mut::<PersistentIdRegistry>()
+                {
+                    registry.unregister(uid);
+                }
+                world.despawn(entity);
+            }
+            self.restored.clear();
+            return Err(format!(
+                "Despawn Entity undo failed: could not register UID(s) [{}]; \
+                 the partial restore was rolled back",
+                register_failures.join("; ")
+            ));
+        }
+
+        self.executed = true;
+        Ok(())
     }
 }
 
@@ -1331,77 +1725,27 @@ impl Command for DespawnEntityCommand {
     }
 
     fn description(&self) -> &str {
-        "Delete an entity and all its children from the scene"
+        "Delete an entity and all its descendants from the scene"
     }
 
-    fn execute(&mut self, world: &mut World) {
-        // Despawn children first
-        for child in &self.children {
-            world.despawn(*child);
-        }
-        world.despawn(self.entity);
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
+        self.execute_despawn(world)
     }
 
-    fn undo(&mut self, world: &mut World) {
-        // Recreate the entity with the same UID
-        let mut cmd = world.spawn_empty();
-        cmd.insert(Transform::default());
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        if self.executed {
+            self.redo_spawn(world)?;
+            self.executed = false;
+        }
+        Ok(())
+    }
 
-        if let Some(uid) = self.uid {
-            cmd.insert(uid);
-        }
-
-        if let Some(name) = &self.name {
-            cmd.insert(Name(name.clone()));
-        }
-        if let Some(t) = self.transform {
-            cmd.insert(t);
-        }
-        if self.visible {
-            cmd.insert(Visible(true));
+    fn redo(&mut self, world: &mut World) -> Result<(), String> {
+        if !self.executed {
+            self.execute_despawn(world)
         } else {
-            cmd.insert(Visible(false));
+            Ok(())
         }
-        if self.locked {
-            cmd.insert(Locked(true));
-        } else {
-            cmd.insert(Locked(false));
-        }
-        if let Some(group) = &self.group {
-            cmd.insert(FolderGroup(group.clone()));
-        }
-
-        // Restore components
-        if let Some(mesh_filter) = &self.components.mesh_filter {
-            cmd.insert(mesh_filter.clone());
-        }
-        if let Some(mesh_renderer) = &self.components.mesh_renderer {
-            cmd.insert(mesh_renderer.clone());
-        }
-        if let Some(camera) = self.components.camera {
-            cmd.insert(camera);
-        }
-        if let Some(light) = self.components.light {
-            cmd.insert(light);
-        }
-
-        let new_entity = cmd.id();
-
-        // Register in PersistentIdRegistry
-        if let Some(uid) = self.uid {
-            if let Some(mut registry) = world.get_resource_mut::<PersistentIdRegistry>() {
-                let _ = registry.register(uid, new_entity);
-            }
-        }
-
-        // Restore parent relationship
-        if let Some(parent) = self.parent {
-            world.entity_mut(new_entity).insert(Parent(parent));
-        }
-
-        // Recreate children - for now we just mark that they need recreation
-        // A full implementation would recursively restore children
-        // For now, the children are lost on delete but the parent is restored
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1443,15 +1787,21 @@ impl Command for RenameEntityCommand {
         "Rename an entity in the scene"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if let Some(mut name) = world.get_mut::<Name>(self.entity) {
             name.0 = self.new_name.clone();
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no Name", self.entity))
         }
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if let Some(mut name) = world.get_mut::<Name>(self.entity) {
             name.0 = self.old_name.clone();
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no Name", self.entity))
         }
     }
 
@@ -1467,6 +1817,29 @@ impl Command for RenameEntityCommand {
 // ============================================================================
 // Add / Remove Component Commands
 // ============================================================================
+
+/// Validate attaching `entity` under `parent` before any mutation:
+/// both entities must exist, `parent` must not be the entity itself,
+/// and `parent` must not already be a descendant of `entity` (which
+/// would close a cycle). Shared by every Parent-setting command path.
+fn validate_parent_link(world: &World, entity: Entity, parent: Entity) -> Result<(), String> {
+    if world.get_entity(entity).is_err() {
+        return Err(format!("entity {entity:?} does not exist"));
+    }
+    if parent == entity {
+        return Err(format!("entity {entity:?} cannot be its own parent"));
+    }
+    if world.get_entity(parent).is_err() {
+        return Err(format!("parent entity {parent:?} does not exist"));
+    }
+    if is_descendant(world, parent, entity) {
+        return Err(format!(
+            "parent {parent:?} is a descendant of {entity:?}; \
+             attaching would create a cycle"
+        ));
+    }
+    Ok(())
+}
 
 /// Command to add a component to an entity.
 ///
@@ -1515,20 +1888,43 @@ impl Command for AddComponentCommand {
         "Add a component to an entity"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn validate(&self, world: &World) -> Result<(), String> {
+        // Parent is the only hierarchy-bearing addable component: it
+        // must never attach an entity to itself, to a descendant
+        // (cycle), or to a missing entity.
+        match &self.component {
+            AddableComponent::Parent(parent) => validate_parent_link(world, self.entity, *parent),
+            _ => Ok(()),
+        }
+    }
+
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if self.added {
-            return;
+            return Ok(());
+        }
+        if world.get_entity(self.entity).is_err() {
+            return Err(format!("entity {:?} does not exist", self.entity));
+        }
+        // Defensive re-check for direct execute() callers that bypass
+        // HistoryManager validation: never mutate on invalid input.
+        if let Err(e) = self.validate(world) {
+            return Err(format!("Add Component refused: {e}"));
         }
         insert_component(world, self.entity, self.component.clone());
         self.added = true;
+        Ok(())
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if !self.added {
-            return;
+            return Ok(());
+        }
+        if world.get_entity(self.entity).is_err() {
+            return Err(format!("entity {:?} does not exist", self.entity));
         }
         remove_component(world, self.entity, &self.component);
         self.added = false;
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1571,24 +1967,46 @@ impl Command for RemoveComponentCommand {
         "Remove a component from an entity"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if self.removed {
-            return;
+            return Ok(());
         }
-        if let Some(component) = self.component.take() {
-            remove_component(world, self.entity, &component);
-            self.removed = true;
+        if world.get_entity(self.entity).is_err() {
+            return Err(format!("entity {:?} does not exist", self.entity));
+        }
+        // Keep the stored value for undo/redo cycles (previously the
+        // component was taken on execute, so undo could never restore).
+        match &self.component {
+            Some(component) => {
+                remove_component(world, self.entity, component);
+                self.removed = true;
+                Ok(())
+            }
+            None => Err("Remove Component has no stored component".to_string()),
         }
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if !self.removed {
-            return;
+            return Ok(());
         }
-        if let Some(component) = self.component.take() {
+        if world.get_entity(self.entity).is_err() {
+            return Err(format!("entity {:?} does not exist", self.entity));
+        }
+        if let Some(component) = self.component.clone() {
+            // Restoring a Parent must re-validate against the current
+            // world: intervening changes may have made it a cycle. On
+            // failure return Err and keep `removed` set, so the history
+            // entry stays on the undo stack instead of being silently
+            // dropped as if the restore had happened.
+            if let AddableComponent::Parent(parent) = &component {
+                validate_parent_link(world, self.entity, *parent)
+                    .map_err(|e| format!("Remove Component undo refused: {e}"))?;
+            }
             insert_component(world, self.entity, component);
-            self.removed = false;
         }
+        self.removed = false;
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1743,11 +2161,15 @@ pub struct ReparentEntityCommand {
 
 impl ReparentEntityCommand {
     pub fn new(world: &mut World, entity: Entity, new_parent: Option<Entity>) -> Option<Self> {
-        if entity == new_parent.unwrap_or(entity) {
+        if world.get_entity(entity).is_err() {
             return None;
         }
-        // Reject cycles: new parent must not be a descendant of entity.
+        // Reject self-parent (None means detach-to-root and is valid)
+        // and cycles: new parent must not be a descendant of entity.
         if let Some(parent) = new_parent {
+            if parent == entity || world.get_entity(parent).is_err() {
+                return None;
+            }
             if is_descendant(world, parent, entity) {
                 return None;
             }
@@ -1769,9 +2191,14 @@ impl ReparentEntityCommand {
     }
 }
 
-fn is_descendant(world: &World, entity: Entity, ancestor: Entity) -> bool {
+pub(crate) fn is_descendant(world: &World, entity: Entity, ancestor: Entity) -> bool {
     let mut current = entity;
+    let mut visited = std::collections::HashSet::new();
     loop {
+        if !visited.insert(current) {
+            // Cycle detected - cannot have a valid ancestor relationship
+            return false;
+        }
         if current == ancestor {
             return true;
         }
@@ -1800,20 +2227,57 @@ impl Command for ReparentEntityCommand {
         "Change an entity's parent in the hierarchy"
     }
 
-    fn execute(&mut self, world: &mut World) {
+    fn validate(&self, world: &World) -> Result<(), String> {
+        // Re-checked at push/redo time against the CURRENT world: the
+        // construction-time check alone goes stale if the hierarchy
+        // was mutated outside history in between.
+        match self.new_parent {
+            Some(parent) => validate_parent_link(world, self.entity, parent),
+            None => {
+                if world.get_entity(self.entity).is_err() {
+                    Err(format!("entity {:?} does not exist", self.entity))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
         if self.applied {
-            return;
+            return Ok(());
+        }
+        if let Err(e) = self.validate(world) {
+            return Err(format!("Reparent refused: {e}"));
         }
         set_parent(world, self.entity, self.new_parent);
         self.applied = true;
+        Ok(())
     }
 
-    fn undo(&mut self, world: &mut World) {
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
         if !self.applied {
-            return;
+            return Ok(());
+        }
+        if world.get_entity(self.entity).is_err() {
+            return Err(format!("entity {:?} does not exist", self.entity));
+        }
+        // Restoring the old parent is only safe if it still exists and
+        // cannot close a cycle from the current hierarchy state. If it
+        // is unusable, fail loudly (the entry stays on the undo stack)
+        // instead of silently detaching the entity to root.
+        if let Some(parent) = self.old_parent
+            && (world.get_entity(parent).is_err()
+                || parent == self.entity
+                || is_descendant(world, parent, self.entity))
+        {
+            return Err(format!(
+                "Reparent undo refused: old parent {parent:?} no longer usable"
+            ));
         }
         set_parent(world, self.entity, self.old_parent);
         self.applied = false;
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1834,6 +2298,80 @@ fn set_parent(world: &mut World, entity: Entity, parent: Option<Entity>) {
         None => {
             e.remove::<Parent>();
         }
+    }
+}
+
+/// Command to detach an entity from its parent (making it root-level).
+pub struct DetachEntityCommand {
+    entity: Entity,
+    old_parent: Option<Entity>,
+    applied: bool,
+}
+
+impl DetachEntityCommand {
+    pub fn new(world: &World, entity: Entity) -> Option<Self> {
+        let old_parent = world.get::<Parent>(entity).map(|p| p.0);
+        if old_parent.is_none() {
+            return None; // Already detached
+        }
+        Some(Self {
+            entity,
+            old_parent,
+            applied: false,
+        })
+    }
+}
+
+impl Command for DetachEntityCommand {
+    fn name(&self) -> &str {
+        "Detach Entity"
+    }
+
+    fn description(&self) -> &str {
+        "Detach an entity from its parent"
+    }
+
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
+        if self.applied {
+            return Ok(());
+        }
+        if world.get_entity(self.entity).is_err() {
+            return Err(format!("entity {:?} no longer exists", self.entity));
+        }
+        world.entity_mut(self.entity).remove::<Parent>();
+        self.applied = true;
+        Ok(())
+    }
+
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        if !self.applied {
+            return Ok(());
+        }
+        // Re-attaching must re-validate: the old parent may have been
+        // despawned, or the hierarchy mutated into a cycle meanwhile.
+        // LIFO history alone is not a guarantee — check explicitly. On
+        // failure `applied` stays set and Err propagates, so the entry
+        // remains on the undo stack instead of being silently dropped.
+        let Some(parent) = self.old_parent else {
+            self.applied = false;
+            return Ok(());
+        };
+        if world.get_entity(self.entity).is_err() {
+            return Err(format!("entity {:?} no longer exists", self.entity));
+        }
+        validate_parent_link(world, self.entity, parent)
+            .map_err(|e| format!("Detach undo refused: {e}"))?;
+        world.entity_mut(self.entity).insert(Parent(parent));
+        self.applied = false;
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 }
 
@@ -1877,24 +2415,72 @@ impl Command for CompositeCommand {
         "A group of operations treated as a single undoable action"
     }
 
-    fn execute(&mut self, world: &mut World) {
-        if self.executed {
-            return;
+    fn validate(&self, world: &World) -> Result<(), String> {
+        for cmd in &self.commands {
+            cmd.validate(world)
+                .map_err(|e| format!("{}: {e}", cmd.name()))?;
         }
-        for cmd in &mut self.commands {
-            cmd.execute(world);
-        }
-        self.executed = true;
+        Ok(())
     }
 
-    fn undo(&mut self, world: &mut World) {
-        if !self.executed {
-            return;
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
+        if self.executed {
+            return Ok(());
         }
+        if let Err(e) = self.validate(world) {
+            return Err(format!("Composite command '{}' refused: {e}", self.name));
+        }
+        for index in 0..self.commands.len() {
+            let sub_name = self.commands[index].name().to_string();
+            if let Err(e) = self.commands[index].execute(world) {
+                // Roll back the subcommands already applied (reverse
+                // order) so a failed composite leaves no partial result.
+                let mut rollback_failures: Vec<String> = Vec::new();
+                for previous in (0..index).rev() {
+                    if let Err(rb) = self.commands[previous].undo(world) {
+                        rollback_failures.push(format!("{}: {rb}", self.commands[previous].name()));
+                    }
+                }
+                let rollback_note = if rollback_failures.is_empty() {
+                    format!("; rolled back {index} subcommand(s)")
+                } else {
+                    format!(
+                        "; rollback of {} subcommand(s) failed: {}",
+                        index,
+                        rollback_failures.join("; ")
+                    )
+                };
+                return Err(format!(
+                    "Composite command '{}' failed at subcommand '{sub_name}': {e}{rollback_note}",
+                    self.name
+                ));
+            }
+        }
+        self.executed = true;
+        Ok(())
+    }
+
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        if !self.executed {
+            return Ok(());
+        }
+        let mut failures: Vec<String> = Vec::new();
         for cmd in self.commands.iter_mut().rev() {
-            cmd.undo(world);
+            if let Err(e) = cmd.undo(world) {
+                failures.push(format!("{}: {e}", cmd.name()));
+            }
+        }
+        if !failures.is_empty() {
+            // `executed` stays set: the composite is neither fully
+            // applied nor fully undone, and the entry stays retryable.
+            return Err(format!(
+                "Composite command '{}' undo failed: {}",
+                self.name,
+                failures.join("; ")
+            ));
         }
         self.executed = false;
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -2522,10 +3108,12 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(PersistentIdRegistry::default());
         let mut history = HistoryManager::default();
-        history.push(
-            Box::new(SpawnModelHierarchyCommand::new("hierarchy", build.nodes)),
-            &mut world,
-        );
+        history
+            .push(
+                Box::new(SpawnModelHierarchyCommand::new("hierarchy", build.nodes)),
+                &mut world,
+            )
+            .expect("hierarchy spawn push must succeed");
         let resolved_refs = |world: &World| {
             uids.iter()
                 .map(|uid| {
@@ -3036,5 +3624,933 @@ mod tests {
             ),
             "assets/models/tri.glb#material/0"
         );
+    }
+
+    #[test]
+    fn despawn_entity_removes_full_subtree() {
+        use crate::ecs::Name;
+        use crate::transform::Parent;
+
+        let mut world = World::new();
+
+        // Create a hierarchy: root -> child -> grandchild
+        let root = world
+            .spawn((
+                Name("root".to_string()),
+                Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            ))
+            .id();
+
+        let child = world
+            .spawn((
+                Name("child".to_string()),
+                Transform::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                Parent(root),
+            ))
+            .id();
+
+        let grandchild = world
+            .spawn((
+                Name("grandchild".to_string()),
+                Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+                Parent(child),
+            ))
+            .id();
+
+        // Verify hierarchy exists
+        assert!(world.get::<Parent>(child).is_some());
+        assert!(world.get::<Parent>(grandchild).is_some());
+
+        // Despawn root (should remove all descendants)
+        let cmd = DespawnEntityCommand::new(&mut world, root).unwrap();
+        let mut cmd_box: Box<dyn Command> = Box::new(cmd);
+        cmd_box.execute(&mut world);
+
+        // All entities in subtree should be gone
+        assert!(world.get::<Name>(root).is_none());
+        assert!(world.get::<Name>(child).is_none());
+        assert!(world.get::<Name>(grandchild).is_none());
+    }
+
+    #[test]
+    fn detach_entity_removes_parent() {
+        use crate::ecs::Name;
+        use crate::transform::Parent;
+
+        let mut world = World::new();
+
+        // Create a parent-child relationship: parent -> child
+        let parent = world.spawn(Name("parent".to_string())).id();
+        let child = world
+            .spawn((Name("child".to_string()), Parent(parent)))
+            .id();
+
+        // Verify parent relationship exists
+        assert!(world.get::<Parent>(child).is_some());
+
+        // Detach the child
+        let cmd = DetachEntityCommand::new(&world, child).unwrap();
+        let mut cmd_box: Box<dyn Command> = Box::new(cmd);
+        cmd_box.execute(&mut world);
+
+        // Child should have no parent now
+        assert!(world.get::<Parent>(child).is_none());
+    }
+
+    #[test]
+    fn detach_entity_undo_restores_parent() {
+        use crate::ecs::Name;
+        use crate::transform::Parent;
+
+        let mut world = World::new();
+
+        // Create a parent-child relationship: parent -> child
+        let parent = world.spawn(Name("parent".to_string())).id();
+        let child = world
+            .spawn((Name("child".to_string()), Parent(parent)))
+            .id();
+
+        // Detach the child
+        let cmd = DetachEntityCommand::new(&world, child).unwrap();
+        let mut cmd_box: Box<dyn Command> = Box::new(cmd);
+        cmd_box.execute(&mut world);
+
+        // Child should have no parent now
+        assert!(world.get::<Parent>(child).is_none());
+
+        // Undo should restore parent
+        cmd_box.undo(&mut world);
+        assert_eq!(world.get::<Parent>(child), Some(&Parent(parent)));
+    }
+
+    #[test]
+    fn detach_entity_returns_none_if_already_detached() {
+        use crate::ecs::Name;
+
+        let mut world = World::new();
+
+        // Create a root entity (no parent)
+        let root = world.spawn(Name("root".to_string())).id();
+
+        // Detach command should return None for already-detached entity
+        assert!(DetachEntityCommand::new(&world, root).is_none());
+    }
+
+    #[test]
+    fn is_descendant_detects_cycles() {
+        use crate::ecs::Name;
+        use crate::transform::Parent;
+
+        let mut world = World::new();
+
+        // Create a cycle: A -> B -> A
+        // A's parent is B, B's parent is A - a cycle in the hierarchy
+        let a = world.spawn((Name("A".to_string()),)).id();
+        let b = world.spawn((Name("B".to_string()), Parent(a))).id();
+        world.entity_mut(a).insert(Parent(b));
+
+        // In a cycle, each entity can reach the other via parent traversal.
+        // is_descendant should NOT hang or panic on cycles - it should return
+        // a result (even if semantically debatable for cycles) by stopping
+        // traversal when a visited node is encountered.
+        //
+        // From A: A's parent is B, so is_descendant(A, B) = true (A reaches B)
+        // From B: B's parent is A, so is_descendant(B, A) = true (B reaches A)
+        //
+        // But if we started from B checking if B is descendant of A:
+        // B -> A (first step) -> A == A, so true.
+        // However, when we continue from A to B, then try to go back to A,
+        // we detect the cycle.
+
+        // The key test: function should terminate without hanging
+        let result_ab = is_descendant(&world, a, b);
+        let result_ba = is_descendant(&world, b, a);
+
+        // In a 2-node cycle, both can reach each other
+        assert!(result_ab, "A should be able to reach B in a cycle");
+        assert!(result_ba, "B should be able to reach A in a cycle");
+    }
+
+    #[test]
+    fn is_descendant_finds_ancestry() {
+        use crate::ecs::Name;
+        use crate::transform::Parent;
+
+        let mut world = World::new();
+
+        // Create hierarchy: A -> B -> C
+        let a = world.spawn(Name("A".to_string())).id();
+        let b = world.spawn((Name("B".to_string()), Parent(a))).id();
+        let c = world.spawn((Name("C".to_string()), Parent(b))).id();
+
+        assert!(is_descendant(&world, c, a), "C should be descendant of A");
+        assert!(is_descendant(&world, b, a), "B should be descendant of A");
+        assert!(
+            !is_descendant(&world, a, c),
+            "A should not be descendant of C"
+        );
+        assert!(
+            !is_descendant(&world, a, b),
+            "A should not be descendant of B"
+        );
+        assert!(
+            !is_descendant(&world, b, c),
+            "B should not be descendant of C"
+        );
+    }
+
+    fn test_model_node(
+        name: &str,
+        parent_index: Option<usize>,
+        external_parent: Option<Entity>,
+    ) -> ModelNodeDesc {
+        ModelNodeDesc {
+            name: name.to_string(),
+            uid: Uid::new(),
+            transform: Transform::default(),
+            parent_index,
+            external_parent,
+            visible: true,
+            locked: false,
+            group: None,
+            components: crate::scene::SerializedComponents::default(),
+        }
+    }
+
+    fn entity_count(world: &mut World) -> usize {
+        world.query::<Entity>().iter(world).count()
+    }
+
+    #[test]
+    fn add_component_parent_validates_self_descendant_and_missing() {
+        let mut world = World::new();
+        let root = world.spawn(Name("root".to_string())).id();
+        let child = world.spawn((Name("child".to_string()), Parent(root))).id();
+        let loner = world.spawn(Name("loner".to_string())).id();
+
+        // Valid parent: loner under root.
+        let mut ok = AddComponentCommand::new(loner, AddableComponent::Parent(root));
+        assert!(ok.validate(&world).is_ok());
+        ok.execute(&mut world);
+        assert_eq!(world.get::<Parent>(loner), Some(&Parent(root)));
+
+        // Self-parent: refused, World unchanged.
+        let mut selfish = AddComponentCommand::new(loner, AddableComponent::Parent(loner));
+        assert!(selfish.validate(&world).is_err());
+        selfish.execute(&mut world);
+        assert_eq!(world.get::<Parent>(loner), Some(&Parent(root)));
+
+        // Descendant cycle: root under its own child must refuse.
+        let mut cyclic = AddComponentCommand::new(root, AddableComponent::Parent(child));
+        assert!(cyclic.validate(&world).is_err());
+        cyclic.execute(&mut world);
+        assert!(world.get::<Parent>(root).is_none());
+
+        // Missing parent entity.
+        let ghost = world.spawn(Name("ghost".to_string())).id();
+        world.despawn(ghost);
+        let mut dangling = AddComponentCommand::new(root, AddableComponent::Parent(ghost));
+        assert!(dangling.validate(&world).is_err());
+        dangling.execute(&mut world);
+        assert!(world.get::<Parent>(root).is_none());
+    }
+
+    #[test]
+    fn history_push_refuses_invalid_add_component_parent() {
+        let mut world = World::new();
+        let entity = world.spawn(Name("e".to_string())).id();
+        let cmd = AddComponentCommand::new(entity, AddableComponent::Parent(entity));
+        let mut history = HistoryManager::default();
+        let err = history
+            .push(Box::new(cmd), &mut world)
+            .expect_err("invalid parent must be refused with an error");
+        assert!(
+            err.contains("refused"),
+            "error must identify the refusal: {err}"
+        );
+        assert!(
+            !history.can_undo(),
+            "refused command must not be recorded as executed"
+        );
+        assert!(world.get::<Parent>(entity).is_none());
+    }
+
+    fn push_alternating_transform(
+        history: &mut HistoryManager,
+        world: &mut World,
+        entity: Entity,
+        x: f32,
+    ) {
+        let current = *world
+            .get::<Transform>(entity)
+            .expect("test entity has a transform");
+        let cmd = SetTransformCommand::from_pair(
+            entity,
+            current,
+            Transform::from_translation(Vec3::new(x, 0.0, 0.0)),
+        )
+        .expect("alternating transform must differ from current");
+        history
+            .push(Box::new(cmd), world)
+            .expect("alternating transform push must succeed");
+    }
+
+    fn transform_x(world: &World, entity: Entity) -> Option<f32> {
+        world.get::<Transform>(entity).map(|t| t.translation.x)
+    }
+
+    #[test]
+    fn history_capacity_limits_undo_stack_on_push() {
+        let mut world = World::new();
+        let e = world.spawn((Name("e".into()), Transform::default())).id();
+        let mut history = HistoryManager::new(2);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        push_alternating_transform(&mut history, &mut world, e, 2.0);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        assert_eq!(history.undo_count(), 2, "oldest entry must be trimmed");
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_some()
+        );
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_some()
+        );
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_none(),
+            "trimmed entry must not be undoable"
+        );
+    }
+
+    #[test]
+    fn history_capacity_limits_redo_stack_on_undo_and_set_capacity() {
+        let mut world = World::new();
+        let e = world.spawn((Name("e".into()), Transform::default())).id();
+        let mut history = HistoryManager::new(3);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        push_alternating_transform(&mut history, &mut world, e, 2.0);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        for _ in 0..3 {
+            assert!(
+                history
+                    .undo(&mut world)
+                    .expect("undo must succeed")
+                    .is_some()
+            );
+        }
+        assert_eq!(history.redo_count(), 3);
+        // Shrinking capacity must trim BOTH stacks.
+        history.set_capacity(1);
+        assert_eq!(history.undo_count(), 0);
+        assert_eq!(history.redo_count(), 1, "redo stack must respect capacity");
+        // The surviving redo entry is the most recently undone one.
+        assert!(
+            history
+                .redo(&mut world)
+                .expect("redo must succeed")
+                .is_some()
+        );
+        assert_eq!(transform_x(&world, e), Some(1.0));
+    }
+
+    #[test]
+    fn history_set_capacity_growth_keeps_entries() {
+        let mut world = World::new();
+        let e = world.spawn((Name("e".into()), Transform::default())).id();
+        let mut history = HistoryManager::new(1);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        push_alternating_transform(&mut history, &mut world, e, 2.0);
+        assert_eq!(history.undo_count(), 1);
+        history.set_capacity(10);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        push_alternating_transform(&mut history, &mut world, e, 2.0);
+        assert_eq!(history.undo_count(), 3);
+    }
+
+    #[test]
+    fn history_push_after_undo_clears_redo() {
+        let mut world = World::new();
+        let e = world.spawn((Name("e".into()), Transform::default())).id();
+        let mut history = HistoryManager::new(8);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_some()
+        );
+        assert!(history.can_redo());
+        push_alternating_transform(&mut history, &mut world, e, 2.0);
+        assert!(!history.can_redo(), "new push must clear the redo stack");
+        assert!(
+            history
+                .redo(&mut world)
+                .expect("redo must succeed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn history_empty_undo_redo_return_none() {
+        // The editor dirty contract keys off this: None = nothing
+        // changed, so dirty must not be set on a no-op Ctrl+Z/Y.
+        let mut world = World::new();
+        let mut history = HistoryManager::new(8);
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_none()
+        );
+        assert!(
+            history
+                .redo(&mut world)
+                .expect("redo must succeed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn history_consecutive_undo_redo_roundtrip_restores_values() {
+        let mut world = World::new();
+        let e = world.spawn((Name("e".into()), Transform::default())).id();
+        let mut history = HistoryManager::new(8);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        push_alternating_transform(&mut history, &mut world, e, 2.0);
+        assert_eq!(transform_x(&world, e), Some(2.0));
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_some()
+        );
+        assert_eq!(transform_x(&world, e), Some(1.0));
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_some()
+        );
+        assert_eq!(transform_x(&world, e), Some(0.0));
+        assert!(
+            history
+                .redo(&mut world)
+                .expect("redo must succeed")
+                .is_some()
+        );
+        assert_eq!(transform_x(&world, e), Some(1.0));
+        assert!(
+            history
+                .redo(&mut world)
+                .expect("redo must succeed")
+                .is_some()
+        );
+        assert_eq!(transform_x(&world, e), Some(2.0));
+    }
+
+    #[test]
+    fn history_clear_empties_both_stacks_for_scene_transition() {
+        let mut world = World::new();
+        let e = world.spawn((Name("e".into()), Transform::default())).id();
+        let mut history = HistoryManager::new(8);
+        push_alternating_transform(&mut history, &mut world, e, 1.0);
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_some()
+        );
+        assert!(history.can_redo());
+        history.clear();
+        assert!(!history.can_undo());
+        assert!(!history.can_redo());
+        assert!(
+            history
+                .undo(&mut world)
+                .expect("undo must succeed")
+                .is_none()
+        );
+        assert!(
+            history
+                .redo(&mut world)
+                .expect("redo must succeed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn remove_component_parent_undo_restores_and_redo_removes() {
+        let mut world = World::new();
+        let parent = world.spawn(Name("p".to_string())).id();
+        let child = world.spawn((Name("c".to_string()), Parent(parent))).id();
+
+        let cmd = RemoveComponentCommand::new(&world, child, AddableComponent::Parent(parent))
+            .expect("parent present");
+        let mut cmd_box: Box<dyn Command> = Box::new(cmd);
+        cmd_box.execute(&mut world);
+        assert!(world.get::<Parent>(child).is_none());
+
+        cmd_box.undo(&mut world);
+        assert_eq!(world.get::<Parent>(child), Some(&Parent(parent)));
+
+        cmd_box.redo(&mut world);
+        assert!(world.get::<Parent>(child).is_none());
+    }
+
+    #[test]
+    fn spawn_model_hierarchy_rejects_invalid_graphs_without_spawning() {
+        let cases: Vec<Vec<ModelNodeDesc>> = vec![
+            // Self-parent.
+            vec![test_model_node("a", Some(0), None)],
+            // Two-node cycle.
+            vec![
+                test_model_node("a", Some(1), None),
+                test_model_node("b", Some(0), None),
+            ],
+            // Three-node cycle.
+            vec![
+                test_model_node("a", Some(2), None),
+                test_model_node("b", Some(0), None),
+                test_model_node("c", Some(1), None),
+            ],
+            // Out-of-range parent_index.
+            vec![test_model_node("a", Some(7), None)],
+        ];
+        for nodes in cases {
+            let mut world = World::new();
+            world.insert_resource(PersistentIdRegistry::default());
+            let mut cmd = SpawnModelHierarchyCommand::new("bad", nodes);
+            assert!(cmd.validate(&world).is_err());
+            cmd.execute(&mut world);
+            assert_eq!(
+                entity_count(&mut world),
+                0,
+                "invalid graph must spawn nothing (not even partial)"
+            );
+            assert!(cmd.spawned_entities().is_empty());
+        }
+
+        // Dead external parent is rejected the same way.
+        let mut world = World::new();
+        world.insert_resource(PersistentIdRegistry::default());
+        let ghost = world.spawn(Name("ghost".to_string())).id();
+        world.despawn(ghost);
+        let mut cmd = SpawnModelHierarchyCommand::new(
+            "bad-external",
+            vec![test_model_node("a", None, Some(ghost))],
+        );
+        assert!(cmd.validate(&world).is_err());
+        cmd.execute(&mut world);
+        assert_eq!(entity_count(&mut world), 0);
+    }
+
+    #[test]
+    fn spawn_entity_with_missing_parent_refuses_to_spawn() {
+        let mut world = World::new();
+        world.insert_resource(PersistentIdRegistry::default());
+        let ghost = world.spawn(Name("ghost".to_string())).id();
+        world.despawn(ghost);
+
+        let mut cmd = SpawnEntityCommand::new(
+            "orphan",
+            Transform::default(),
+            Some(ghost),
+            crate::scene::SerializedComponents::default(),
+            true,
+            false,
+            None,
+        );
+        assert!(cmd.validate(&world).is_err());
+        cmd.execute(&mut world);
+        assert!(cmd.entity().is_none());
+        assert_eq!(entity_count(&mut world), 0);
+    }
+
+    #[test]
+    fn reparent_execute_undo_redo_and_none_parent() {
+        let mut world = World::new();
+        let p1 = world.spawn(Name("p1".to_string())).id();
+        let p2 = world.spawn(Name("p2".to_string())).id();
+        let child = world.spawn((Name("c".to_string()), Parent(p1))).id();
+
+        let cmd = ReparentEntityCommand::new(&mut world, child, Some(p2)).expect("valid reparent");
+        let mut cmd_box: Box<dyn Command> = Box::new(cmd);
+        cmd_box.execute(&mut world);
+        assert_eq!(world.get::<Parent>(child), Some(&Parent(p2)));
+        cmd_box.undo(&mut world);
+        assert_eq!(world.get::<Parent>(child), Some(&Parent(p1)));
+        cmd_box.redo(&mut world);
+        assert_eq!(world.get::<Parent>(child), Some(&Parent(p2)));
+
+        // Regression: new_parent=None (detach to root) must be accepted.
+        assert!(ReparentEntityCommand::new(&mut world, child, None).is_some());
+        // Missing parent entity is rejected at construction.
+        let ghost = world.spawn(Name("ghost".to_string())).id();
+        world.despawn(ghost);
+        assert!(ReparentEntityCommand::new(&mut world, child, Some(ghost)).is_none());
+        // Self-parent rejected.
+        assert!(ReparentEntityCommand::new(&mut world, child, Some(child)).is_none());
+    }
+
+    #[test]
+    fn reparent_execute_revalidates_stale_construction() {
+        let mut world = World::new();
+        let root = world.spawn(Name("root".to_string())).id();
+        let child = world.spawn((Name("child".to_string()), Parent(root))).id();
+        let other = world.spawn(Name("other".to_string())).id();
+
+        // Valid at construction time...
+        let cmd = ReparentEntityCommand::new(&mut world, child, Some(other))
+            .expect("valid at construction");
+        let mut cmd_box: Box<dyn Command> = Box::new(cmd);
+        // ...but the hierarchy changes outside history before execute:
+        // 'other' becomes a descendant of 'child', so applying the
+        // command would create a cycle. Execute must refuse.
+        world.entity_mut(other).insert(Parent(child));
+        cmd_box.execute(&mut world);
+        assert_eq!(
+            world.get::<Parent>(child),
+            Some(&Parent(root)),
+            "stale reparent must leave the previous parent intact"
+        );
+        assert_eq!(world.get::<Parent>(other), Some(&Parent(child)));
+    }
+
+    #[test]
+    fn detach_undo_skips_dead_old_parent() {
+        let mut world = World::new();
+        let parent = world.spawn(Name("p".to_string())).id();
+        let child = world.spawn((Name("c".to_string()), Parent(parent))).id();
+
+        let cmd = DetachEntityCommand::new(&world, child).expect("has parent");
+        let mut cmd_box: Box<dyn Command> = Box::new(cmd);
+        cmd_box.execute(&mut world);
+        assert!(world.get::<Parent>(child).is_none());
+
+        world.despawn(parent);
+        cmd_box.undo(&mut world);
+        assert!(
+            world.get::<Parent>(child).is_none(),
+            "undo must not resurrect a dangling Parent"
+        );
+    }
+
+    #[test]
+    fn build_hierarchy_core_skips_cycle_and_handles_deep_chain() {
+        use std::collections::HashMap;
+
+        let root_id = AssetId::new();
+        let node = |i: u32| derive_sub_asset_id(root_id, "node", i, None);
+        let identity = || crate::gltf_importer::NodeTransform {
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            matrix: None,
+        };
+        let make = |name: &str, children: Vec<AssetId>| NodeData {
+            name: name.to_string(),
+            transform: identity(),
+            mesh: None,
+            meshes: Vec::new(),
+            skin: None,
+            children,
+            camera: None,
+        };
+
+        // Cycle A -> B -> A: second visit to A is skipped with a diagnostic.
+        let (a, b) = (node(0), node(1));
+        let mut by_id: HashMap<AssetId, NodeData> = HashMap::new();
+        by_id.insert(a, make("A", vec![b]));
+        by_id.insert(b, make("B", vec![a]));
+        let build = build_hierarchy_core(
+            "root".to_string(),
+            vec![a],
+            |id| by_id.get(&id).cloned(),
+            |_, _| Ok(None),
+            Vec::new(),
+        )
+        .expect("cycle must degrade to diagnostic, not error/hang");
+        assert_eq!(build.nodes.len(), 3, "root synthetic + A + B");
+        assert!(
+            build
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("cycle detected")),
+            "diagnostics: {:?}",
+            build.diagnostics
+        );
+
+        // Deep acyclic chain: iterative traversal must not overflow.
+        let depth = 1000u32;
+        let mut by_id: HashMap<AssetId, NodeData> = HashMap::new();
+        for i in 0..depth {
+            let children = if i + 1 < depth {
+                vec![node(i + 1)]
+            } else {
+                Vec::new()
+            };
+            by_id.insert(node(i), make("N", children));
+        }
+        let build = build_hierarchy_core(
+            "root".to_string(),
+            vec![node(0)],
+            |id| by_id.get(&id).cloned(),
+            |_, _| Ok(None),
+            Vec::new(),
+        )
+        .expect("deep chain must build");
+        assert_eq!(build.nodes.len(), depth as usize + 1);
+        assert!(build.diagnostics.is_empty());
+        // Parent links form the chain: last node's parent is second-last.
+        let last = build.nodes.len() - 1;
+        assert_eq!(build.nodes[last].parent_index, Some(last - 1));
+    }
+
+    // --- P5.4.4 failure-injection stubs ---------------------------------
+    //
+    // Minimal commands whose execute/undo can be made to fail on
+    // demand, so composite rollback and HistoryManager retention
+    // behavior are tested against real world state, not log text.
+
+    /// Spawns a `Name` entity on execute and despawns it on undo.
+    struct SpawnNamed {
+        label: String,
+        spawned: Option<Entity>,
+    }
+
+    impl SpawnNamed {
+        fn new(label: &str) -> Self {
+            Self {
+                label: label.to_string(),
+                spawned: None,
+            }
+        }
+    }
+
+    impl Command for SpawnNamed {
+        fn name(&self) -> &str {
+            &self.label
+        }
+
+        fn execute(&mut self, world: &mut World) -> Result<(), String> {
+            self.spawned = Some(
+                world
+                    .spawn((Name(self.label.clone()), Transform::default()))
+                    .id(),
+            );
+            Ok(())
+        }
+
+        fn undo(&mut self, world: &mut World) -> Result<(), String> {
+            if let Some(entity) = self.spawned.take() {
+                let _ = world.despawn(entity);
+            }
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Always fails to execute, without touching the world.
+    struct FailExecute {
+        label: String,
+    }
+
+    impl Command for FailExecute {
+        fn name(&self) -> &str {
+            &self.label
+        }
+
+        fn execute(&mut self, _world: &mut World) -> Result<(), String> {
+            Err(format!("injected execute failure in {}", self.label))
+        }
+
+        fn undo(&mut self, _world: &mut World) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Executes (spawns) but always fails to undo, leaking its entity.
+    struct FailUndo {
+        label: String,
+        spawned: Option<Entity>,
+    }
+
+    impl FailUndo {
+        fn new(label: &str) -> Self {
+            Self {
+                label: label.to_string(),
+                spawned: None,
+            }
+        }
+    }
+
+    impl Command for FailUndo {
+        fn name(&self) -> &str {
+            &self.label
+        }
+
+        fn execute(&mut self, world: &mut World) -> Result<(), String> {
+            self.spawned = Some(
+                world
+                    .spawn((Name(self.label.clone()), Transform::default()))
+                    .id(),
+            );
+            Ok(())
+        }
+
+        fn undo(&mut self, _world: &mut World) -> Result<(), String> {
+            Err(format!("injected undo failure in {}", self.label))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    fn named_count(world: &mut World) -> usize {
+        world.query::<&Name>().iter(world).count()
+    }
+
+    #[test]
+    fn composite_success_executes_and_undoes_via_history() {
+        let mut world = World::new();
+        world.insert_resource(PersistentIdRegistry::default());
+        let mut history = HistoryManager::new(DEFAULT_HISTORY_CAPACITY);
+
+        let mut composite = CompositeCommand::new("spawn pair");
+        composite.add(Box::new(SpawnNamed::new("first")));
+        composite.add(Box::new(SpawnNamed::new("second")));
+
+        history
+            .push(Box::new(composite), &mut world)
+            .expect("composite push must succeed");
+        assert_eq!(named_count(&mut world), 2);
+        assert_eq!(history.undo_count(), 1);
+
+        let undone = history.undo(&mut world).expect("undo must succeed");
+        assert_eq!(undone.as_deref(), Some("spawn pair"));
+        assert_eq!(named_count(&mut world), 0);
+        assert_eq!(history.redo_count(), 1);
+    }
+
+    #[test]
+    fn composite_failure_rolls_back_completed_subcommands() {
+        let mut world = World::new();
+        world.insert_resource(PersistentIdRegistry::default());
+        let mut history = HistoryManager::new(DEFAULT_HISTORY_CAPACITY);
+
+        let mut composite = CompositeCommand::new("spawn trio");
+        composite.add(Box::new(SpawnNamed::new("first")));
+        composite.add(Box::new(SpawnNamed::new("second")));
+        composite.add(Box::new(FailExecute {
+            label: "third".to_string(),
+        }));
+
+        let error = history
+            .push(Box::new(composite), &mut world)
+            .expect_err("composite with failing third subcommand must be refused");
+        assert!(error.contains("'third'"), "names the failure: {error}");
+        assert!(
+            error.contains("rolled back 2 subcommand(s)"),
+            "reports rollback: {error}"
+        );
+        // No partial result: both spawned entities were rolled back,
+        // and nothing was recorded as a successful history entry.
+        assert_eq!(named_count(&mut world), 0);
+        assert_eq!(history.undo_count(), 0);
+        assert_eq!(history.redo_count(), 0);
+    }
+
+    #[test]
+    fn composite_rollback_failure_is_reported_in_error() {
+        let mut world = World::new();
+        world.insert_resource(PersistentIdRegistry::default());
+        let mut history = HistoryManager::new(DEFAULT_HISTORY_CAPACITY);
+
+        let mut composite = CompositeCommand::new("fragile pair");
+        composite.add(Box::new(FailUndo::new("first")));
+        composite.add(Box::new(FailExecute {
+            label: "second".to_string(),
+        }));
+
+        let error = history
+            .push(Box::new(composite), &mut world)
+            .expect_err("composite must fail");
+        assert!(
+            error.contains("rollback of 1 subcommand(s) failed"),
+            "rollback failure must be explicit: {error}"
+        );
+        assert!(
+            error.contains("injected undo failure in first"),
+            "rollback cause preserved: {error}"
+        );
+        // The editor classifies this marker as a degraded cause
+        // (see feedback::degraded_cause_for_error).
+        assert!(crate::feedback::degraded_cause_for_error(&error).is_some());
+        assert_eq!(history.undo_count(), 0);
+    }
+
+    #[test]
+    fn failed_execute_is_not_recorded_in_history() {
+        let mut world = World::new();
+        world.insert_resource(PersistentIdRegistry::default());
+        let mut history = HistoryManager::new(DEFAULT_HISTORY_CAPACITY);
+
+        let error = history
+            .push(
+                Box::new(FailExecute {
+                    label: "bad".to_string(),
+                }),
+                &mut world,
+            )
+            .expect_err("failed execute must be refused");
+        assert!(error.contains("injected execute failure"), "{error}");
+        assert_eq!(history.undo_count(), 0);
+        assert_eq!(named_count(&mut world), 0);
+    }
+
+    #[test]
+    fn failed_undo_keeps_command_on_undo_stack() {
+        let mut world = World::new();
+        world.insert_resource(PersistentIdRegistry::default());
+        let mut history = HistoryManager::new(DEFAULT_HISTORY_CAPACITY);
+
+        history
+            .push(Box::new(FailUndo::new("stubborn")), &mut world)
+            .expect("execute succeeds");
+        assert_eq!(history.undo_count(), 1);
+
+        let error = history.undo(&mut world).expect_err("undo must fail");
+        assert!(error.contains("injected undo failure"), "{error}");
+        // The command stays on the undo stack (retryable); it must
+        // not silently move to redo or vanish.
+        assert_eq!(history.undo_count(), 1);
+        assert_eq!(history.redo_count(), 0);
     }
 }

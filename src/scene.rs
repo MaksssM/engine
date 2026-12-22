@@ -174,13 +174,14 @@ impl Scene {
                     return Err(format!("entity {index} duplicates persistent UID {uid}"));
                 }
             }
+            // Zero scale is allowed (degenerate but representable); only
+            // non-finite transform data is invalid. See the P5.4.3
+            // zero-scale policy test in this module.
             if !entity.translation.iter().all(|value| value.is_finite())
                 || !entity.rotation.iter().all(|value| value.is_finite())
                 || !entity.scale.iter().all(|value| value.is_finite())
             {
-                return Err(format!(
-                    "entity {index} contains non-finite or zero-scale transform data"
-                ));
+                return Err(format!("entity {index} contains non-finite transform data"));
             }
             if let Some(parent) = entity.parent {
                 if parent >= self.entities.len() {
@@ -373,6 +374,58 @@ impl Scene {
     }
 }
 
+/// Whether an entity belongs to the persisted scene.
+///
+/// Every scene-creation path (editor actor spawn, scene load, model
+/// hierarchy spawn, `GameObject`) assigns a persistent `Uid`, and scene
+/// actors are expected to carry a `Name`. Editor-only/runtime entities
+/// such as the camera (`Camera3D` + `CameraController` + `Transform`,
+/// no `Name`, no `Uid`) have neither and are not scene-owned.
+pub(crate) fn is_scene_owned_entity(world: &bevy_ecs::world::World, entity: Entity) -> bool {
+    world.get::<Name>(entity).is_some() || world.get::<Uid>(entity).is_some()
+}
+
+/// Stable placeholder name for a scene-owned entity that has no `Name`.
+///
+/// Derived from the persistent `Uid` when available so the label is
+/// stable across sessions and distinct per entity; existing RON scenes
+/// are unaffected (the placeholder is just a name string).
+pub(crate) fn unnamed_entity_name(uid: Option<Uid>) -> String {
+    match uid {
+        Some(uid) => format!("Unnamed Entity ({uid})"),
+        None => "Unnamed Entity".to_string(),
+    }
+}
+
+/// Validate the live `Parent` chain starting at `start`.
+///
+/// Walks ancestors with a visited set: a self-parent or a cycle is an
+/// error. The walk ends (successfully) at an entity without `Parent`
+/// or at a dangling parent (parent entity no longer exists) — dangling
+/// links are the caller's representability concern, but a cycle must
+/// never be silently accepted or traversed forever.
+pub(crate) fn check_parent_chain(
+    world: &bevy_ecs::world::World,
+    start: Entity,
+) -> Result<(), String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut current = start;
+    loop {
+        if !visited.insert(current) {
+            return Err(format!(
+                "entity {current:?} is part of a parent cycle (chain starts at {start:?})"
+            ));
+        }
+        match world.get::<crate::transform::Parent>(current) {
+            Some(parent) if parent.0 == current => {
+                return Err(format!("entity {current:?} is its own parent"));
+            }
+            Some(parent) => current = parent.0,
+            None => return Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SceneManager {
     scenes: HashMap<String, Scene>,
@@ -380,6 +433,10 @@ pub struct SceneManager {
     active_entities: Vec<Entity>,
     play_snapshot: Option<Scene>,
     play_entities: Vec<Entity>,
+    /// Why the last enter_play/stop_play failed, for the caller to
+    /// surface. Replaces the old `eprintln!`-only reporting: a failed
+    /// Play click must reach the user, not just stderr.
+    last_play_error: Option<String>,
 }
 
 impl SceneManager {
@@ -558,7 +615,12 @@ impl SceneManager {
                     registry.unregister(uid);
                 }
             }
-            let _ = world.despawn(entity);
+            if !world.despawn(entity) {
+                tracing::error!(
+                    "could not despawn entity {entity:?} during scene teardown; \
+                     tracking entry dropped"
+                );
+            }
         }
     }
 
@@ -567,46 +629,67 @@ impl SceneManager {
     /// starts from the current edited state). Atomic: the snapshot is
     /// validated against the world *before* anything is despawned, so
     /// a failure leaves the editor world fully intact.
+    fn record_play_failure(&mut self, message: String) {
+        tracing::error!("{message}");
+        self.last_play_error = Some(message);
+    }
+
+    /// Take the reason the last Play/Stop transition failed, if any.
+    /// The app layer turns this into a user-visible notification.
+    pub fn take_last_play_error(&mut self) -> Option<String> {
+        self.last_play_error.take()
+    }
+
     pub fn enter_play(&mut self, world: &mut bevy_ecs::world::World, snapshot: Scene) -> bool {
         if self.play_snapshot.is_some() {
+            self.record_play_failure("enter_play: already in play mode".into());
             return false;
         }
         let Some(name) = self.active.clone() else {
+            self.record_play_failure("enter_play: no active scene".into());
             return false;
         };
         if !self.can_spawn_scene(&snapshot, world, &self.active_entities) {
-            eprintln!(
-                "[scene] enter_play: snapshot scene '{name}' cannot spawn; editor world untouched"
-            );
+            self.record_play_failure(format!(
+                "enter_play: snapshot scene '{name}' cannot spawn; editor world untouched"
+            ));
             return false;
         }
         Self::despawn_entities(world, &mut self.active_entities);
         let Some(entities) = self.spawn_scene(&snapshot, world) else {
             // Precheck passed, so this is unreachable in practice; the
             // snapshot scene itself is kept by the caller for diagnosis.
-            eprintln!("[scene] enter_play: spawn of '{name}' failed after precheck");
+            self.record_play_failure(format!(
+                "enter_play: spawn of '{name}' failed after precheck"
+            ));
             return false;
         };
         self.play_snapshot = Some(snapshot);
         self.play_entities = entities;
+        self.last_play_error = None;
         true
     }
 
     pub fn stop_play(&mut self, world: &mut bevy_ecs::world::World) -> bool {
         let Some(snapshot_ref) = self.play_snapshot.as_ref() else {
+            self.record_play_failure("stop_play: not in play mode".into());
             return false;
         };
         let Some(name) = self.active.clone() else {
             // Never silently drop the only copy of the editor scene
             // while a play session is live.
-            eprintln!("[scene] stop_play: no active scene name; play snapshot preserved");
+            self.record_play_failure(
+                "stop_play: no active scene name; play snapshot preserved".into(),
+            );
             return false;
         };
         // Precheck the restored scene before tearing down the play
         // session: on failure the snapshot and play entities stay
         // intact and the caller can retry.
         if !self.can_spawn_scene(snapshot_ref, world, &self.play_entities) {
-            eprintln!("[scene] stop_play: restored scene '{name}' cannot spawn; play session kept");
+            self.record_play_failure(format!(
+                "stop_play: restored scene '{name}' cannot spawn; play session kept"
+            ));
             return false;
         }
         let snapshot = self.play_snapshot.take().unwrap();
@@ -615,13 +698,16 @@ impl SceneManager {
         match self.spawn_into(&name, world) {
             Some(entities) => {
                 self.active_entities = entities;
+                self.last_play_error = None;
                 true
             }
             None => {
                 // Precheck passed, so this is unreachable in practice.
                 // Keep the scene recoverable from the stored copy
                 // instead of falsely claiming success with an empty world.
-                eprintln!("[scene] stop_play: respawn of '{name}' failed after precheck");
+                self.record_play_failure(format!(
+                    "stop_play: respawn of '{name}' failed after precheck"
+                ));
                 self.play_snapshot = self.scenes.get(&name).cloned();
                 false
             }
@@ -636,6 +722,22 @@ impl SceneManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_scale_is_allowed_but_non_finite_transform_is_rejected() {
+        // P5.4.3 policy: no documented non-zero-scale requirement was
+        // found (renderer/picking tolerate degenerate finite scale),
+        // so zero scale stays valid input; the previous error text
+        // claiming zero-scale rejection was corrected to match.
+        let mut scene = Scene::new();
+        scene.add_entity("flat", Vec3::ZERO, None);
+        scene.entities[0].scale = [0.0, 0.0, 0.0];
+        assert!(scene.validate().is_ok(), "zero scale must validate");
+
+        scene.entities[0].scale = [f32::NAN, 1.0, 1.0];
+        let err = scene.validate().expect_err("NaN scale must be rejected");
+        assert!(err.contains("non-finite"), "error must name cause: {err}");
+    }
+
     #[test]
     fn duplicate_uids_and_future_versions_are_rejected() {
         let uid = Uid::new();
@@ -688,6 +790,47 @@ mod tests {
         assert!(scene.validate().is_err());
         scene.entities[0].parent = Some(0);
         assert!(scene.validate().is_err());
+    }
+
+    #[test]
+    fn scene_parent_cycle_is_rejected_by_validate() {
+        let mut scene = Scene::new();
+        scene.add_entity("a", Vec3::ZERO, Some(1));
+        scene.add_entity("b", Vec3::ZERO, Some(0));
+        let err = scene
+            .validate()
+            .expect_err("two-node cycle must be rejected");
+        assert!(err.contains("cycle"), "error must name the cycle: {err}");
+    }
+
+    #[test]
+    fn check_parent_chain_detects_cycle_and_ends_at_dangling_parent() {
+        let mut world = bevy_ecs::world::World::new();
+        let a = world
+            .spawn((Name("a".to_string()), Transform::default()))
+            .id();
+        let b = world
+            .spawn((
+                Name("b".to_string()),
+                Transform::default(),
+                crate::transform::Parent(a),
+            ))
+            .id();
+        assert!(check_parent_chain(&world, b).is_ok());
+
+        // Dangling parent (despawned) terminates the walk successfully;
+        // representability is the serializer's separate check.
+        let gone = world.spawn((Name("gone".to_string()),)).id();
+        let orphan = world
+            .spawn((Name("orphan".to_string()), crate::transform::Parent(gone)))
+            .id();
+        world.despawn(gone);
+        assert!(check_parent_chain(&world, orphan).is_ok());
+
+        // Closing A -> B makes a cycle for both.
+        world.entity_mut(a).insert(crate::transform::Parent(b));
+        assert!(check_parent_chain(&world, a).is_err());
+        assert!(check_parent_chain(&world, b).is_err());
     }
 
     #[test]

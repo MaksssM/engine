@@ -454,15 +454,30 @@ pub(crate) fn sync_play_mode_with(
     world: &mut bevy_ecs::world::World,
     want_playing: bool,
     snapshot: Option<crate::scene::Scene>,
-) -> bool {
+) -> Result<bool, String> {
     if want_playing && !manager.is_playing() {
-        if let Some(snapshot) = snapshot {
-            let _ = manager.enter_play(world, snapshot);
+        match snapshot {
+            Some(snapshot) => {
+                if !manager.enter_play(world, snapshot) {
+                    return Err(manager
+                        .take_last_play_error()
+                        .unwrap_or_else(|| "enter_play failed".into()));
+                }
+            }
+            None => {
+                return Err(
+                    "play requested without a scene snapshot (serialization failed)".into(),
+                );
+            }
         }
     } else if !want_playing && manager.is_playing() {
-        let _ = manager.stop_play(world);
+        if !manager.stop_play(world) {
+            return Err(manager
+                .take_last_play_error()
+                .unwrap_or_else(|| "stop_play failed".into()));
+        }
     }
-    manager.is_playing()
+    Ok(manager.is_playing())
 }
 
 /// Reload core over `(&mut SceneManager, &mut World)`: pure unload +
@@ -497,17 +512,73 @@ impl EngineApp {
         // Snapshot the live editor world (not the stored scene
         // description) so Play starts from the current edited state
         // and Stop restores exactly that state.
-        let snapshot = if requested && !self.scene_manager.is_playing() {
-            Some(crate::editor::Editor::serialize_live_scene(&mut self.ecs.world).0)
+        let mut play_error: Option<String> = None;
+        // Degraded fail-stop: Play is gated while the editor world may
+        // be inconsistent. Stop is never gated (safe direction).
+        let degraded_play = requested
+            && !self.scene_manager.is_playing()
+            && self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_degraded());
+        let snapshot = if degraded_play {
+            play_error = Some(
+                self.editor
+                    .as_ref()
+                    .and_then(|editor| editor.degraded_cause())
+                    .map(|cause| format!("Play blocked: editor is degraded ({cause})"))
+                    .unwrap_or_else(|| "Play blocked: editor is degraded".to_string()),
+            );
+            None
+        } else if requested && !self.scene_manager.is_playing() {
+            // A live hierarchy that cannot be serialized faithfully must
+            // not enter Play from a silently demoted snapshot: `None`
+            // leaves play inactive and the mode reset below runs — but
+            // the refusal is now reported to the user, not just logged.
+            match crate::editor::Editor::serialize_live_scene(&mut self.ecs.world) {
+                Ok((scene, _)) => Some(scene),
+                Err(e) => {
+                    tracing::error!("play snapshot refused: {e}");
+                    play_error = Some(format!("Play refused: {e}"));
+                    None
+                }
+            }
         } else {
             None
         };
-        let playing = sync_play_mode_with(
+        // Degraded Play never reaches the transition core: sync as
+        // "not requested" so no spurious snapshot error replaces the
+        // degraded reason; the mode-reset below still runs.
+        let effective_requested = if degraded_play { false } else { requested };
+        let playing = match sync_play_mode_with(
             &mut self.scene_manager,
             &mut self.ecs.world,
-            requested,
+            effective_requested,
             snapshot,
-        );
+        ) {
+            Ok(playing) => playing,
+            Err(e) => {
+                // Never a silent no-op: the click that asked for Play
+                // (or Stop) gets an explicit, user-visible refusal.
+                // A failed Stop keeps the play session alive, so the
+                // next frame retries; identical toasts coalesce.
+                tracing::error!("play mode transition refused: {e}");
+                play_error = Some(e);
+                self.scene_manager.is_playing()
+            }
+        };
+        if let Some(message) = play_error {
+            if let Some(editor) = self.editor.as_mut() {
+                let title = if requested {
+                    "Play Failed"
+                } else {
+                    "Stop Play Failed"
+                };
+                editor.notifications.error(title, message.clone());
+                editor.status = "Play transition failed".into();
+                editor.log.push(("ERROR".into(), message));
+            }
+        }
         if requested && !playing {
             if let Some(mut mode) = self
                 .ecs
@@ -856,6 +927,16 @@ impl EngineApp {
     /// session is active (Playing/Paused, mirroring `sync_play_mode`).
     /// In Editor mode those keys belong to editor tools (Q/W/E/R) and
     /// must not move the camera entity.
+    /// F5 may request a reload only when no text widget owns the
+    /// keyboard and no modal dialog is open. The modal check matters
+    /// beyond `wants_keyboard_input`: while a confirmation dialog is
+    /// open it owns the frame, and a reload behind it would lose or
+    /// duplicate its pending action. The editor-side reload workflow
+    /// re-checks both conditions through the same decision helper.
+    fn f5_reload_allowed(wants_keyboard_input: bool, dialog_open: bool) -> bool {
+        !wants_keyboard_input && !dialog_open
+    }
+
     fn flight_camera_active(mode: Option<crate::core::resources::EngineMode>) -> bool {
         matches!(
             mode,
@@ -958,16 +1039,6 @@ impl EngineApp {
         }
     }
 
-    fn reload_active_scene(&mut self) {
-        // Pure unload + respawn: the respawned entities carry their
-        // serialized transforms/components verbatim. The runtime
-        // resolver (called before snapshot extraction in `update`)
-        // attaches the correct `Renderable`s the same frame — no
-        // cube placeholders, names, or scale clobbering here.
-        let count = reload_active_scene_from(&mut self.scene_manager, &mut self.ecs.world);
-        info!(count, "active scene reloaded");
-    }
-
     fn process_events(&mut self) {
         let mut reload_requested = false;
         let pending_events = self
@@ -1030,12 +1101,14 @@ impl EngineApp {
                 }
             }
         }
-        if reload_requested {
-            if let Some(editor) = self.editor.as_mut() {
-                if editor.confirm_dialog.is_none() {
-                    editor.reload_requested = true;
-                }
-            }
+        if reload_requested
+            && let Some(editor) = self.editor.as_mut()
+            && Self::f5_reload_allowed(
+                editor.wants_keyboard_input(),
+                editor.confirm_dialog.is_some(),
+            )
+        {
+            editor.reload_requested = true;
         }
     }
 
@@ -1105,6 +1178,23 @@ mod tests {
         assert_eq!(mode(&world), Some(EngineMode::Editor));
     }
 
+    #[test]
+    fn f5_reload_allowed_requires_no_text_focus_and_no_modal_dialog() {
+        assert!(
+            EngineApp::f5_reload_allowed(false, false),
+            "F5 reloads when nothing captures the keyboard and no dialog is open"
+        );
+        assert!(
+            !EngineApp::f5_reload_allowed(true, false),
+            "F5 must not fire while a text widget owns the keyboard"
+        );
+        assert!(
+            !EngineApp::f5_reload_allowed(false, true),
+            "F5 must not fire behind an open modal dialog"
+        );
+        assert!(!EngineApp::f5_reload_allowed(true, true));
+    }
+
     // --- RE-005 Phase 4: Play/F5 ref stability --------------------
 
     fn p4_play_scene() -> crate::scene::Scene {
@@ -1164,6 +1254,27 @@ mod tests {
     }
 
     #[test]
+    fn play_request_without_snapshot_or_active_scene_is_an_error_not_a_noop() {
+        // No active scene: enter_play must surface WHY, previously
+        // swallowed by `let _ =`.
+        let mut manager = crate::scene::SceneManager::default();
+        let mut world = bevy_ecs::world::World::new();
+        world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        let err = sync_play_mode_with(&mut manager, &mut world, true, Some(p4_play_scene()))
+            .expect_err("play without an active scene must fail loudly");
+        assert!(err.contains("no active scene"), "unexpected error: {err}");
+        assert!(!manager.is_playing());
+
+        // Play requested with no snapshot at all is likewise an error.
+        let err = sync_play_mode_with(&mut manager, &mut world, true, None)
+            .expect_err("play without snapshot must fail loudly");
+        assert!(
+            err.contains("without a scene snapshot"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
     fn play_enter_stop_and_reload_preserve_canonical_refs() {
         let scene = p4_play_scene();
         let mut manager = crate::scene::SceneManager::default();
@@ -1182,7 +1293,8 @@ mod tests {
 
         // Enter Play from a snapshot of the same scene: respawned
         // entities (new Entity ids, same UIDs) carry identical refs.
-        let playing = sync_play_mode_with(&mut manager, &mut world, true, Some(scene.clone()));
+        let playing =
+            sync_play_mode_with(&mut manager, &mut world, true, Some(scene.clone())).unwrap();
         assert!(playing);
         assert_eq!(
             p4_refs_by_uid(&mut world),
@@ -1191,7 +1303,7 @@ mod tests {
         );
 
         // Stop restores the editor scene with identical refs.
-        let playing = sync_play_mode_with(&mut manager, &mut world, false, None);
+        let playing = sync_play_mode_with(&mut manager, &mut world, false, None).unwrap();
         assert!(!playing);
         assert_eq!(
             p4_refs_by_uid(&mut world),
