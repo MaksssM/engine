@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use crate::{
@@ -39,6 +40,147 @@ struct ModelUniform {
     model: [[f32; 4]; 4],
     normal_matrix: [[f32; 4]; 4],
     object_flags: [u32; 4],
+}
+
+/// Canonical production instance vertex layout (P5.5 frozen contract, see
+/// docs/performance/P55_INSTANCING_CONTRACT.md). One instance = model matrix
+/// (64 B) + normal matrix (64 B) + object flags (16 B) = 144 B stride.
+/// `object_flags` mirrors `ModelUniform.object_flags`: `[0]` is
+/// `receive_shadows` as 0/1, remaining lanes are currently zero and must not
+/// be silently redefined. `cast_shadows` is deliberately not encoded here;
+/// it remains a shadow-pass property of `RenderableInstance`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct InstanceRaw {
+    pub model: [[f32; 4]; 4],
+    pub normal_matrix: [[f32; 4]; 4],
+    pub object_flags: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<InstanceRaw>() == 144);
+const _: () = assert!(std::mem::align_of::<InstanceRaw>() == 4);
+const _: () = assert!(std::mem::offset_of!(InstanceRaw, model) == 0);
+const _: () = assert!(std::mem::offset_of!(InstanceRaw, normal_matrix) == 64);
+const _: () = assert!(std::mem::offset_of!(InstanceRaw, object_flags) == 128);
+
+/// Frozen vertex attributes for [`InstanceRaw`]: locations 5–12 are the two
+/// `Float32x4` matrix columns, location 13 is `Uint32x4` object flags.
+pub fn instance_vertex_attributes() -> [wgpu::VertexAttribute; 9] {
+    let mut attributes = [wgpu::VertexAttribute {
+        offset: 0,
+        shader_location: 5,
+        format: wgpu::VertexFormat::Float32x4,
+    }; 9];
+    for (slot, attribute) in attributes.iter_mut().enumerate() {
+        attribute.shader_location = 5 + slot as u32;
+        if slot < 8 {
+            attribute.offset = (slot as u64) * 16;
+            attribute.format = wgpu::VertexFormat::Float32x4;
+        } else {
+            attribute.offset = 128;
+            attribute.format = wgpu::VertexFormat::Uint32x4;
+        }
+    }
+    attributes
+}
+
+/// Normal matrix convention shared by the per-entity `ModelUniform` path and
+/// instanced data: transpose of the inverse rotation part. Single source so
+/// both paths can never drift into different conventions.
+pub(crate) fn instance_normal_matrix(transform: &glam::Mat4) -> glam::Mat4 {
+    glam::Mat4::from_mat3(glam::Mat3::from_mat4(*transform).inverse().transpose())
+}
+
+/// Compute the next reusable per-path instance buffer capacity (in instances).
+/// Growth starts at 1024, doubles geometrically, and is capped by the device
+/// `max_buffer_size` converted through the 144-byte `InstanceRaw` stride.
+/// Returns `None` when the request cannot fit and must fall back to
+/// individual draws; never truncates.
+pub(crate) fn instance_buffer_capacity(
+    current: usize,
+    required: usize,
+    max_buffer_size: u64,
+) -> Option<usize> {
+    const STRIDE: u64 = std::mem::size_of::<InstanceRaw>() as u64;
+    if required == 0 {
+        return Some(current);
+    }
+    let max_instances = (max_buffer_size / STRIDE) as usize;
+    if required > max_instances {
+        return None;
+    }
+    if current >= required {
+        return Some(current);
+    }
+    let mut new_capacity = current.max(1024);
+    while new_capacity < required {
+        new_capacity = new_capacity.saturating_mul(2).min(max_instances);
+        if new_capacity >= required || new_capacity == max_instances {
+            break;
+        }
+    }
+    if new_capacity < required {
+        return None;
+    }
+    Some(new_capacity)
+}
+
+/// Test-only fault injection for recoverable CPU-side instance submission
+/// failures. Normal production always runs with `None`; benchmark/validation
+/// modes set it explicitly to prove the individual-draw fallback path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InstanceFaultInjection {
+    #[default]
+    None,
+    /// Simulate a per-path instance buffer capacity failure.
+    Capacity,
+    /// Simulate chunk-plan failure for every batch.
+    ChunkPlan,
+    /// Simulate an unresolvable batch key for the first batch only.
+    BatchKeyFirst,
+}
+
+/// P5.5.2 partition step shared by the main surface and viewport paths.
+/// Wireframe keeps every instance individual; otherwise Blend stays
+/// individual and Opaque/Mask become batch candidates. Order inside each
+/// output vector preserves the caller's visible-instance order.
+pub(crate) fn partition_visible_instances(
+    visible: &[RenderableInstance],
+    wireframe_mode: bool,
+    alpha_mode_of: impl Fn(Handle<MaterialAsset>) -> Option<crate::gltf_importer::AlphaMode>,
+) -> (Vec<BatchCandidate>, Vec<RenderableInstance>) {
+    use crate::gltf_importer::AlphaMode;
+    let mut candidates = Vec::new();
+    let mut individuals = Vec::new();
+    // Small per-call material-mode cache: scenes typically use one to a few
+    // materials, so this avoids a HashMap asset lookup per visible instance.
+    let mut alpha_cache: Vec<(Handle<MaterialAsset>, Option<AlphaMode>)> = Vec::new();
+    for instance in visible {
+        let handle = instance.renderable.material;
+        let cached = alpha_cache
+            .iter()
+            .find(|(cached_handle, _)| *cached_handle == handle)
+            .map(|(_, mode)| *mode);
+        let mode = match cached {
+            Some(mode) => mode,
+            None if alpha_cache.len() < 16 => {
+                let mode = alpha_mode_of(handle);
+                alpha_cache.push((handle, mode));
+                mode
+            }
+            None => alpha_mode_of(handle),
+        };
+        let alpha_mode = mode.unwrap_or(AlphaMode::Opaque);
+        if wireframe_mode || alpha_mode == AlphaMode::Blend {
+            individuals.push(*instance);
+        } else {
+            candidates.push(BatchCandidate {
+                instance: *instance,
+                alpha_mode,
+            });
+        }
+    }
+    (candidates, individuals)
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -873,6 +1015,12 @@ pub(crate) struct MaterialPipelines {
     pub pipeline_4x: wgpu::RenderPipeline,
     pub pipeline_no_cull_4x: wgpu::RenderPipeline,
     pub wireframe_pipeline_4x: wgpu::RenderPipeline,
+    // P5.5.2 instanced variants (vs_instanced + InstanceRaw buffer). No
+    // wireframe instanced variants: wireframe keeps the individual path.
+    pub pipeline_instanced_1x: wgpu::RenderPipeline,
+    pub pipeline_instanced_no_cull_1x: wgpu::RenderPipeline,
+    pub pipeline_instanced_4x: wgpu::RenderPipeline,
+    pub pipeline_instanced_no_cull_4x: wgpu::RenderPipeline,
 }
 
 /// CPU-side summary of an uploaded material for editor/runtime
@@ -1298,6 +1446,427 @@ pub(crate) fn create_material_asset(
 pub struct Renderable {
     pub mesh: Handle<MeshAsset>,
     pub material: Handle<MaterialAsset>,
+}
+
+/// Frozen P5.5 instancing batch identity (contract: P55_INSTANCING_CONTRACT.md).
+///
+/// A batch groups instances by mesh and material handle identity. Pipeline
+/// selection is derived from the material plus global renderer state
+/// (wireframe mode, MSAA), never from the batch itself, so no pipeline field
+/// belongs in the key. Asset *revisions* are deliberately not part of the key:
+/// identity is the handle id, valid for per-frame grouping. Revisions become
+/// necessary only if a persistent cross-frame batch/buffer cache is added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BatchKey {
+    pub mesh_id: u64,
+    pub material_id: u64,
+}
+
+impl BatchKey {
+    pub fn new(mesh: Handle<MeshAsset>, material: Handle<MaterialAsset>) -> Self {
+        Self {
+            mesh_id: mesh.id(),
+            material_id: material.id(),
+        }
+    }
+}
+
+/// One already-visible, already-culled instance handed to the CPU batch
+/// builder. Visibility/culling decisions are made by the caller with the
+/// existing per-object rules; the builder never re-culls and never merges an
+/// instance the caller excluded. `alpha_mode` is the resolved material
+/// compatibility input (see `crate::gltf_importer::AlphaMode`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct BatchCandidate {
+    pub instance: RenderableInstance,
+    pub alpha_mode: crate::gltf_importer::AlphaMode,
+}
+
+/// A deterministic group of instances sharing one [`BatchKey`], in input
+/// order. Contains no GPU resources; GPU submission metadata is derived in
+/// P5.5.2. `entities[i]` corresponds to `instances[i]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstanceBatch {
+    pub key: BatchKey,
+    pub instances: Vec<InstanceRaw>,
+    pub entities: Vec<Entity>,
+}
+
+impl InstanceBatch {
+    pub fn count(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
+    /// `(offset, count)` draw ranges splitting this batch into chunks of at
+    /// most [`INSTANCE_BATCH_CHUNK`] instances.
+    pub fn chunk_ranges(&self) -> Result<Vec<(u32, u32)>, ChunkOverflowError> {
+        chunk_plan(self.instances.len())
+    }
+}
+
+/// Output of [`build_instance_batches`]. Excluded instances are returned
+/// explicitly (never dropped silently) so the caller keeps drawing them via
+/// the existing individual path.
+#[derive(Clone, Default, PartialEq)]
+pub struct BatchBuildOutput {
+    pub batches: Vec<InstanceBatch>,
+    pub excluded_blend: Vec<RenderableInstance>,
+    pub excluded_wireframe: Vec<RenderableInstance>,
+}
+
+/// Per-instance GPU data, always built the same way for the color and
+/// shadow instanced paths. `object_flags[0]` is `receive_shadows`;
+/// `cast_shadows` membership is decided by the caller, never encoded here.
+pub(crate) fn instance_raw_from(instance: &RenderableInstance) -> InstanceRaw {
+    InstanceRaw {
+        model: instance.global_transform.to_cols_array_2d(),
+        normal_matrix: instance_normal_matrix(&instance.global_transform).to_cols_array_2d(),
+        object_flags: [u32::from(instance.receive_shadows), 0, 0, 0],
+    }
+}
+
+/// Resolve the mesh/material assets for a drawn batch. `Handle::from_id`
+/// preserves only the high 64 bits of the asset UUID, so assets whose UUID
+/// low half is non-zero (for example random-v4 imported assets) cannot be
+/// reconstructed from `BatchKey` alone. Fall back to the original handles
+/// carried by the first batch entity through the candidate list; identity
+/// checks ensure the fallback matches the batch key.
+fn resolve_batch_assets(
+    mesh_assets: &AssetManager<MeshAsset>,
+    material_assets: &AssetManager<MaterialAsset>,
+    key_mesh_id: u64,
+    key_material_id: u64,
+    first_entity: Option<Entity>,
+    lookup_instance: impl Fn(Entity) -> Option<RenderableInstance>,
+) -> Option<(Arc<MeshAsset>, Arc<MaterialAsset>)> {
+    if let (Some(mesh), Some(material)) = (
+        mesh_assets.get(Handle::<MeshAsset>::from_id(key_mesh_id)),
+        material_assets.get(Handle::<MaterialAsset>::from_id(key_material_id)),
+    ) {
+        return Some((mesh, material));
+    }
+    let instance = lookup_instance(first_entity?)?;
+    if instance.renderable.mesh.id() != key_mesh_id
+        || instance.renderable.material.id() != key_material_id
+    {
+        return None;
+    }
+    let mesh = mesh_assets.get(instance.renderable.mesh)?;
+    let material = material_assets.get(instance.renderable.material)?;
+    Some((mesh, material))
+}
+
+/// P5.5.4 shadow batch identity. Mesh and material handle identity are
+/// required (vertex/index buffers and the per-material alpha-test bind
+/// group differ); `ShadowPipeKind` is a deterministic function of the
+/// material (`select_shadow_pipe`) but is stored explicitly so grouping
+/// never re-resolves material state. Index format is intrinsic to the mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShadowBatchKey {
+    pub mesh_id: u64,
+    pub material_id: u64,
+    pub kind: ShadowPipeKind,
+}
+
+impl ShadowBatchKey {
+    pub fn new(
+        mesh: Handle<MeshAsset>,
+        material: Handle<MaterialAsset>,
+        kind: ShadowPipeKind,
+    ) -> Self {
+        Self {
+            mesh_id: mesh.id(),
+            material_id: material.id(),
+            kind,
+        }
+    }
+}
+
+/// One already-visible shadow caster handed to the shadow batch builder.
+/// The caller applies the exact existing encode-time skips (mesh/material
+/// resolution, bounds, model-group presence) before constructing this.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ShadowCandidate {
+    pub instance: RenderableInstance,
+    pub kind: ShadowPipeKind,
+}
+
+/// A deterministic group of shadow casters sharing one [`ShadowBatchKey`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadowInstanceBatch {
+    pub key: ShadowBatchKey,
+    pub instances: Vec<InstanceRaw>,
+    pub entities: Vec<Entity>,
+}
+
+impl ShadowInstanceBatch {
+    pub fn count(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
+    pub fn chunk_ranges(&self) -> Result<Vec<(u32, u32)>, ChunkOverflowError> {
+        chunk_plan(self.instances.len())
+    }
+}
+
+/// Output of [`build_shadow_batches`]. Non-casters are returned explicitly
+/// so callers/tests can prove they were never dropped silently.
+#[derive(Clone, Default, PartialEq)]
+pub struct ShadowBatchBuildOutput {
+    pub batches: Vec<ShadowInstanceBatch>,
+    pub excluded_non_casters: Vec<RenderableInstance>,
+}
+
+impl std::fmt::Debug for ShadowBatchBuildOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowBatchBuildOutput")
+            .field("batches", &self.batches)
+            .field(
+                "excluded_non_casters_count",
+                &self.excluded_non_casters.len(),
+            )
+            .finish()
+    }
+}
+
+/// Build deterministic shadow batches from already-resolved candidates.
+/// Batch order is first-appearance order; instances keep input order.
+/// Only `cast_shadows` instances batch — anything else is excluded
+/// explicitly. Pure CPU transform: no GPU resources.
+pub fn build_shadow_batches(candidates: &[ShadowCandidate]) -> ShadowBatchBuildOutput {
+    let mut output = ShadowBatchBuildOutput::default();
+    // Pass 1: first-appearance key order + exact per-batch counts. Small
+    // batch sets use a linear key scan (no HashMap hashing per caster); the
+    // HashMap takes over once more than 8 distinct keys appear.
+    let mut linear_keys: Vec<(ShadowBatchKey, usize)> = Vec::with_capacity(4);
+    let mut index_by_key: std::collections::HashMap<ShadowBatchKey, usize> = HashMap::new();
+    let mut use_hash = false;
+    let mut counts: Vec<usize> = Vec::new();
+    for candidate in candidates {
+        let instance = candidate.instance;
+        if !instance.cast_shadows {
+            continue;
+        }
+        let key = ShadowBatchKey::new(
+            instance.renderable.mesh,
+            instance.renderable.material,
+            candidate.kind,
+        );
+        let existing = if use_hash {
+            index_by_key.get(&key).copied()
+        } else {
+            linear_keys
+                .iter()
+                .find(|(known, _)| *known == key)
+                .map(|(_, index)| *index)
+        };
+        match existing {
+            Some(index) => counts[index] += 1,
+            None => {
+                let index = counts.len();
+                counts.push(1);
+                if use_hash {
+                    index_by_key.insert(key, index);
+                } else {
+                    linear_keys.push((key, index));
+                    if linear_keys.len() > 8 {
+                        index_by_key.extend(linear_keys.iter().copied());
+                        use_hash = true;
+                    }
+                }
+                output.batches.push(ShadowInstanceBatch {
+                    key,
+                    instances: Vec::new(),
+                    entities: Vec::new(),
+                });
+            }
+        }
+    }
+    for (batch, count) in output.batches.iter_mut().zip(counts.iter()) {
+        batch.instances.reserve_exact(*count);
+        batch.entities.reserve_exact(*count);
+    }
+    // Pass 2: fill in input order (nothing is reallocated during fill).
+    for candidate in candidates {
+        let instance = candidate.instance;
+        if !instance.cast_shadows {
+            output.excluded_non_casters.push(instance);
+            continue;
+        }
+        let key = ShadowBatchKey::new(
+            instance.renderable.mesh,
+            instance.renderable.material,
+            candidate.kind,
+        );
+        let batch_index = if use_hash {
+            index_by_key.get(&key).copied()
+        } else {
+            linear_keys
+                .iter()
+                .find(|(known, _)| *known == key)
+                .map(|(_, index)| *index)
+        }
+        .expect("shadow batch key registered in pass 1");
+        let batch = &mut output.batches[batch_index];
+        batch.instances.push(instance_raw_from(&instance));
+        batch.entities.push(instance.entity);
+    }
+    output
+}
+
+impl std::fmt::Debug for BatchBuildOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchBuildOutput")
+            .field("batches", &self.batches)
+            .field("excluded_blend_count", &self.excluded_blend.len())
+            .field("excluded_wireframe_count", &self.excluded_wireframe.len())
+            .finish()
+    }
+}
+
+/// Default per-chunk instance cap for future GPU instance buffers. This is a
+/// policy bound on realloc copy size, not an assumed GPU limit.
+/// P5.5.3: chunk draw range inside the per-batch vertex-buffer slice. The
+/// slice is bound at `base_instance * InstanceRaw` bytes, so `start`/`count`
+/// from `chunk_plan` are already relative to that slice and must not have
+/// `base_instance` added again.
+pub(crate) fn slice_relative_draw_range(start: u32, count: u32) -> (u32, u32) {
+    (start, start.saturating_add(count))
+}
+
+pub const INSTANCE_BATCH_CHUNK: usize = 1 << 16;
+
+/// Returned when a count cannot be represented for GPU submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkOverflowError;
+
+impl std::fmt::Display for ChunkOverflowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "instance count exceeds u32 submission range")
+    }
+}
+
+/// Pure chunk arithmetic: split `total` instances into `(offset, count)`
+/// ranges of at most [`INSTANCE_BATCH_CHUNK`]. Errs before allocating when
+/// `total` exceeds `u32::MAX` (the submission count representation).
+pub fn chunk_plan(total: usize) -> Result<Vec<(u32, u32)>, ChunkOverflowError> {
+    if total > u32::MAX as usize {
+        return Err(ChunkOverflowError);
+    }
+    let mut ranges = Vec::new();
+    let mut offset: u32 = 0;
+    let mut remaining = total as u32;
+    while remaining > 0 {
+        let count = remaining.min(INSTANCE_BATCH_CHUNK as u32);
+        ranges.push((offset, count));
+        offset += count;
+        remaining -= count;
+    }
+    Ok(ranges)
+}
+
+/// Build deterministic instanced batches from already-cull-filtered
+/// candidates. Rules (P5.5 Phase 1):
+/// - Opaque and Mask candidates are batchable, grouped by [`BatchKey`].
+/// - Blend candidates keep the individual path (`excluded_blend`).
+/// - In wireframe mode nothing is batched (`excluded_wireframe`).
+/// - Batch order is first-appearance order of the key in the input (never
+///   HashMap iteration order); instances keep input order within a batch.
+/// - Per-instance `InstanceRaw` uses the same normal-matrix convention as
+///   the `ModelUniform` path; `object_flags[0]` is `receive_shadows`.
+///   `cast_shadows` stays on `RenderableInstance` for the shadow path and
+///   is not encoded into instance flags.
+///
+/// This is a pure CPU transform: no GPU resources, no submission change, and
+/// no per-frame production overhead until P5.5.2 wires it into the passes.
+pub fn build_instance_batches(
+    candidates: &[BatchCandidate],
+    wireframe_mode: bool,
+) -> BatchBuildOutput {
+    use crate::gltf_importer::AlphaMode;
+
+    let mut output = BatchBuildOutput::default();
+    if wireframe_mode {
+        output.excluded_wireframe = candidates.iter().map(|c| c.instance).collect();
+        return output;
+    }
+    // Pass 1: first-appearance key order + exact per-batch counts, with a
+    // linear key scan for small batch sets and a HashMap beyond 8 keys.
+    let mut linear_keys: Vec<(BatchKey, usize)> = Vec::with_capacity(4);
+    let mut index_by_key: std::collections::HashMap<BatchKey, usize> = HashMap::new();
+    let mut use_hash = false;
+    let mut counts: Vec<usize> = Vec::new();
+    for candidate in candidates {
+        if candidate.alpha_mode == AlphaMode::Blend {
+            continue;
+        }
+        let instance = candidate.instance;
+        let key = BatchKey::new(instance.renderable.mesh, instance.renderable.material);
+        let existing = if use_hash {
+            index_by_key.get(&key).copied()
+        } else {
+            linear_keys
+                .iter()
+                .find(|(known, _)| *known == key)
+                .map(|(_, index)| *index)
+        };
+        match existing {
+            Some(index) => counts[index] += 1,
+            None => {
+                let index = counts.len();
+                counts.push(1);
+                if use_hash {
+                    index_by_key.insert(key, index);
+                } else {
+                    linear_keys.push((key, index));
+                    if linear_keys.len() > 8 {
+                        index_by_key.extend(linear_keys.iter().copied());
+                        use_hash = true;
+                    }
+                }
+                output.batches.push(InstanceBatch {
+                    key,
+                    instances: Vec::new(),
+                    entities: Vec::new(),
+                });
+            }
+        }
+    }
+    for (batch, count) in output.batches.iter_mut().zip(counts.iter()) {
+        batch.instances.reserve_exact(*count);
+        batch.entities.reserve_exact(*count);
+    }
+    // Pass 2: fill in input order (nothing is reallocated during fill).
+    for candidate in candidates {
+        let instance = candidate.instance;
+        if candidate.alpha_mode == AlphaMode::Blend {
+            output.excluded_blend.push(instance);
+            continue;
+        }
+        let key = BatchKey::new(instance.renderable.mesh, instance.renderable.material);
+        let batch_index = if use_hash {
+            index_by_key.get(&key).copied()
+        } else {
+            linear_keys
+                .iter()
+                .find(|(known, _)| *known == key)
+                .map(|(_, index)| *index)
+        }
+        .expect("batch key registered in pass 1");
+        let raw = instance_raw_from(&instance);
+        let batch = &mut output.batches[batch_index];
+        batch.instances.push(raw);
+        batch.entities.push(instance.entity);
+    }
+    output
 }
 
 /// The renderer-facing view of world data. It contains only references and
@@ -1786,9 +2355,10 @@ fn shared_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
             force_fallback_adapter: false,
         }))
         .ok()?;
+        let required_features = adapter.features() & wgpu::Features::POLYGON_MODE_LINE;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("shared test device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -1811,7 +2381,526 @@ fn try_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gltf_importer::AlphaMode;
     use crate::transform::Transform;
+
+    // ---- P5.5.1 batch builder tests ----
+    #[allow(unused_must_use)]
+
+    fn fab_instance(
+        index: u64,
+        mesh: u64,
+        material: u64,
+        translation: glam::Vec3,
+        cast_shadows: bool,
+        receive_shadows: bool,
+    ) -> RenderableInstance {
+        // bevy 0.16 `Entity::from_bits` requires a valid generation; derive
+        // distinct valid ids from the PLACEHOLDER generation instead.
+        let entity = Entity::from_bits(
+            (Entity::PLACEHOLDER.to_bits() & !0xffff_ffff) | (index & 0xffff_ffff),
+        );
+        RenderableInstance {
+            entity,
+            renderable: Renderable {
+                mesh: Handle::from_id(mesh),
+                material: Handle::from_id(material),
+            },
+            global_transform: glam::Mat4::from_translation(translation),
+            cast_shadows,
+            receive_shadows,
+        }
+    }
+
+    fn fab_candidate(
+        index: u64,
+        mesh: u64,
+        material: u64,
+        alpha_mode: AlphaMode,
+        receive_shadows: bool,
+    ) -> BatchCandidate {
+        BatchCandidate {
+            instance: fab_instance(
+                index,
+                mesh,
+                material,
+                glam::Vec3::new(index as f32, 0.0, 0.0),
+                true,
+                receive_shadows,
+            ),
+            alpha_mode,
+        }
+    }
+
+    fn fab_entity(index: u64) -> Entity {
+        Entity::from_bits((Entity::PLACEHOLDER.to_bits() & !0xffff_ffff) | (index & 0xffff_ffff))
+    }
+
+    #[test]
+    fn batch_builder_empty_input() {
+        let output = build_instance_batches(&[], false);
+        assert!(output.batches.is_empty());
+        assert!(output.excluded_blend.is_empty());
+        assert!(output.excluded_wireframe.is_empty());
+    }
+
+    #[test]
+    fn batch_builder_one_object() {
+        let candidates = vec![fab_candidate(1, 10, 20, AlphaMode::Opaque, true)];
+        let output = build_instance_batches(&candidates, false);
+        assert_eq!(output.batches.len(), 1);
+        assert_eq!(output.batches[0].count(), 1);
+        assert!(!output.batches[0].is_empty());
+        assert_eq!(
+            output.batches[0].key,
+            BatchKey::new(Handle::from_id(10), Handle::from_id(20),)
+        );
+        assert_eq!(output.batches[0].entities, vec![fab_entity(1)]);
+        assert_eq!(output.batches[0].instances[0].object_flags, [1, 0, 0, 0]);
+        assert!(output.excluded_blend.is_empty());
+    }
+
+    #[test]
+    fn batch_builder_shared_key_and_grouping() {
+        let candidates = vec![
+            fab_candidate(1, 10, 20, AlphaMode::Opaque, true),
+            fab_candidate(2, 10, 20, AlphaMode::Mask, false),
+            fab_candidate(3, 11, 20, AlphaMode::Opaque, true), // different mesh
+            fab_candidate(4, 10, 21, AlphaMode::Opaque, true), // same mesh, diff material
+            fab_candidate(5, 10, 20, AlphaMode::Opaque, true),
+        ];
+        let output = build_instance_batches(&candidates, false);
+        assert_eq!(output.batches.len(), 3);
+        // First-appearance key order: (10,20), (11,20), (10,21).
+        assert_eq!(output.batches[0].key.mesh_id, 10);
+        assert_eq!(output.batches[0].key.material_id, 20);
+        assert_eq!(output.batches[0].count(), 3);
+        assert_eq!(output.batches[1].key.mesh_id, 11);
+        assert_eq!(output.batches[2].key.material_id, 21);
+        // Mixed receive_shadows are preserved per instance within one batch.
+        let flags: Vec<u32> = output.batches[0]
+            .instances
+            .iter()
+            .map(|i| i.object_flags[0])
+            .collect();
+        assert_eq!(flags, vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn batch_builder_blend_excluded_and_wireframe_excluded() {
+        let candidates = vec![
+            fab_candidate(1, 10, 20, AlphaMode::Blend, true),
+            fab_candidate(2, 10, 20, AlphaMode::Opaque, true),
+        ];
+        let output = build_instance_batches(&candidates, false);
+        assert_eq!(output.batches.len(), 1);
+        assert_eq!(output.batches[0].count(), 1);
+        assert_eq!(output.excluded_blend.len(), 1);
+        assert_eq!(output.excluded_blend[0].entity, fab_entity(1));
+        let wire = build_instance_batches(&candidates, true);
+        assert!(wire.batches.is_empty());
+        assert!(wire.excluded_blend.is_empty());
+        assert_eq!(wire.excluded_wireframe.len(), 2);
+    }
+
+    #[test]
+    fn batch_builder_culling_contract() {
+        // Caller culls instance 2 (same key as 1 and 3); it is simply absent
+        // from the input and cannot remove the visible same-key instances.
+        let candidates = vec![
+            fab_candidate(1, 10, 20, AlphaMode::Opaque, true),
+            fab_candidate(3, 10, 20, AlphaMode::Opaque, true),
+        ];
+        let output = build_instance_batches(&candidates, false);
+        assert_eq!(output.batches.len(), 1);
+        assert_eq!(
+            output.batches[0].entities,
+            vec![fab_entity(1), fab_entity(3)]
+        );
+        assert!(!output.batches[0].entities.contains(&fab_entity(2)));
+    }
+
+    #[test]
+    fn batch_builder_is_deterministic() {
+        let candidates = vec![
+            fab_candidate(2, 11, 20, AlphaMode::Opaque, false),
+            fab_candidate(1, 10, 20, AlphaMode::Mask, true),
+            fab_candidate(3, 11, 20, AlphaMode::Opaque, true),
+        ];
+        let first = build_instance_batches(&candidates, false);
+        let second = build_instance_batches(&candidates, false);
+        assert_eq!(first, second);
+        assert_eq!(first.batches[0].key.mesh_id, 11); // first-appearance order
+    }
+
+    #[test]
+    fn batch_builder_instance_data_matches_model_uniform() {
+        let instance = fab_instance(7, 10, 20, glam::Vec3::new(1.0, 2.0, 3.0), false, true);
+        let candidates = vec![BatchCandidate {
+            instance,
+            alpha_mode: AlphaMode::Opaque,
+        }];
+        let output = build_instance_batches(&candidates, false);
+        let raw = &output.batches[0].instances[0];
+        assert_eq!(raw.model, instance.global_transform.to_cols_array_2d());
+        assert_eq!(
+            raw.normal_matrix,
+            instance_normal_matrix(&instance.global_transform).to_cols_array_2d()
+        );
+        // cast_shadows=false must not leak into flags; receive drives flags[0].
+        assert_eq!(raw.object_flags, [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn batch_builder_mixed_receive_shadows_is_per_instance_and_cast_is_independent() {
+        // Same mesh+material batch, mixed receive_shadows, mixed cast_shadows.
+        let a = fab_instance(1, 10, 20, glam::Vec3::new(-1.0, 0.0, 0.0), false, true);
+        let b = fab_instance(2, 10, 20, glam::Vec3::new(1.0, 0.0, 0.0), true, false);
+        let candidates = vec![
+            BatchCandidate {
+                instance: a,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            BatchCandidate {
+                instance: b,
+                alpha_mode: AlphaMode::Mask,
+            },
+        ];
+        let output = build_instance_batches(&candidates, false);
+        assert_eq!(output.batches.len(), 1);
+        assert_eq!(output.batches[0].instances.len(), 2);
+        assert_eq!(output.batches[0].instances[0].object_flags, [1, 0, 0, 0]);
+        assert_eq!(output.batches[0].instances[1].object_flags, [0, 0, 0, 0]);
+        // cast_shadows changed on both objects (false vs true) and must not
+        // appear anywhere in instance flags or change batching/order.
+        assert_eq!(output.batches[0].entities, vec![a.entity, b.entity]);
+    }
+
+    fn fab_shadow_candidate(
+        index: u64,
+        mesh: u64,
+        material: u64,
+        cast_shadows: bool,
+        receive_shadows: bool,
+        kind: ShadowPipeKind,
+    ) -> ShadowCandidate {
+        ShadowCandidate {
+            instance: fab_instance(
+                index,
+                mesh,
+                material,
+                glam::Vec3::new(index as f32, 0.0, 0.0),
+                cast_shadows,
+                receive_shadows,
+            ),
+            kind,
+        }
+    }
+
+    #[test]
+    fn shadow_batch_key_uses_mesh_material_and_kind_identity() {
+        let mesh: Handle<MeshAsset> = Handle::from_id(10);
+        let material: Handle<MaterialAsset> = Handle::from_id(20);
+        let key = ShadowBatchKey::new(mesh, material, ShadowPipeKind::PlainBack);
+        assert_eq!(key.mesh_id, 10);
+        assert_eq!(key.material_id, 20);
+        assert_eq!(key.kind, ShadowPipeKind::PlainBack);
+        assert_eq!(
+            key,
+            ShadowBatchKey::new(mesh, material, ShadowPipeKind::PlainBack)
+        );
+        assert_ne!(
+            key,
+            ShadowBatchKey::new(mesh, material, ShadowPipeKind::AlphaBack)
+        );
+        assert_ne!(
+            key,
+            ShadowBatchKey::new(Handle::from_id(11), material, ShadowPipeKind::PlainBack)
+        );
+        assert_ne!(
+            key,
+            ShadowBatchKey::new(mesh, Handle::from_id(21), ShadowPipeKind::PlainBack)
+        );
+        let mut set = std::collections::HashSet::new();
+        set.insert(key);
+        set.insert(ShadowBatchKey::new(
+            mesh,
+            material,
+            ShadowPipeKind::PlainBack,
+        ));
+        set.insert(ShadowBatchKey::new(
+            mesh,
+            material,
+            ShadowPipeKind::AlphaBack,
+        ));
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn shadow_batch_builder_groups_deterministically_by_actual_dimensions() {
+        let candidates = vec![
+            fab_shadow_candidate(1, 10, 20, true, true, ShadowPipeKind::PlainBack),
+            fab_shadow_candidate(2, 11, 20, true, false, ShadowPipeKind::PlainBack),
+            fab_shadow_candidate(3, 10, 20, true, false, ShadowPipeKind::PlainBack),
+            fab_shadow_candidate(4, 10, 21, true, true, ShadowPipeKind::PlainNoCull),
+            fab_shadow_candidate(5, 10, 20, true, true, ShadowPipeKind::AlphaBack),
+        ];
+        let first = build_shadow_batches(&candidates);
+        let second = build_shadow_batches(&candidates);
+        assert_eq!(first, second);
+        assert_eq!(first.batches.len(), 4);
+        assert_eq!(
+            first.batches[0].key,
+            ShadowBatchKey::new(
+                Handle::from_id(10),
+                Handle::from_id(20),
+                ShadowPipeKind::PlainBack
+            )
+        );
+        assert_eq!(
+            first.batches[0].entities,
+            vec![fab_entity(1), fab_entity(3)]
+        );
+        assert_eq!(first.batches[1].key.mesh_id, 11);
+        assert_eq!(first.batches[2].key.material_id, 21);
+        assert_eq!(first.batches[2].key.kind, ShadowPipeKind::PlainNoCull);
+        assert_eq!(first.batches[3].key.kind, ShadowPipeKind::AlphaBack);
+        assert!(first.excluded_non_casters.is_empty());
+    }
+
+    #[test]
+    fn shadow_batch_builder_separates_all_four_pipe_kinds() {
+        let candidates = vec![
+            fab_shadow_candidate(1, 10, 20, true, true, ShadowPipeKind::PlainBack),
+            fab_shadow_candidate(2, 10, 20, true, true, ShadowPipeKind::PlainNoCull),
+            fab_shadow_candidate(3, 10, 20, true, true, ShadowPipeKind::AlphaBack),
+            fab_shadow_candidate(4, 10, 20, true, true, ShadowPipeKind::AlphaNoCull),
+        ];
+        let output = build_shadow_batches(&candidates);
+        assert_eq!(output.batches.len(), 4);
+        let kinds: Vec<ShadowPipeKind> =
+            output.batches.iter().map(|batch| batch.key.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ShadowPipeKind::PlainBack,
+                ShadowPipeKind::PlainNoCull,
+                ShadowPipeKind::AlphaBack,
+                ShadowPipeKind::AlphaNoCull,
+            ]
+        );
+        assert!(output.batches.iter().all(|batch| batch.count() == 1));
+    }
+
+    #[test]
+    fn shadow_batch_builder_filters_non_casters_and_preserves_receive_flags() {
+        let candidates = vec![
+            fab_shadow_candidate(1, 10, 20, true, true, ShadowPipeKind::AlphaBack),
+            fab_shadow_candidate(2, 10, 20, false, true, ShadowPipeKind::AlphaBack),
+            fab_shadow_candidate(3, 10, 20, true, false, ShadowPipeKind::AlphaBack),
+        ];
+        let output = build_shadow_batches(&candidates);
+        assert_eq!(output.batches.len(), 1);
+        assert_eq!(
+            output.batches[0].entities,
+            vec![fab_entity(1), fab_entity(3)]
+        );
+        let flags: Vec<[u32; 4]> = output.batches[0]
+            .instances
+            .iter()
+            .map(|instance| instance.object_flags)
+            .collect();
+        assert_eq!(flags, vec![[1, 0, 0, 0], [0, 0, 0, 0]]);
+        assert_eq!(output.excluded_non_casters.len(), 1);
+        assert_eq!(output.excluded_non_casters[0].entity, fab_entity(2));
+        assert!(!output.excluded_non_casters[0].cast_shadows);
+    }
+
+    #[test]
+    fn shadow_batch_builder_empty_input_and_chunk_boundaries() {
+        let empty = build_shadow_batches(&[]);
+        assert!(empty.batches.is_empty());
+        assert!(empty.excluded_non_casters.is_empty());
+
+        let instance = fab_instance(1, 10, 20, glam::Vec3::ZERO, true, true);
+        let batch = ShadowInstanceBatch {
+            key: ShadowBatchKey::new(
+                Handle::from_id(10),
+                Handle::from_id(20),
+                ShadowPipeKind::PlainBack,
+            ),
+            instances: vec![instance_raw_from(&instance); INSTANCE_BATCH_CHUNK + 1],
+            entities: vec![instance.entity; INSTANCE_BATCH_CHUNK + 1],
+        };
+        assert_eq!(batch.count(), INSTANCE_BATCH_CHUNK + 1);
+        assert!(!batch.is_empty());
+        assert_eq!(batch.chunk_ranges().unwrap(), vec![(0, 65536), (65536, 1)]);
+    }
+
+    #[test]
+    fn partition_keeps_opaque_mask_batches_before_blend_and_wireframe_individuals() {
+        let blend_a = fab_instance(1, 10, 20, glam::Vec3::ZERO, true, true);
+        let opaque = fab_instance(2, 11, 21, glam::Vec3::ZERO, true, true);
+        let blend_b = fab_instance(3, 12, 22, glam::Vec3::ZERO, true, true);
+        let mask = fab_instance(4, 13, 23, glam::Vec3::ZERO, true, true);
+        let visible = vec![blend_a, opaque, blend_b, mask];
+        let alpha = |handle: Handle<MaterialAsset>| match handle.id() {
+            20 | 22 => Some(AlphaMode::Blend),
+            23 => Some(AlphaMode::Mask),
+            _ => Some(AlphaMode::Opaque),
+        };
+        let (candidates, individuals) = partition_visible_instances(&visible, false, alpha);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].instance.entity, opaque.entity);
+        assert_eq!(candidates[1].instance.entity, mask.entity);
+        // Blend stays individual and keeps snapshot order; both are drawn
+        // after all instanced opaque/mask batches by the production loops.
+        assert_eq!(individuals.len(), 2);
+        assert_eq!(individuals[0].entity, blend_a.entity);
+        assert_eq!(individuals[1].entity, blend_b.entity);
+        let (wire_candidates, wire_individuals) =
+            partition_visible_instances(&visible, true, alpha);
+        assert!(wire_candidates.is_empty());
+        assert_eq!(wire_individuals.len(), 4);
+        assert_eq!(wire_individuals[0].entity, blend_a.entity);
+    }
+
+    #[test]
+    fn instance_buffer_capacity_grows_geometrically_and_fails_closed() {
+        let stride = std::mem::size_of::<InstanceRaw>() as u64;
+        let max_size = stride * 10_000;
+        assert_eq!(instance_buffer_capacity(0, 0, max_size), Some(0));
+        assert_eq!(instance_buffer_capacity(0, 1, max_size), Some(1024));
+        assert_eq!(instance_buffer_capacity(1024, 1000, max_size), Some(1024));
+        assert_eq!(instance_buffer_capacity(1024, 1025, max_size), Some(2048));
+        assert_eq!(instance_buffer_capacity(0, 10_000, max_size), Some(10_000));
+        assert_eq!(instance_buffer_capacity(0, 10_001, max_size), None);
+        assert_eq!(instance_buffer_capacity(0, 1, stride - 1), None);
+        assert_eq!(instance_buffer_capacity(0, usize::MAX, max_size), None);
+    }
+
+    #[test]
+    fn gpu_queue_write_buffer_ordering_and_dropped_buffer_lifetime() {
+        // Empirical wgpu 27 proof behind the per-path instance buffer lifetime
+        // argument: writes staged with write_buffer execute before the next
+        // submit in queue order, and a buffer dropped after submit stays alive
+        // for the submitted commands. Skip-safe only when no adapter exists.
+        let Some((device, queue)) = shared_gpu_test_device() else {
+            eprintln!(
+                "Skipping gpu_queue_write_buffer_ordering_and_dropped_buffer_lifetime: no adapter"
+            );
+            return;
+        };
+        let first: [u32; 4] = [1, 2, 3, 4];
+        let second: [u32; 4] = [5, 6, 7, 8];
+        let dropped_data: [u32; 4] = [9, 10, 11, 12];
+        let data_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("queue-order data"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let dropped_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dropped-after-submit data"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("queue-order readback"),
+            size: 48,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        // Frame N: stage first instance data and submit a copy to readback[0].
+        queue.write_buffer(&data_buffer, 0, bytemuck::cast_slice(&first));
+        let mut enc1 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc1.copy_buffer_to_buffer(&data_buffer, 0, &readback, 0, 16);
+        queue.submit([enc1.finish()]);
+        // Frame N+1: overwrite the SAME buffer before waiting for frame N,
+        // then submit a second copy. Frame N must still observe `first`.
+        queue.write_buffer(&data_buffer, 0, bytemuck::cast_slice(&second));
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc2.copy_buffer_to_buffer(&data_buffer, 0, &readback, 16, 16);
+        queue.submit([enc2.finish()]);
+        // Growth/replacement analogue: drop the buffer handle right after
+        // submitting a command that references it.
+        queue.write_buffer(&dropped_buffer, 0, bytemuck::cast_slice(&dropped_data));
+        let mut enc3 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc3.copy_buffer_to_buffer(&dropped_buffer, 0, &readback, 32, 16);
+        queue.submit([enc3.finish()]);
+        drop(dropped_buffer);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .expect("readback callback must fire")
+            .expect("readback mapping must succeed");
+        let mapped = slice.get_mapped_range();
+        let read_u32 = |offset: usize| -> Vec<u32> {
+            mapped[offset..offset + 16]
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect()
+        };
+        assert_eq!(
+            read_u32(0),
+            first,
+            "frame N must keep its own instance data"
+        );
+        assert_eq!(
+            read_u32(16),
+            second,
+            "frame N+1 write must land after frame N"
+        );
+        assert_eq!(
+            read_u32(32),
+            dropped_data,
+            "submitted buffer must outlive its handle"
+        );
+        drop(mapped);
+        readback.unmap();
+    }
+
+    #[test]
+    fn multi_batch_draw_ranges_are_slice_relative_not_double_offset() {
+        // Regression for P5.5.2 multi-batch bug: a slice bound at a later
+        // batch's byte offset must use chunk ranges relative to that slice.
+        let chunks = chunk_plan(250).unwrap();
+        assert_eq!(chunks, vec![(0, 250)]);
+        for (start, count) in chunks {
+            let range = slice_relative_draw_range(start, count);
+            assert_eq!(range, (0, 250));
+            assert!(
+                range.1 <= 250,
+                "draw range must fit the slice (no base_instance added again)"
+            );
+        }
+        // A >2^16 batch still splits into slice-relative chunks.
+        let big = chunk_plan(INSTANCE_BATCH_CHUNK + 3).unwrap();
+        let ranges: Vec<(u32, u32)> = big
+            .iter()
+            .map(|&(start, count)| slice_relative_draw_range(start, count))
+            .collect();
+        assert_eq!(ranges, vec![(0, 65536), (65536, 65539)]);
+    }
+
+    #[test]
+    fn chunk_plan_boundaries_and_overflow() {
+        assert_eq!(chunk_plan(0).unwrap(), vec![]);
+        assert_eq!(chunk_plan(1).unwrap(), vec![(0, 1)]);
+        assert_eq!(chunk_plan(65536).unwrap(), vec![(0, 65536)]);
+        assert_eq!(chunk_plan(65537).unwrap(), vec![(0, 65536), (65536, 1)]);
+        assert_eq!(
+            chunk_plan(131072).unwrap(),
+            vec![(0, 65536), (65536, 65536)]
+        );
+        assert_eq!(chunk_plan(usize::MAX), Err(ChunkOverflowError));
+    }
 
     #[test]
     fn negative_resolution_cache_is_epoch_root_scoped_and_bounded() {
@@ -2390,7 +3479,11 @@ mod tests {
             wireframe_pipeline_1x: pipeline.clone(),
             pipeline_4x: pipeline.clone(),
             pipeline_no_cull_4x: pipeline.clone(),
-            wireframe_pipeline_4x: pipeline,
+            wireframe_pipeline_4x: pipeline.clone(),
+            pipeline_instanced_1x: pipeline.clone(),
+            pipeline_instanced_no_cull_1x: pipeline.clone(),
+            pipeline_instanced_4x: pipeline.clone(),
+            pipeline_instanced_no_cull_4x: pipeline,
         }
     }
 
@@ -7211,10 +8304,11 @@ mod visual_tests {
     struct InstanceRaw {
         model: [[f32; 4]; 4],
         normal_matrix: [[f32; 4]; 4],
+        object_flags: [u32; 4],
     }
 
     impl InstanceRaw {
-        const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+        const ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
             5 => Float32x4,
             6 => Float32x4,
             7 => Float32x4,
@@ -7222,7 +8316,8 @@ mod visual_tests {
             9 => Float32x4,
             10 => Float32x4,
             11 => Float32x4,
-            12 => Float32x4
+            12 => Float32x4,
+            13 => Uint32x4
         ];
 
         fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -7755,6 +8850,7 @@ mod visual_tests {
                     .map(|m| InstanceRaw {
                         model: m.model,
                         normal_matrix: m.normal_matrix,
+                        object_flags: m.object_flags,
                     })
                     .collect();
                 let instance_buffer =
@@ -7867,6 +8963,66 @@ mod visual_tests {
         cutoff: f32,
         tex_size: u32,
         tex_rgba: &[u8],
+    ) -> Option<Vec<u8>> {
+        render_shadow_alpha_case_inner(
+            shader_src,
+            use_alpha_pipeline,
+            flags,
+            factor_alpha,
+            cutoff,
+            tex_size,
+            tex_rgba,
+            false,
+            &[Mat4::IDENTITY],
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_shadow_alpha_case_inner(
+        shader_src: &str,
+        use_alpha_pipeline: bool,
+        flags: [u32; 4],
+        factor_alpha: f32,
+        cutoff: f32,
+        tex_size: u32,
+        tex_rgba: &[u8],
+        use_instanced: bool,
+        models: &[Mat4],
+        cull_mode: Option<wgpu::Face>,
+    ) -> Option<Vec<u8>> {
+        render_shadow_alpha_case_batched(
+            shader_src,
+            use_alpha_pipeline,
+            flags,
+            factor_alpha,
+            cutoff,
+            tex_size,
+            tex_rgba,
+            use_instanced,
+            models,
+            cull_mode,
+            None,
+        )
+    }
+
+    /// P5.5.5 extension: `batch_splits` optionally divides the instance list
+    /// into multiple batches. Instanced draws bind the buffer sliced at each
+    /// batch's byte offset and submit slice-relative chunk ranges, exactly
+    /// like the production shadow/color submission paths.
+    #[allow(clippy::too_many_arguments)]
+    fn render_shadow_alpha_case_batched(
+        shader_src: &str,
+        use_alpha_pipeline: bool,
+        flags: [u32; 4],
+        factor_alpha: f32,
+        cutoff: f32,
+        tex_size: u32,
+        tex_rgba: &[u8],
+        use_instanced: bool,
+        models: &[Mat4],
+        cull_mode: Option<wgpu::Face>,
+        batch_splits: Option<&[usize]>,
     ) -> Option<Vec<u8>> {
         let (device, queue) = shared_gpu_test_device()?;
 
@@ -8154,17 +9310,23 @@ mod visual_tests {
             ],
         );
 
+        let shadow_buffers = if use_instanced {
+            vec![Vertex::layout(), InstanceRaw::layout()]
+        } else {
+            vec![Vertex::layout()]
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow alpha test pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some(if use_alpha_pipeline {
-                    "vs_shadow_uv"
-                } else {
-                    "vs_shadow"
+                entry_point: Some(match (use_instanced, use_alpha_pipeline) {
+                    (true, true) => "vs_shadow_uv_instanced",
+                    (true, false) => "vs_shadow_instanced",
+                    (false, true) => "vs_shadow_uv",
+                    (false, false) => "vs_shadow",
                 }),
-                buffers: &[Vertex::layout()],
+                buffers: &shadow_buffers,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: use_alpha_pipeline.then(|| wgpu::FragmentState {
@@ -8177,7 +9339,7 @@ mod visual_tests {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
+                cull_mode,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 ..Default::default()
             },
@@ -8225,12 +9387,76 @@ mod visual_tests {
             });
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &camera_bg, &[]);
-            pass.set_bind_group(1, &model_bg, &[]);
             pass.set_bind_group(2, &light_bg, &[]);
             pass.set_bind_group(3, &material_bg, &[]);
             pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+            if use_instanced {
+                // The explicit shared layout still declares group 1; the
+                // instanced vertex stage does not read it, so bind the
+                // identity dummy exactly like production instanced draws.
+                pass.set_bind_group(1, &model_bg, &[]);
+                let instance_data: Vec<InstanceRaw> = models
+                    .iter()
+                    .map(|model| InstanceRaw {
+                        model: model.to_cols_array_2d(),
+                        normal_matrix: instance_normal_matrix(model).to_cols_array_2d(),
+                        object_flags: [1, 0, 0, 0],
+                    })
+                    .collect();
+                let instance_buffer =
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("shadow alpha instances"),
+                        contents: bytemuck::cast_slice(&instance_data),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                let total = instance_data.len();
+                let batches: Vec<usize> = match batch_splits {
+                    Some(splits) => {
+                        assert_eq!(splits.iter().sum::<usize>(), total);
+                        splits.to_vec()
+                    }
+                    None => vec![total],
+                };
+                let mut base_instance = 0usize;
+                for batch_len in batches {
+                    if batch_len == 0 {
+                        continue;
+                    }
+                    let batch_byte = (base_instance * std::mem::size_of::<InstanceRaw>()) as u64;
+                    pass.set_vertex_buffer(1, instance_buffer.slice(batch_byte..));
+                    let chunks = chunk_plan(batch_len).expect("chunk plan fits");
+                    for (start, count) in chunks {
+                        let (range_start, range_end) = slice_relative_draw_range(start, count);
+                        pass.draw_indexed(0..indices.len() as u32, 0, range_start..range_end);
+                    }
+                    base_instance += batch_len;
+                }
+            } else {
+                for model in models {
+                    let per_model = ModelUniform {
+                        model: model.to_cols_array_2d(),
+                        normal_matrix: instance_normal_matrix(model).to_cols_array_2d(),
+                        object_flags: [1, 0, 0, 0],
+                    };
+                    let per_model_buffer =
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("shadow alpha per-model"),
+                            contents: bytemuck::bytes_of(&per_model),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                    let per_model_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("shadow alpha per-model bg"),
+                        layout: &model_layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: per_model_buffer.as_entire_binding(),
+                        }],
+                    });
+                    pass.set_bind_group(1, &per_model_bg, &[]);
+                    pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+                }
+            }
         }
         queue.submit([encoder.finish()]);
 
@@ -8661,6 +9887,283 @@ mod visual_tests {
         }
     }
 
+    #[test]
+    fn shadow_instanced_plain_matches_individual_multiple_transforms() {
+        let models = [
+            Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)),
+        ];
+        let individual = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            false,
+            &models,
+            None,
+        );
+        let instanced = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            true,
+            &models,
+            None,
+        );
+        let (Some(individual), Some(instanced)) = (individual, instanced) else {
+            eprintln!("Skipping shadow instanced GPU test: no adapter");
+            return;
+        };
+        assert_eq!(individual, instanced);
+        assert_eq!(shadow_pixel(&instanced, 8, 8), 255);
+    }
+
+    #[test]
+    fn shadow_instanced_alpha_mask_matches_individual() {
+        let mut data = vec![0u8; (16 * 16 * 4) as usize];
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let alpha = if (x >= 8) ^ (y >= 8) { 0 } else { 255 };
+                let i = ((y * 16 + x) * 4) as usize;
+                data[i] = 255;
+                data[i + 1] = 255;
+                data[i + 2] = 255;
+                data[i + 3] = alpha;
+            }
+        }
+        let individual = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &data,
+            false,
+            &[Mat4::IDENTITY],
+            None,
+        );
+        let instanced = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            true,
+            [1, 1, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &data,
+            true,
+            &[Mat4::IDENTITY],
+            None,
+        );
+        let (Some(individual), Some(instanced)) = (individual, instanced) else {
+            eprintln!("Skipping shadow instanced alpha GPU test: no adapter");
+            return;
+        };
+        assert_eq!(individual, instanced);
+        assert_ne!(
+            shadow_pixel(&instanced, 4, 4),
+            shadow_pixel(&instanced, 12, 4),
+            "alpha checkerboard must still discard part of the instanced caster"
+        );
+    }
+
+    #[test]
+    fn shadow_instanced_back_cull_and_outside_light_volume_match_individual() {
+        let visible_models = [Mat4::IDENTITY];
+        let individual = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            false,
+            &visible_models,
+            Some(wgpu::Face::Back),
+        );
+        let instanced = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            true,
+            &visible_models,
+            Some(wgpu::Face::Back),
+        );
+        let (Some(individual), Some(instanced)) = (individual, instanced) else {
+            eprintln!("Skipping shadow instanced culling GPU test: no adapter");
+            return;
+        };
+        assert_eq!(individual, instanced);
+        assert_eq!(shadow_pixel(&instanced, 8, 8), 255);
+
+        let outside_models = [Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0))];
+        let individual = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            false,
+            &outside_models,
+            None,
+        );
+        let instanced = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            true,
+            &outside_models,
+            None,
+        );
+        let (Some(individual), Some(instanced)) = (individual, instanced) else {
+            eprintln!("Skipping shadow instanced outside-volume GPU test: no adapter");
+            return;
+        };
+        assert_eq!(individual, instanced);
+        assert_eq!(shadow_pixel(&instanced, 8, 8), 0);
+    }
+
+    #[test]
+    fn shadow_instanced_double_sided_nocull_matches_individual() {
+        // P5.5.5 gap closure: double-sided / NoCull shadow equivalence with
+        // actual GPU readback (cull_mode None is the double-sided pipeline).
+        let models = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.25, -0.25, 0.0)),
+        ];
+        let individual = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            false,
+            &models,
+            None,
+        );
+        let instanced = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            true,
+            &models,
+            None,
+        );
+        let (Some(individual), Some(instanced)) = (individual, instanced) else {
+            eprintln!("Skipping shadow instanced double-sided GPU test: no adapter");
+            return;
+        };
+        assert_eq!(individual, instanced);
+        assert_eq!(shadow_pixel(&instanced, 8, 8), 255);
+        assert_eq!(shadow_pixel(&individual, 8, 8), 255);
+    }
+
+    #[test]
+    fn shadow_instanced_multiple_batches_match_individual() {
+        let models = [
+            Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        ];
+        let individual = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            false,
+            &models,
+            None,
+        );
+        let instanced = render_shadow_alpha_case_batched(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            true,
+            &models,
+            None,
+            Some(&[1, 2]),
+        );
+        let (Some(individual), Some(instanced)) = (individual, instanced) else {
+            eprintln!("Skipping shadow instanced multi-batch GPU test: no adapter");
+            return;
+        };
+        assert_eq!(individual, instanced);
+        assert_eq!(shadow_pixel(&instanced, 8, 8), 255);
+    }
+
+    #[test]
+    fn shadow_instanced_chunk_boundary_second_chunk_draws() {
+        // P5.5.5 gap closure: more than INSTANCE_BATCH_CHUNK instances in one
+        // batch. The first 65536 instances are translated off-screen; only the
+        // last instance (drawn by the second chunk range) covers the center.
+        // The readback must match a single identity caster.
+        let reference = render_shadow_alpha_case_inner(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            false,
+            &[Mat4::IDENTITY],
+            None,
+        );
+        let mut models =
+            vec![Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)); INSTANCE_BATCH_CHUNK];
+        models.push(Mat4::IDENTITY);
+        let instanced = render_shadow_alpha_case_batched(
+            include_str!("shader_standard.wgsl"),
+            false,
+            [1, 0, 0, 0],
+            1.0,
+            0.5,
+            16,
+            &solid_alpha_texture(16, 0),
+            true,
+            &models,
+            None,
+            None,
+        );
+        let (Some(reference), Some(instanced)) = (reference, instanced) else {
+            eprintln!("Skipping shadow chunk-boundary GPU test: no adapter");
+            return;
+        };
+        assert_eq!(reference, instanced);
+        assert_eq!(shadow_pixel(&instanced, 8, 8), 255);
+    }
+
     /// RE-003 Phase 0: diagnostic probe for GPU timestamp-query support.
     ///
     /// For each requested backend separately (production device creation
@@ -8965,6 +10468,97 @@ mod visual_tests {
         }
     }
 
+    /// P5.5.3 production pipeline compatibility matrix: all three shader
+    /// variants, MSAA 1x/4x, single/double-sided, Opaque/Alpha Mask (visible
+    /// and discarded), receive_shadows true/false. Both paths use pipelines
+    /// from the production `create_material_pipelines` factory and production
+    /// `create_material_asset`/shader modules; pixels must agree within the
+    /// existing visual tolerance (<= 2 per channel).
+    #[test]
+    fn production_instanced_matrix_matches_individual_paths() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping production_instanced_matrix_matches_individual_paths: no adapter");
+            return;
+        };
+        let shaders = [
+            ("fast", include_str!("shader_fast.wgsl")),
+            ("standard", include_str!("shader_standard.wgsl")),
+            ("quality", include_str!("shader_quality.wgsl")),
+        ];
+        let mut checked = 0u32;
+        for (shader_name, shader_src) in shaders {
+            let ctx = uploaded_render_ctx(&device, &queue, shader_src);
+            for msaa4 in [false, true] {
+                let sample_count = if msaa4 { 4 } else { 1 };
+                for double_sided in [false, true] {
+                    for (alpha_mode, alpha_factor, alpha_cutoff) in [
+                        (AlphaMode::Opaque, 1.0_f32, 0.5_f32),
+                        (AlphaMode::Mask, 1.0_f32, 0.5_f32),
+                        (AlphaMode::Mask, 0.25_f32, 0.5_f32),
+                    ] {
+                        for receive_shadows in [false, true] {
+                            let mut data = uploaded_material_data();
+                            data.base_color_factor = [1.0, 0.55, 0.2, alpha_factor];
+                            data.alpha_mode = alpha_mode;
+                            data.alpha_cutoff = alpha_cutoff;
+                            data.double_sided = double_sided;
+                            let material = uploaded_make_material(&ctx, &data);
+                            let opts = UploadedRenderOpts {
+                                reversed_winding: double_sided,
+                                receive_shadows,
+                                ..UploadedRenderOpts::default()
+                            };
+                            let individual_pipe =
+                                select_main_pipe(&ctx.pipelines, msaa4, false, double_sided);
+                            let instanced_pipe =
+                                select_instanced_pipe(&ctx.pipelines, msaa4, double_sided);
+                            let ind = render_uploaded_material_with_pipeline(
+                                &ctx,
+                                &material,
+                                individual_pipe,
+                                sample_count,
+                                &opts,
+                            );
+                            let inst = render_uploaded_material_with_pipeline_mode(
+                                &ctx,
+                                &material,
+                                instanced_pipe,
+                                sample_count,
+                                &opts,
+                                true,
+                            );
+                            let ind_px = center_pixel(&ind);
+                            let inst_px = center_pixel(&inst);
+                            let case = format!(
+                                "{shader_name} msaa4={msaa4} double={double_sided} alpha={alpha_mode:?} factor={alpha_factor} cutoff={alpha_cutoff} receive={receive_shadows}"
+                            );
+                            let diff = uploaded_max_channel_diff(ind_px, inst_px);
+                            assert!(
+                                diff <= 2,
+                                "{case}: instanced {inst_px:?} != individual {ind_px:?} (diff {diff})"
+                            );
+                            if alpha_mode == AlphaMode::Mask && alpha_factor < alpha_cutoff {
+                                assert_eq!(
+                                    ind_px,
+                                    [0, 0, 0, 0],
+                                    "{case}: discarded mask must stay transparent"
+                                );
+                            } else {
+                                assert_ne!(
+                                    ind_px,
+                                    [0, 0, 0, 0],
+                                    "{case}: lit pixel must not be transparent"
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 2 * 2 * 3 * 2);
+    }
+
     // ---- RE-005 Phase 2: uploaded-material GPU behavioral tests ----
     //
     // Materials/textures are built exclusively through the
@@ -8999,6 +10593,7 @@ mod visual_tests {
         uv_scale: [f32; 2],
         light_direction: [f32; 4],
         reversed_winding: bool,
+        receive_shadows: bool,
     }
 
     impl Default for UploadedRenderOpts {
@@ -9008,6 +10603,7 @@ mod visual_tests {
                 // Shader L = normalize(-direction) = +Z (head-on).
                 light_direction: [0.0, 0.0, -1.0, 0.0],
                 reversed_winding: false,
+                receive_shadows: true,
             }
         }
     }
@@ -9032,73 +10628,9 @@ mod visual_tests {
         })
     }
 
-    fn uploaded_scene_pipeline(
-        device: &wgpu::Device,
-        module: &wgpu::ShaderModule,
-        pipeline_layout: &wgpu::PipelineLayout,
-        sample_count: u32,
-    ) -> wgpu::RenderPipeline {
-        uploaded_scene_pipeline_with_cull(
-            device,
-            module,
-            pipeline_layout,
-            sample_count,
-            Some(wgpu::Face::Back),
-        )
-    }
-
-    fn uploaded_scene_pipeline_with_cull(
-        device: &wgpu::Device,
-        module: &wgpu::ShaderModule,
-        pipeline_layout: &wgpu::PipelineLayout,
-        sample_count: u32,
-        cull_mode: Option<wgpu::Face>,
-    ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("uploaded material test pipeline"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_main"),
-                buffers: &[Vertex::layout()],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview: None,
-            cache: None,
-        })
-    }
-
+    /// P5.5.3: tests use the exact production pipeline factory, not a
+    /// test-local pipeline set. Shared GPU test device requests
+    /// POLYGON_MODE_LINE when available so the wireframe variants build.
     fn uploaded_pipelines(
         device: &wgpu::Device,
         shader_src: &str,
@@ -9108,25 +10640,12 @@ mod visual_tests {
             label: Some("uploaded material test shader"),
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
-        let pipeline_1x = uploaded_scene_pipeline(device, &module, pipeline_layout, 1);
-        let pipeline_4x = uploaded_scene_pipeline(device, &module, pipeline_layout, 4);
-        // No-cull slots are real no-cull pipelines (Phase 4 backface
-        // test selects them via `select_main_pipe`); selection itself
-        // is pinned by `double_sided_selects_no_cull_main_pipe`.
-        let pipeline_no_cull_1x =
-            uploaded_scene_pipeline_with_cull(device, &module, pipeline_layout, 1, None);
-        let pipeline_no_cull_4x =
-            uploaded_scene_pipeline_with_cull(device, &module, pipeline_layout, 4, None);
-        MaterialPipelines {
-            // Wireframe slots are never drawn in these tests; the
-            // test device does not request POLYGON_MODE_LINE.
-            wireframe_pipeline_1x: pipeline_1x.clone(),
-            wireframe_pipeline_4x: pipeline_4x.clone(),
-            pipeline_no_cull_1x,
-            pipeline_no_cull_4x,
-            pipeline_1x,
-            pipeline_4x,
-        }
+        create_material_pipelines(
+            device,
+            &module,
+            pipeline_layout,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
     }
 
     fn uploaded_texture_data(
@@ -9403,6 +10922,24 @@ mod visual_tests {
         sample_count: u32,
         opts: &UploadedRenderOpts,
     ) -> Vec<u8> {
+        render_uploaded_material_with_pipeline_mode(
+            ctx,
+            material,
+            pipeline,
+            sample_count,
+            opts,
+            false,
+        )
+    }
+
+    fn render_uploaded_material_with_pipeline_mode(
+        ctx: &UploadedRenderCtx,
+        material: &MaterialAsset,
+        pipeline: &wgpu::RenderPipeline,
+        sample_count: u32,
+        opts: &UploadedRenderOpts,
+        instanced: bool,
+    ) -> Vec<u8> {
         let device = &ctx.device;
         let queue = &ctx.queue;
         let (camera, _, _) = create_test_uniforms();
@@ -9415,7 +10952,7 @@ mod visual_tests {
         let model = ModelUniform {
             model: Mat4::IDENTITY.to_cols_array_2d(),
             normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
-            object_flags: [1, 0, 0, 0],
+            object_flags: [u32::from(opts.receive_shadows), 0, 0, 0],
         };
         let uniform = |label: &str, bytes: &[u8]| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -9513,6 +11050,18 @@ mod visual_tests {
             view_formats: &[],
         });
         let resolve_view = resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let instance_buffer = instanced.then(|| {
+            let raw = InstanceRaw {
+                model: model.model,
+                normal_matrix: model.normal_matrix,
+                object_flags: model.object_flags,
+            };
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("uploaded instances"),
+                contents: bytemuck::cast_slice(&[raw]),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
         let msaa_texture = (sample_count > 1).then(|| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("uploaded color msaa"),
@@ -9588,6 +11137,9 @@ mod visual_tests {
             pass.set_bind_group(3, &material.material_bind_group, &[]);
             pass.set_vertex_buffer(0, vertex_buffer.slice(..));
             pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            if let Some(buffer) = &instance_buffer {
+                pass.set_vertex_buffer(1, buffer.slice(..));
+            }
             pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
         }
 
@@ -9648,6 +11200,250 @@ mod visual_tests {
         opts: &UploadedRenderOpts,
     ) -> Vec<u8> {
         render_uploaded_material_with_pipeline(ctx, material, &material.pipeline_1x, 1, opts)
+    }
+
+    struct UploadedDraw<'a> {
+        material: &'a MaterialAsset,
+        pipeline: &'a wgpu::RenderPipeline,
+        translation: [f32; 3],
+        instanced: bool,
+    }
+
+    /// P5.5.3 blend/ordering characterization harness: records an explicit
+    /// draw sequence through production materials/pipelines (ALPHA_BLENDING
+    /// target, depth write + LessEqual) and returns the 64x64 RGBA readback.
+    fn render_uploaded_draw_sequence(
+        ctx: &UploadedRenderCtx,
+        draws: &[UploadedDraw<'_>],
+    ) -> Vec<u8> {
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+        let (camera, _, _) = create_test_uniforms();
+        let light = LightUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            params: [1.0, 1.0, 1.0, 0.0],
+            direction: [0.0, 0.0, -1.0, 0.0],
+            shadow_filter: [0.0, 1.0, 0.0, 0.0],
+        };
+        let uniform = |label: &str, bytes: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let camera_buffer = uniform("seq camera", bytemuck::bytes_of(&camera));
+        let light_buffer = uniform("seq light", bytemuck::bytes_of(&light));
+        let dummy_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("seq dummy shadow"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_depth_view = dummy_depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let comparison_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("seq camera bg"),
+            layout: &ctx.camera_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+        let light_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("seq light bg"),
+            layout: &ctx.light_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: light_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dummy_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&comparison_sampler),
+                },
+            ],
+        });
+        let (vertices, indices) = screen_quad();
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("seq verts"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("seq idx"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("seq color"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("seq depth"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        // Per-draw model/instance resources stay alive until submit.
+        let mut model_buffers: Vec<wgpu::Buffer> = Vec::new();
+        let mut instance_buffers: Vec<wgpu::Buffer> = Vec::new();
+        let mut model_bgs = Vec::new();
+        for draw in draws {
+            let model = ModelUniform {
+                model: Mat4::from_translation(Vec3::from(draw.translation)).to_cols_array_2d(),
+                normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                object_flags: [1, 0, 0, 0],
+            };
+            let buffer = uniform("seq model", bytemuck::bytes_of(&model));
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("seq model bg"),
+                layout: &ctx.model_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            model_bgs.push(bg);
+            model_buffers.push(buffer);
+            if draw.instanced {
+                let raw = InstanceRaw {
+                    model: model.model,
+                    normal_matrix: model.normal_matrix,
+                    object_flags: model.object_flags,
+                };
+                instance_buffers.push(device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("seq instances"),
+                        contents: bytemuck::cast_slice(&[raw]),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    },
+                ));
+            }
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("seq pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &camera_bg, &[]);
+            pass.set_bind_group(2, &light_bg, &[]);
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            for (index, draw) in draws.iter().enumerate() {
+                pass.set_pipeline(draw.pipeline);
+                pass.set_bind_group(1, &model_bgs[index], &[]);
+                pass.set_bind_group(3, &draw.material.material_bind_group, &[]);
+                if draw.instanced {
+                    pass.set_vertex_buffer(1, instance_buffers[index].slice(..));
+                }
+                pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+            }
+        }
+        let bytes_per_row = 256u32;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("seq readback"),
+            size: (bytes_per_row * SIZE) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .expect("seq readback callback must fire")
+            .expect("seq readback mapping must succeed");
+        let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+        {
+            let mapped = slice.get_mapped_range();
+            for row in 0..SIZE {
+                let start = (row * bytes_per_row) as usize;
+                pixels.extend_from_slice(&mapped[start..start + (SIZE * 4) as usize]);
+            }
+        }
+        readback.unmap();
+        let _ = model_buffers;
+        let _ = instance_buffers;
+        pixels
     }
 
     /// Shadow alpha test through a production-created material: the
@@ -10660,6 +12456,138 @@ mod visual_tests {
         );
     }
 
+    /// P5.5.3 blend ordering characterization through production materials and
+    /// pipelines: opaque instanced first, Blend individuals afterwards. This
+    /// confirms front/behind opaque results and documents that overlapping
+    /// transparents are snapshot-order dependent (no back-to-front sort and
+    /// depth_write stays enabled in the existing production pipeline).
+    #[test]
+    fn blend_ordering_transparent_depth_and_multiple_transparent_behavior() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!(
+                "Skipping blend_ordering_transparent_depth_and_multiple_transparent_behavior: no adapter"
+            );
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let mut red_data = uploaded_material_data();
+        red_data.base_color_factor = [1.0, 0.0, 0.0, 1.0];
+        let red = uploaded_make_material(&ctx, &red_data);
+        let mut blue_data = uploaded_material_data();
+        blue_data.base_color_factor = [0.0, 0.0, 1.0, 0.5];
+        blue_data.alpha_mode = AlphaMode::Blend;
+        let blue = uploaded_make_material(&ctx, &blue_data);
+        let mut green_data = uploaded_material_data();
+        green_data.base_color_factor = [0.0, 1.0, 0.0, 0.5];
+        green_data.alpha_mode = AlphaMode::Blend;
+        let green = uploaded_make_material(&ctx, &green_data);
+        let ind_pipe = select_main_pipe(&ctx.pipelines, false, false, false);
+        let inst_pipe = select_instanced_pipe(&ctx.pipelines, false, false);
+
+        // Opaque red instanced first; transparent blue in front (larger z is
+        // closer to the camera at z=3) drawn afterwards as an individual.
+        let front = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &red,
+                    pipeline: inst_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: true,
+                },
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: ind_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: false,
+                },
+            ],
+        );
+        let front_px = center_pixel(&front);
+        assert!(
+            front_px[0] > 20 && front_px[2] > 20,
+            "front transparent must blend over opaque: {front_px:?}"
+        );
+
+        // Transparent behind opaque: opaque depth stays in front, blue fails
+        // the LessEqual depth test and must not tint the red pixel.
+        let behind = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &red,
+                    pipeline: inst_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: true,
+                },
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: ind_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: false,
+                },
+            ],
+        );
+        let behind_px = center_pixel(&behind);
+        assert!(
+            behind_px[0] > 20 && behind_px[2] < 10,
+            "transparent behind opaque must stay hidden: {behind_px:?}"
+        );
+
+        // Multiple overlapping transparents: with depth_write=true and no
+        // back-to-front sort, drawing back->front keeps both layers, while
+        // front->back hides the back layer. This is the existing renderer
+        // semantics (not claimed as correct transparency sorting).
+        let back_then_front = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &green,
+                    pipeline: ind_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: false,
+                },
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: ind_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: false,
+                },
+            ],
+        );
+        let bf_px = center_pixel(&back_then_front);
+        assert!(
+            bf_px[1] > 20 && bf_px[2] > 20,
+            "back->front order must show both transparent layers: {bf_px:?}"
+        );
+        let front_then_back = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: ind_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: false,
+                },
+                UploadedDraw {
+                    material: &green,
+                    pipeline: ind_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: false,
+                },
+            ],
+        );
+        let fb_px = center_pixel(&front_then_back);
+        assert!(
+            fb_px[1] < 10 && fb_px[2] > 20,
+            "front->back order hides the back layer under depth write: {fb_px:?}"
+        );
+        assert_ne!(
+            back_then_front, front_then_back,
+            "transparent result must be order dependent (no sorting)"
+        );
+    }
+
     #[test]
     fn cleanup_removes_despawned_entity_resources() {
         let Some((device, _queue)) = shared_gpu_test_device() else {
@@ -11318,8 +13246,8 @@ fn shadow_not_measured_reason(
 /// Which shadow pipeline a caster needs, from its CPU material
 /// metadata. Pure so the mode×sidedness matrix is unit-testable
 /// (Blend deliberately maps to the plain pipelines: solid caster).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShadowPipeKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ShadowPipeKind {
     PlainBack,
     PlainNoCull,
     AlphaBack,
@@ -11363,6 +13291,161 @@ pub(crate) fn select_main_pipe<'a>(
         &pipes.pipeline_4x
     } else {
         &pipes.pipeline_1x
+    }
+}
+
+/// P5.5.2: instanced main-pass pipeline for a batch. Wireframe never
+/// reaches here (the builder excludes it to the individual path).
+pub(crate) fn select_instanced_pipe<'a>(
+    pipes: &'a MaterialPipelines,
+    msaa4: bool,
+    double_sided: bool,
+) -> &'a wgpu::RenderPipeline {
+    match (msaa4, double_sided) {
+        (true, true) => &pipes.pipeline_instanced_no_cull_4x,
+        (true, false) => &pipes.pipeline_instanced_4x,
+        (false, true) => &pipes.pipeline_instanced_no_cull_1x,
+        (false, false) => &pipes.pipeline_instanced_1x,
+    }
+}
+
+/// Create the full production scene-pipeline set for one shader variant:
+/// individual 1x/4x, double-sided 1x/4x, wireframe 1x/4x, and the P5.5.2
+/// instanced 1x/4x + no-cull variants. Shared by `Renderer::new` and the
+/// headless GPU compatibility tests so tests exercise the same descriptors.
+pub(crate) fn create_material_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    pipeline_layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> MaterialPipelines {
+    let depth_stencil = wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: true,
+        depth_compare: wgpu::CompareFunction::LessEqual,
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    };
+    let color_targets = [Some(wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+    let primitive = wgpu::PrimitiveState {
+        topology: wgpu::PrimitiveTopology::TriangleList,
+        strip_index_format: None,
+        front_face: wgpu::FrontFace::Ccw,
+        cull_mode: Some(wgpu::Face::Back),
+        polygon_mode: wgpu::PolygonMode::Fill,
+        unclipped_depth: false,
+        conservative: false,
+    };
+    let create_scene_pipeline = |label, primitive, sample_count| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Vertex::layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                targets: &color_targets,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive,
+            depth_stencil: Some(depth_stencil.clone()),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
+    };
+    let pipeline_1x = create_scene_pipeline("scene pipeline 1x", primitive, 1);
+    let pipeline_4x = create_scene_pipeline("scene pipeline 4x", primitive, 4);
+    let pipeline_no_cull_primitive = wgpu::PrimitiveState {
+        cull_mode: None,
+        ..primitive
+    };
+    let pipeline_no_cull_1x =
+        create_scene_pipeline("scene pipeline no cull 1x", pipeline_no_cull_primitive, 1);
+    let pipeline_no_cull_4x =
+        create_scene_pipeline("scene pipeline no cull 4x", pipeline_no_cull_primitive, 4);
+    let wireframe_primitive = wgpu::PrimitiveState {
+        topology: wgpu::PrimitiveTopology::TriangleList,
+        strip_index_format: None,
+        front_face: wgpu::FrontFace::Ccw,
+        cull_mode: None,
+        polygon_mode: wgpu::PolygonMode::Line,
+        unclipped_depth: false,
+        conservative: false,
+    };
+    let wireframe_pipeline_1x =
+        create_scene_pipeline("wireframe pipeline 1x", wireframe_primitive, 1);
+    let wireframe_pipeline_4x =
+        create_scene_pipeline("wireframe pipeline 4x", wireframe_primitive, 4);
+    let instance_attrs = instance_vertex_attributes();
+    let instance_vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &instance_attrs,
+    };
+    let create_instanced_pipeline = |label, primitive, sample_count| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_instanced"),
+                buffers: &[Vertex::layout(), instance_vertex_layout.clone()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                targets: &color_targets,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive,
+            depth_stencil: Some(depth_stencil.clone()),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
+    };
+    let pipeline_instanced_1x = create_instanced_pipeline("instanced pipeline 1x", primitive, 1);
+    let pipeline_instanced_4x = create_instanced_pipeline("instanced pipeline 4x", primitive, 4);
+    let pipeline_instanced_no_cull_1x = create_instanced_pipeline(
+        "instanced pipeline no cull 1x",
+        pipeline_no_cull_primitive,
+        1,
+    );
+    let pipeline_instanced_no_cull_4x = create_instanced_pipeline(
+        "instanced pipeline no cull 4x",
+        pipeline_no_cull_primitive,
+        4,
+    );
+    MaterialPipelines {
+        pipeline_1x,
+        pipeline_no_cull_1x,
+        wireframe_pipeline_1x,
+        pipeline_4x,
+        pipeline_no_cull_4x,
+        wireframe_pipeline_4x,
+        pipeline_instanced_1x,
+        pipeline_instanced_no_cull_1x,
+        pipeline_instanced_4x,
+        pipeline_instanced_no_cull_4x,
     }
 }
 
@@ -11508,6 +13591,26 @@ impl TextureFailureDiagnosticKey {
     }
 }
 
+/// P5.5.5 snapshot of one reusable instance buffer's accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstanceBufferStats {
+    pub capacity_instances: usize,
+    pub active_instances: usize,
+    pub capacity_bytes: u64,
+    pub active_bytes: u64,
+    pub reallocations: u64,
+    pub peak_bytes: u64,
+}
+
+/// P5.5.5 accounting for main, viewport and shadow instance buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstanceBufferReport {
+    pub main: InstanceBufferStats,
+    pub viewport: InstanceBufferStats,
+    pub shadow: InstanceBufferStats,
+    pub bytes_written_last_frame: u64,
+}
+
 #[derive(Resource)]
 pub struct Renderer {
     pub surface: wgpu::Surface<'static>,
@@ -11576,6 +13679,13 @@ pub struct Renderer {
     pub shadow_pipeline_alpha: wgpu::RenderPipeline,
     /// Alpha-tested + no-cull variant for double-sided Mask casters.
     pub shadow_pipeline_alpha_no_cull: wgpu::RenderPipeline,
+    /// P5.5.4 instanced variants (vs_shadow_instanced / vs_shadow_uv_instanced
+    /// + InstanceRaw). Plain = no fragment stage; alpha = fs_shadow, so the
+    /// per-material alpha-test bind group is retained exactly as individual.
+    pub shadow_pipeline_instanced: wgpu::RenderPipeline,
+    pub shadow_pipeline_instanced_no_cull: wgpu::RenderPipeline,
+    pub shadow_pipeline_instanced_alpha: wgpu::RenderPipeline,
+    pub shadow_pipeline_instanced_alpha_no_cull: wgpu::RenderPipeline,
     pub shadow_pipeline_layout: wgpu::PipelineLayout,
     pub depth_view: Option<wgpu::TextureView>,
     pub msaa_view: Option<wgpu::TextureView>,
@@ -11620,6 +13730,9 @@ pub struct Renderer {
     pub entity_count: usize,
     pub renderable_count: usize,
     pub preset_name: String,
+    /// Adapter identification captured at creation (`adapter.get_info()`).
+    /// Diagnostics/benchmark reporting only; `None` until creation completes.
+    pub adapter_info: Option<wgpu::AdapterInfo>,
     pub menu_open: Option<usize>,
     pub show_stats: bool,
     pub frame_time_ms: f64,
@@ -11629,6 +13742,15 @@ pub struct Renderer {
     pub frame_shadow_casters: u64,
     pub shadow_pass_draw_calls: u32,
     pub shadow_caster_count: u32,
+    /// P5.5.4 per-encode counters (assigned by encode_shadow_pass; on
+    /// cache-reuse frames encode is not called and these retain the last
+    /// executed pass values).
+    pub shadow_instanced_batches: u32,
+    pub shadow_instanced_draw_calls: u32,
+    pub shadow_instanced_instances: u64,
+    pub shadow_fallback_batches: u32,
+    pub shadow_fallback_casters: u64,
+    pub shadow_individual_draws: u32,
     pub shadow_sampling_enabled: bool,
     /// Last successfully applied effective configuration. Used to skip
     /// redundant re-application and to surface the requested-vs-effective MSAA
@@ -11639,7 +13761,84 @@ pub struct Renderer {
     pub frame_culled: u32,
     pub frame_instanced_batches: u32,
     pub frame_instanced_objects: u64,
+    pub frame_instanced_draw_calls: u32,
+    pub frame_instanced_chunks: u32,
+    pub frame_instanced_fallback_batches: u32,
+    pub frame_instanced_fallback_objects: u64,
     pub frame_visible: u32,
+    /// P5.5.0 benchmark instrumentation: counters describing the most
+    /// recent `render_scene_to_viewport` call. `viewport_candidates` is
+    /// the snapshot renderable count; `viewport_culled` counts frustum
+    /// rejects only. P5.5.2: `viewport_visible` counts visible instances
+    /// (not draws); `viewport_draw_calls` counts actual submission calls
+    /// (instanced chunk draws + individual draws).
+    pub viewport_draw_calls: u32,
+    pub viewport_triangles: u64,
+    pub viewport_candidates: u32,
+    pub viewport_culled: u32,
+    pub viewport_visible: u32,
+    pub viewport_instanced_batches: u32,
+    pub viewport_instanced_objects: u64,
+    pub viewport_instanced_draw_calls: u32,
+    pub viewport_instanced_chunks: u32,
+    pub viewport_instanced_fallback_batches: u32,
+    pub viewport_instanced_fallback_objects: u64,
+    /// P5.5.2: zeroed per-instance bind group bound as group 1 for
+    /// instanced draws (vs_instanced does not read model_data; the shared
+    /// explicit pipeline layout still declares group 1).
+    dummy_model_bind_group: wgpu::BindGroup,
+    main_instance_buffer: Option<wgpu::Buffer>,
+    main_instance_capacity: usize,
+    viewport_instance_buffer: Option<wgpu::Buffer>,
+    viewport_instance_capacity: usize,
+    /// P5.5.4 dedicated shadow instance buffer. Shadow encodes into the
+    /// same encoder before the color pass in both paths, so sharing the
+    /// main/viewport buffers would let a color upload overwrite ranges the
+    /// pending shadow commands still reference.
+    shadow_instance_buffer: Option<wgpu::Buffer>,
+    shadow_instance_capacity: usize,
+    /// Test-only fault injection for fallback validation; `None` in normal app.
+    pub(crate) fault_injection: InstanceFaultInjection,
+    /// Whether production submission uses instanced draws (P5.5.2).
+    pub instancing_active: bool,
+    /// P5.5.5 benchmark-only reference mode: submit every visible object
+    /// through the existing individual draw paths instead of instanced
+    /// batches (color and shadow). False in production; set only by the
+    /// P5.5.5 benchmark harness so both modes share one build, GPU, scenes,
+    /// camera, materials, shadow policy and renderer configuration.
+    pub reference_individual: bool,
+    /// P5.5.5 profiling opt-in. When true, per-frame `Instant` timers fill the
+    /// `perf_*` counters; production leaves this false (no timer overhead).
+    pub perf_instrumentation: bool,
+    pub perf_visible_collect_ns: u64,
+    pub perf_shadow_fingerprint_ns: u64,
+    pub perf_shadow_state_compare_ns: u64,
+    pub perf_batch_prep_ns: u64,
+    pub perf_buffer_prep_ns: u64,
+    pub perf_upload_bytes: u64,
+    pub perf_shadow_collect_ns: u64,
+    pub perf_shadow_encode_ns: u64,
+    pub perf_draw_encode_ns: u64,
+    /// P5.5.5 shadow metric semantics: the `shadow_*` counters describe the
+    /// last actual shadow encode. These flags say what the most recent render
+    /// call did: execute the shadow pass or reuse the persistent cached map.
+    pub shadow_pass_executed_this_frame: bool,
+    pub shadow_cache_hit_this_frame: bool,
+    /// Increments each time the shadow pass is actually encoded, so consumers
+    /// can tell fresh counters from retained last-encode values.
+    pub shadow_encode_serial: u64,
+    /// P5.5.5 instance buffer accounting (last upload / lifetime).
+    pub main_instance_active_instances: usize,
+    pub viewport_instance_active_instances: usize,
+    pub shadow_instance_active_instances: usize,
+    pub main_instance_reallocations: u64,
+    pub viewport_instance_reallocations: u64,
+    pub shadow_instance_reallocations: u64,
+    pub main_instance_peak_bytes: u64,
+    pub viewport_instance_peak_bytes: u64,
+    pub shadow_instance_peak_bytes: u64,
+    /// Reusable per-call cache of material fingerprint contributions.
+    fingerprint_material_cache: HashMap<Handle<MaterialAsset>, u64>,
     /// RE-003: whether the adapter exposed `TIMESTAMP_QUERY` and it
     /// was requested at device creation. When false, no query/readback
     /// resources exist and all GPU timings stay `None`.
@@ -13019,45 +15218,10 @@ impl Renderer {
             push_constant_ranges: &[],
         });
 
-        let depth_stencil = wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::LessEqual,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        };
-        let color_targets = [Some(wgpu::ColorTargetState {
-            format: surface_format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
-        let create_scene_pipeline = |label, primitive, sample_count| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Vertex::layout()],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &color_targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive,
-                depth_stencil: Some(depth_stencil.clone()),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview: None,
-                cache: None,
-            })
-        };
+        // P5.5.3: all scene pipelines are created by one production helper
+        // (shared with the headless pipeline compatibility tests).
+        let material_pipelines =
+            create_material_pipelines(&device, &shader, &pipeline_layout, surface_format);
         let primitive = wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
@@ -13072,36 +15236,6 @@ impl Renderer {
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
-
-        let pipeline_1x = create_scene_pipeline("scene pipeline 1x", primitive, 1);
-        let pipeline_4x = create_scene_pipeline("scene pipeline 4x", primitive, 4);
-
-        // Double-sided variants: identical layout/module/entries/
-        // depth/blend, only cull_mode differs (None), so back faces
-        // reach the shader's normal flip in the main pass.
-        let pipeline_no_cull_primitive = wgpu::PrimitiveState {
-            cull_mode: None,
-            ..primitive
-        };
-        let pipeline_no_cull_1x =
-            create_scene_pipeline("scene pipeline no cull 1x", pipeline_no_cull_primitive, 1);
-        let pipeline_no_cull_4x =
-            create_scene_pipeline("scene pipeline no cull 4x", pipeline_no_cull_primitive, 4);
-
-        let wireframe_primitive = wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            polygon_mode: wgpu::PolygonMode::Line,
-            unclipped_depth: false,
-            conservative: false,
-        };
-
-        let wireframe_pipeline_1x =
-            create_scene_pipeline("wireframe pipeline 1x", wireframe_primitive, 1);
-        let wireframe_pipeline_4x =
-            create_scene_pipeline("wireframe pipeline 4x", wireframe_primitive, 4);
 
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -13201,6 +15335,67 @@ impl Renderer {
         let shadow_pipeline_alpha_no_cull = make_shadow_variant(
             "shadow pipeline alpha no cull",
             "vs_shadow_uv",
+            Some("fs_shadow"),
+            shadow_primitive_no_cull,
+        );
+
+        // P5.5.4 instanced shadow variants: identical layout, depth/bias and
+        // fragment stages; vertex consumes the canonical InstanceRaw buffer
+        // (stride 144, step Instance) as its second buffer.
+        let shadow_instance_attrs = instance_vertex_attributes();
+        let shadow_instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &shadow_instance_attrs,
+        };
+        let make_shadow_instanced_variant =
+            |label: &'static str,
+             vertex_entry: &'static str,
+             fragment_entry: Option<&'static str>,
+             prim: wgpu::PrimitiveState| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&shadow_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(vertex_entry),
+                        buffers: &[Vertex::layout(), shadow_instance_layout.clone()],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: fragment_entry.map(|entry| wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(entry),
+                        targets: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: prim,
+                    depth_stencil: shadow_depth_stencil(),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                })
+            };
+        let shadow_pipeline_instanced = make_shadow_instanced_variant(
+            "shadow pipeline instanced",
+            "vs_shadow_instanced",
+            None,
+            primitive,
+        );
+        let shadow_pipeline_instanced_no_cull = make_shadow_instanced_variant(
+            "shadow pipeline instanced no cull",
+            "vs_shadow_instanced",
+            None,
+            shadow_primitive_no_cull,
+        );
+        let shadow_pipeline_instanced_alpha = make_shadow_instanced_variant(
+            "shadow pipeline instanced alpha",
+            "vs_shadow_uv_instanced",
+            Some("fs_shadow"),
+            primitive,
+        );
+        let shadow_pipeline_instanced_alpha_no_cull = make_shadow_instanced_variant(
+            "shadow pipeline instanced alpha no cull",
+            "vs_shadow_uv_instanced",
             Some("fs_shadow"),
             shadow_primitive_no_cull,
         );
@@ -13464,29 +15659,20 @@ impl Renderer {
             }
         };
 
-        // Hoist the cube pipelines so uploaded materials never need
-        // a manager lookup (or a panic) to clone them.
-        let material_pipelines = MaterialPipelines {
-            pipeline_1x: pipeline_1x.clone(),
-            pipeline_no_cull_1x: pipeline_no_cull_1x.clone(),
-            wireframe_pipeline_1x: wireframe_pipeline_1x.clone(),
-            pipeline_4x: pipeline_4x.clone(),
-            pipeline_no_cull_4x: pipeline_no_cull_4x.clone(),
-            wireframe_pipeline_4x: wireframe_pipeline_4x.clone(),
-        };
-
+        // P5.5.3: the hoisted cube pipelines come from the single production
+        // helper above so every uploaded material clones the same set.
         let cube_material = material_assets.insert(
             "builtin/color".into(),
             create_material(
                 &device,
                 &queue,
                 [1.0, 1.0, 1.0, 1.0],
-                &pipeline_1x,
-                &pipeline_no_cull_1x,
-                &wireframe_pipeline_1x,
-                &pipeline_4x,
-                &pipeline_no_cull_4x,
-                &wireframe_pipeline_4x,
+                &material_pipelines.pipeline_1x,
+                &material_pipelines.pipeline_no_cull_1x,
+                &material_pipelines.wireframe_pipeline_1x,
+                &material_pipelines.pipeline_4x,
+                &material_pipelines.pipeline_no_cull_4x,
+                &material_pipelines.wireframe_pipeline_4x,
                 &material_color_layout,
             ),
         );
@@ -13496,12 +15682,12 @@ impl Renderer {
                 &device,
                 &queue,
                 [1.0, 0.0, 0.0, 1.0],
-                &pipeline_1x,
-                &pipeline_no_cull_1x,
-                &wireframe_pipeline_1x,
-                &pipeline_4x,
-                &pipeline_no_cull_4x,
-                &wireframe_pipeline_4x,
+                &material_pipelines.pipeline_1x,
+                &material_pipelines.pipeline_no_cull_1x,
+                &material_pipelines.wireframe_pipeline_1x,
+                &material_pipelines.pipeline_4x,
+                &material_pipelines.pipeline_no_cull_4x,
+                &material_pipelines.wireframe_pipeline_4x,
                 &material_color_layout,
             ),
         );
@@ -13511,12 +15697,12 @@ impl Renderer {
                 &device,
                 &queue,
                 [0.0, 1.0, 0.0, 1.0],
-                &pipeline_1x,
-                &pipeline_no_cull_1x,
-                &wireframe_pipeline_1x,
-                &pipeline_4x,
-                &pipeline_no_cull_4x,
-                &wireframe_pipeline_4x,
+                &material_pipelines.pipeline_1x,
+                &material_pipelines.pipeline_no_cull_1x,
+                &material_pipelines.wireframe_pipeline_1x,
+                &material_pipelines.pipeline_4x,
+                &material_pipelines.pipeline_no_cull_4x,
+                &material_pipelines.wireframe_pipeline_4x,
                 &material_color_layout,
             ),
         );
@@ -13526,12 +15712,12 @@ impl Renderer {
                 &device,
                 &queue,
                 [0.0, 0.0, 1.0, 1.0],
-                &pipeline_1x,
-                &pipeline_no_cull_1x,
-                &wireframe_pipeline_1x,
-                &pipeline_4x,
-                &pipeline_no_cull_4x,
-                &wireframe_pipeline_4x,
+                &material_pipelines.pipeline_1x,
+                &material_pipelines.pipeline_no_cull_1x,
+                &material_pipelines.wireframe_pipeline_1x,
+                &material_pipelines.pipeline_4x,
+                &material_pipelines.pipeline_no_cull_4x,
+                &material_pipelines.wireframe_pipeline_4x,
                 &material_color_layout,
             ),
         );
@@ -13716,6 +15902,25 @@ impl Renderer {
         let ui = Ui::new();
         let ui_renderer = UiRenderer::new(&device, &queue, surface_format);
 
+        // P5.5.2: zeroed per-instance bind group bound as group 1 for
+        // instanced draws. `vs_instanced` does not read `model_data`, but
+        // the shared explicit pipeline layout declares group 1, so a valid
+        // binding must exist. The uniform buffer is retained by the bind
+        // group itself.
+        let dummy_model_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("dummy model uniform"),
+            contents: bytemuck::bytes_of(&ModelUniform::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let dummy_model_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dummy model bind group"),
+            layout: &model_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: dummy_model_buffer.as_entire_binding(),
+            }],
+        });
+
         let mut renderer = Self {
             surface,
             device,
@@ -13756,6 +15961,10 @@ impl Renderer {
             shadow_pipeline_no_cull,
             shadow_pipeline_alpha,
             shadow_pipeline_alpha_no_cull,
+            shadow_pipeline_instanced,
+            shadow_pipeline_instanced_no_cull,
+            shadow_pipeline_instanced_alpha,
+            shadow_pipeline_instanced_alpha_no_cull,
             shadow_pipeline_layout,
             depth_view: None,
             msaa_view: None,
@@ -13793,6 +16002,7 @@ impl Renderer {
             entity_count: 0,
             renderable_count: 0,
             preset_name: "Medium".to_string(),
+            adapter_info: Some(adapter.get_info()),
             menu_open: None,
             show_stats: true,
             frame_time_ms: 0.0,
@@ -13802,6 +16012,12 @@ impl Renderer {
             frame_shadow_casters: 0,
             shadow_pass_draw_calls: 0,
             shadow_caster_count: 0,
+            shadow_instanced_batches: 0,
+            shadow_instanced_draw_calls: 0,
+            shadow_instanced_instances: 0,
+            shadow_fallback_batches: 0,
+            shadow_fallback_casters: 0,
+            shadow_individual_draws: 0,
             shadow_pass_encoded: false,
             shadow_state: None,
             last_light_uniform: None,
@@ -13818,6 +16034,54 @@ impl Renderer {
             frame_instanced_batches: 0,
             frame_instanced_objects: 0,
             frame_visible: 0,
+            frame_instanced_draw_calls: 0,
+            frame_instanced_chunks: 0,
+            frame_instanced_fallback_batches: 0,
+            frame_instanced_fallback_objects: 0,
+            viewport_draw_calls: 0,
+            viewport_triangles: 0,
+            viewport_candidates: 0,
+            viewport_culled: 0,
+            viewport_visible: 0,
+            viewport_instanced_batches: 0,
+            viewport_instanced_objects: 0,
+            viewport_instanced_draw_calls: 0,
+            viewport_instanced_chunks: 0,
+            viewport_instanced_fallback_batches: 0,
+            viewport_instanced_fallback_objects: 0,
+            dummy_model_bind_group,
+            main_instance_buffer: None,
+            main_instance_capacity: 0,
+            viewport_instance_buffer: None,
+            viewport_instance_capacity: 0,
+            shadow_instance_buffer: None,
+            shadow_instance_capacity: 0,
+            fault_injection: InstanceFaultInjection::None,
+            instancing_active: true,
+            reference_individual: false,
+            perf_instrumentation: false,
+            perf_visible_collect_ns: 0,
+            perf_shadow_fingerprint_ns: 0,
+            perf_shadow_state_compare_ns: 0,
+            perf_batch_prep_ns: 0,
+            perf_buffer_prep_ns: 0,
+            perf_upload_bytes: 0,
+            perf_shadow_collect_ns: 0,
+            perf_shadow_encode_ns: 0,
+            perf_draw_encode_ns: 0,
+            shadow_pass_executed_this_frame: false,
+            shadow_cache_hit_this_frame: false,
+            shadow_encode_serial: 0,
+            main_instance_active_instances: 0,
+            viewport_instance_active_instances: 0,
+            shadow_instance_active_instances: 0,
+            main_instance_reallocations: 0,
+            viewport_instance_reallocations: 0,
+            shadow_instance_reallocations: 0,
+            main_instance_peak_bytes: 0,
+            viewport_instance_peak_bytes: 0,
+            shadow_instance_peak_bytes: 0,
+            fingerprint_material_cache: HashMap::new(),
             gpu_timing_supported,
             gpu_timestamp_period_ns,
             gpu_slots,
@@ -13840,6 +16104,12 @@ impl Renderer {
 
     pub fn cube_mesh(&self) -> Handle<MeshAsset> {
         self.cube_mesh
+    }
+
+    /// Builtin sphere mesh registered by `register_builtins` (used by the
+    /// multi-mesh stress benchmark). `None` only if builtins failed to load.
+    pub fn sphere_mesh(&self) -> Option<Handle<MeshAsset>> {
+        self.mesh_assets.get_by_key(&"builtin/sphere".to_string())
     }
 
     /// Current GPU resource counters. Cheap to read; no allocations.
@@ -14060,52 +16330,84 @@ impl Renderer {
         self.shadow_pass_encoded = false;
     }
 
+    /// P5.5.4 benchmark-only shadow cache bypass: forces the next frame to
+    /// re-encode the shadow pass so forced-refresh measurements execute the
+    /// pass on every measured frame. Production code never calls this; the
+    /// normal cache/invalidation semantics are unchanged.
+    pub fn invalidate_shadow_for_benchmark(&mut self) {
+        self.shadow_state = None;
+        self.last_light_uniform = None;
+        self.shadow_pass_encoded = false;
+    }
+
     /// Record the exact inputs of the next shadow map encoding, reusing the
     /// previous state's renderable buffer when one exists.
     /// Fingerprint of caster material semantics (alpha mode/cutoff/
     /// factor/texture revision) behind their handles, so in-place
     /// material edits invalidate the persistent shadow map even
     /// when every handle stayed the same.
-    fn shadow_material_fingerprint(&self, snapshot: &RenderSnapshot) -> u64 {
+    fn shadow_material_fingerprint(&mut self, snapshot: &RenderSnapshot) -> u64 {
         let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+        self.fingerprint_material_cache.clear();
         for inst in shadow_casters(&snapshot.renderables) {
-            state = shadow_fingerprint_mix(state, inst.renderable.material.id());
+            let material_handle = inst.renderable.material;
+            state = shadow_fingerprint_mix(state, material_handle.id());
             state = shadow_fingerprint_mix(state, inst.entity.to_bits());
-            if let Some(material) = self.material_assets.get_ref(inst.renderable.material) {
-                let mode = match material.alpha_mode {
-                    AlphaMode::Opaque => 0,
-                    AlphaMode::Mask => 1,
-                    AlphaMode::Blend => 2,
-                };
-                state = shadow_fingerprint_mix(state, mode);
-                state = shadow_fingerprint_mix(state, u64::from(material.double_sided));
-                state = shadow_fingerprint_mix(state, u64::from(material.alpha_cutoff.to_bits()));
-                state = shadow_fingerprint_mix(
-                    state,
-                    u64::from(material.base_color_factor[3].to_bits()),
-                );
-                // Every intended texture slot contributes its asset
-                // id plus current upload revision (0 while not yet
-                // uploaded), so a texture arriving or being replaced
-                // after the material changes the fingerprint.
-                for tex_id in &material.texture_asset_ids {
-                    let (lo, hi, revision) = match tex_id {
-                        Some(asset_id) => {
-                            let revision = self
-                                .texture_assets
-                                .get_by_asset_id(*asset_id)
-                                .and_then(|handle| self.texture_assets.get_ref(handle))
-                                .map_or(0, |texture| texture.revision);
-                            let uuid = asset_id.0.as_u128();
-                            (uuid as u64, (uuid >> 64) as u64, revision)
+            // Material semantics are hashed once per distinct material handle
+            // per call (shared/diverse scenes repeat the same few handles).
+            let cached = self
+                .fingerprint_material_cache
+                .get(&material_handle)
+                .copied();
+            let contribution = match cached {
+                Some(value) => value,
+                None => {
+                    let mut material_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    if let Some(material) = self.material_assets.get_ref(material_handle) {
+                        let mode = match material.alpha_mode {
+                            AlphaMode::Opaque => 0,
+                            AlphaMode::Mask => 1,
+                            AlphaMode::Blend => 2,
+                        };
+                        material_hash = shadow_fingerprint_mix(material_hash, mode);
+                        material_hash =
+                            shadow_fingerprint_mix(material_hash, u64::from(material.double_sided));
+                        material_hash = shadow_fingerprint_mix(
+                            material_hash,
+                            u64::from(material.alpha_cutoff.to_bits()),
+                        );
+                        material_hash = shadow_fingerprint_mix(
+                            material_hash,
+                            u64::from(material.base_color_factor[3].to_bits()),
+                        );
+                        // Every intended texture slot contributes its asset
+                        // id plus current upload revision (0 while not yet
+                        // uploaded), so a texture arriving or being replaced
+                        // after the material changes the fingerprint.
+                        for tex_id in &material.texture_asset_ids {
+                            let (lo, hi, revision) = match tex_id {
+                                Some(asset_id) => {
+                                    let revision = self
+                                        .texture_assets
+                                        .get_by_asset_id(*asset_id)
+                                        .and_then(|handle| self.texture_assets.get_ref(handle))
+                                        .map_or(0, |texture| texture.revision);
+                                    let uuid = asset_id.0.as_u128();
+                                    (uuid as u64, (uuid >> 64) as u64, revision)
+                                }
+                                None => (0, 0, 0),
+                            };
+                            material_hash = shadow_fingerprint_mix(material_hash, lo);
+                            material_hash = shadow_fingerprint_mix(material_hash, hi);
+                            material_hash = shadow_fingerprint_mix(material_hash, revision);
                         }
-                        None => (0, 0, 0),
-                    };
-                    state = shadow_fingerprint_mix(state, lo);
-                    state = shadow_fingerprint_mix(state, hi);
-                    state = shadow_fingerprint_mix(state, revision);
+                    }
+                    self.fingerprint_material_cache
+                        .insert(material_handle, material_hash);
+                    material_hash
                 }
-            }
+            };
+            state = shadow_fingerprint_mix(state, contribution);
         }
         state
     }
@@ -14286,11 +16588,12 @@ impl Renderer {
         let axis_x = transform.x_axis.xyz() * extents_local.x;
         let axis_y = transform.y_axis.xyz() * extents_local.y;
         let axis_z = transform.z_axis.xyz() * extents_local.z;
-        let radius = [1.0_f32, -1.0]
+        let max_length_squared = [1.0_f32, -1.0]
             .into_iter()
             .flat_map(|sy| [1.0_f32, -1.0].map(move |sz| axis_x + axis_y * sy + axis_z * sz))
-            .map(|offset| offset.length())
+            .map(|offset| offset.length_squared())
             .fold(0.0_f32, f32::max);
+        let radius = max_length_squared.sqrt();
 
         (center_world, radius)
     }
@@ -14333,6 +16636,10 @@ impl Renderer {
         self.frame_passes = 0;
         self.frame_instanced_batches = 0;
         self.frame_instanced_objects = 0;
+        self.frame_instanced_draw_calls = 0;
+        self.frame_instanced_chunks = 0;
+        self.frame_instanced_fallback_batches = 0;
+        self.frame_instanced_fallback_objects = 0;
 
         // The shadow map is a persistent texture. Re-encode it only when the
         // casters, the directional light or the shadow quality changed; camera
@@ -14490,10 +16797,7 @@ impl Renderer {
         }
         let model = ModelUniform {
             model: transform.to_cols_array_2d(),
-            normal_matrix: glam::Mat4::from_mat3(
-                glam::Mat3::from_mat4(transform.inverse()).transpose(),
-            )
-            .to_cols_array_2d(),
+            normal_matrix: instance_normal_matrix(&transform).to_cols_array_2d(),
             object_flags: [u32::from(receive_shadows), 0, 0, 0],
         };
         let buffer = self
@@ -15163,6 +17467,224 @@ impl Renderer {
     /// after `update` ran (UI edits). Only then does the viewport need to
     /// re-upload model uniforms and rebuild the light uniform; in the common
     /// static case the frame-start data is still current.
+    /// P5.5.2: ensure the reusable per-path instance buffer can hold
+    /// `instances` `InstanceRaw` records, growing geometrically (x2 from
+    /// 1024) up to the device `max_buffer_size` cap. Returns a clone of
+    /// the buffer handle, or `None` when the request cannot be satisfied
+    /// — callers must fall back to individual draws and log via
+    /// `tracing::error!` (never silently truncate). Separate main and
+    /// viewport buffers avoid cross-path overwrite hazards between the
+    /// two submission queues.
+    fn ensure_instance_buffer(&mut self, viewport: bool, instances: usize) -> Option<wgpu::Buffer> {
+        const STRIDE: u64 = std::mem::size_of::<InstanceRaw>() as u64;
+        let (slot, capacity) = if viewport {
+            (
+                &mut self.viewport_instance_buffer,
+                &mut self.viewport_instance_capacity,
+            )
+        } else {
+            (
+                &mut self.main_instance_buffer,
+                &mut self.main_instance_capacity,
+            )
+        };
+        if instances == 0 {
+            return slot.clone();
+        }
+        let new_capacity =
+            instance_buffer_capacity(*capacity, instances, self.device.limits().max_buffer_size)?;
+        if *capacity >= instances {
+            return slot.clone();
+        }
+        let size = (new_capacity as u64).saturating_mul(STRIDE);
+        if size > self.device.limits().max_buffer_size {
+            return None;
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(if viewport {
+                "viewport instance data"
+            } else {
+                "main instance data"
+            }),
+            size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        *slot = Some(buffer.clone());
+        *capacity = new_capacity;
+        if viewport {
+            self.viewport_instance_reallocations =
+                self.viewport_instance_reallocations.saturating_add(1);
+            self.viewport_instance_peak_bytes = self.viewport_instance_peak_bytes.max(size);
+        } else {
+            self.main_instance_reallocations = self.main_instance_reallocations.saturating_add(1);
+            self.main_instance_peak_bytes = self.main_instance_peak_bytes.max(size);
+        }
+        Some(buffer)
+    }
+
+    /// P5.5.4: same reusable-buffer guarantee for the shadow path. The
+    /// shadow pass is encoded into the same command encoder as the color
+    /// pass in both submission paths, so it owns a dedicated buffer rather
+    /// than sharing the main/viewport ones (a later color upload could
+    /// otherwise overwrite ranges the pending shadow commands reference).
+    fn ensure_shadow_instance_buffer(&mut self, instances: usize) -> Option<wgpu::Buffer> {
+        const STRIDE: u64 = std::mem::size_of::<InstanceRaw>() as u64;
+        if instances == 0 {
+            return self.shadow_instance_buffer.clone();
+        }
+        let new_capacity = instance_buffer_capacity(
+            self.shadow_instance_capacity,
+            instances,
+            self.device.limits().max_buffer_size,
+        )?;
+        if self.shadow_instance_capacity >= instances {
+            return self.shadow_instance_buffer.clone();
+        }
+        let size = (new_capacity as u64).saturating_mul(STRIDE);
+        if size > self.device.limits().max_buffer_size {
+            return None;
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow instance data"),
+            size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.shadow_instance_buffer = Some(buffer.clone());
+        self.shadow_instance_capacity = new_capacity;
+        self.shadow_instance_reallocations = self.shadow_instance_reallocations.saturating_add(1);
+        self.shadow_instance_peak_bytes = self.shadow_instance_peak_bytes.max(size);
+        Some(buffer)
+    }
+
+    /// Snapshot of instance buffer capacity, active bytes and lifetime growth.
+    pub fn instance_buffer_report(&self) -> InstanceBufferReport {
+        const STRIDE: u64 = std::mem::size_of::<InstanceRaw>() as u64;
+        let stats =
+            |capacity: usize, active: usize, reallocs: u64, peak: u64| InstanceBufferStats {
+                capacity_instances: capacity,
+                active_instances: active,
+                capacity_bytes: (capacity as u64).saturating_mul(STRIDE),
+                active_bytes: (active as u64).saturating_mul(STRIDE),
+                reallocations: reallocs,
+                peak_bytes: peak,
+            };
+        InstanceBufferReport {
+            main: stats(
+                self.main_instance_capacity,
+                self.main_instance_active_instances,
+                self.main_instance_reallocations,
+                self.main_instance_peak_bytes,
+            ),
+            viewport: stats(
+                self.viewport_instance_capacity,
+                self.viewport_instance_active_instances,
+                self.viewport_instance_reallocations,
+                self.viewport_instance_peak_bytes,
+            ),
+            shadow: stats(
+                self.shadow_instance_capacity,
+                self.shadow_instance_active_instances,
+                self.shadow_instance_reallocations,
+                self.shadow_instance_peak_bytes,
+            ),
+            bytes_written_last_frame: self.perf_upload_bytes,
+        }
+    }
+
+    /// Reset per-render-call profiling counters and the explicit shadow-frame
+    /// execution/cache indicators. Cheap regardless of `perf_instrumentation`.
+    fn reset_perf_frame(&mut self) {
+        self.perf_visible_collect_ns = 0;
+        self.perf_shadow_fingerprint_ns = 0;
+        self.perf_shadow_state_compare_ns = 0;
+        self.perf_batch_prep_ns = 0;
+        self.perf_buffer_prep_ns = 0;
+        self.perf_upload_bytes = 0;
+        self.perf_shadow_collect_ns = 0;
+        self.perf_shadow_encode_ns = 0;
+        self.perf_draw_encode_ns = 0;
+        self.shadow_pass_executed_this_frame = false;
+        self.shadow_cache_hit_this_frame = false;
+        self.main_instance_active_instances = 0;
+        self.viewport_instance_active_instances = 0;
+    }
+
+    /// P5.5.2: draw one instance through the existing individual path.
+    /// Returns `(index_count, vertex_count)` on success so callers keep
+    /// their per-path triangle/vertex accounting identical.
+    fn draw_one_individual(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instance: &RenderableInstance,
+        msaa4: bool,
+    ) -> Option<(u32, u32)> {
+        let renderable = instance.renderable;
+        let (Some(mesh), Some(material)) = (
+            self.mesh_assets.get(renderable.mesh),
+            self.material_assets.get(renderable.material),
+        ) else {
+            return None;
+        };
+        let key = (renderable.mesh.id(), instance.entity.to_bits());
+        let Some(model_group) = mesh.model_bind_groups.get(&key) else {
+            return None;
+        };
+        let pipeline = select_main_pipe(
+            &self.material_pipelines,
+            msaa4,
+            self.wireframe_mode,
+            material.double_sided,
+        );
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.camera_bind_group, &[]);
+        pass.set_bind_group(1, model_group, &[]);
+        pass.set_bind_group(2, &self.light_bind_group, &[]);
+        pass.set_bind_group(3, &material.material_bind_group, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        Some((mesh.index_count, mesh.vertex_count))
+    }
+
+    /// P5.5.4: draw one caster through the existing individual shadow path.
+    /// Mesh/material/model-group resolution mirrors the pre-instancing
+    /// `encode_shadow_pass` loop exactly; bounds were already checked by
+    /// the caller. Returns true iff a draw was submitted.
+    fn draw_one_shadow_caster(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instance: &RenderableInstance,
+    ) -> bool {
+        let renderable = instance.renderable;
+        let (Some(mesh), Some(material)) = (
+            self.mesh_assets.get(renderable.mesh),
+            self.material_assets.get(renderable.material),
+        ) else {
+            return false;
+        };
+        let key = (renderable.mesh.id(), instance.entity.to_bits());
+        let Some(model_group) = mesh.model_bind_groups.get(&key) else {
+            return false;
+        };
+        let wanted = select_shadow_pipe(material.alpha_mode, material.double_sided);
+        pass.set_pipeline(match wanted {
+            ShadowPipeKind::PlainBack => &self.shadow_pipeline,
+            ShadowPipeKind::PlainNoCull => &self.shadow_pipeline_no_cull,
+            ShadowPipeKind::AlphaBack => &self.shadow_pipeline_alpha,
+            ShadowPipeKind::AlphaNoCull => &self.shadow_pipeline_alpha_no_cull,
+        });
+        pass.set_bind_group(0, &self.camera_bind_group, &[]);
+        pass.set_bind_group(1, model_group, &[]);
+        pass.set_bind_group(2, &self.light_uniform_bind_group, &[]);
+        pass.set_bind_group(3, &material.material_bind_group, &[]);
+        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        true
+    }
+
     pub fn render_scene_to_viewport(
         &mut self,
         snapshot: &RenderSnapshot,
@@ -15171,6 +17693,7 @@ impl Renderer {
         camera: &crate::viewport::ViewportCamera,
         snapshot_changed: bool,
     ) -> Option<wgpu::TextureView> {
+        self.reset_perf_frame();
         // Keep the offscreen target within the device limits on very large or
         // high-DPI viewport panels.
         let max_dimension = self.device.limits().max_texture_dimension_2d.max(1);
@@ -15309,14 +17832,33 @@ impl Renderer {
 
         // Reuse the shadow map the surface pass already encoded; the matrix and
         // casters are identical unless the UI changed the world after `update`.
+        let t_fingerprint = self.perf_instrumentation.then(Instant::now);
         let material_fingerprint = self.shadow_material_fingerprint(snapshot);
+        if let Some(t) = t_fingerprint {
+            self.perf_shadow_fingerprint_ns = self
+                .perf_shadow_fingerprint_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+        let t_compare = self.perf_instrumentation.then(Instant::now);
         let shadow_state_matches = self.shadow_state.as_ref().is_some_and(|state| {
             state.matches(snapshot, self.shadow_quality, material_fingerprint)
         });
+        if let Some(t) = t_compare {
+            self.perf_shadow_state_compare_ns = self
+                .perf_shadow_state_compare_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
         if !self.shadow_pass_encoded || !shadow_state_matches {
-            self.encode_shadow_pass(&mut encoder, snapshot);
+            let t_encode = self.perf_instrumentation.then(Instant::now);
+            self.encode_shadow_pass(&mut encoder, snapshot, material_fingerprint);
+            if let Some(t) = t_encode {
+                self.perf_shadow_encode_ns = self
+                    .perf_shadow_encode_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
         } else if self.shadow_quality.pass_enabled() && snapshot.directional_light_casts {
             self.gpu_shadow_persistent_reuse = true;
+            self.shadow_cache_hit_this_frame = true;
         }
 
         // Select color attachment based on MSAA setting
@@ -15357,46 +17899,310 @@ impl Renderer {
                 }),
                 occlusion_query_set: None,
             });
-            let mut viewport_draw_calls = 0u32;
+            let msaa4 = self.viewport_msaa_samples != 1;
+            // P5.5.2: first collect visible instances with the exact same
+            // skip/cull semantics as the previous per-instance loop.
+            let mut viewport_triangles: u64 = 0;
+            let mut viewport_culled: u32 = 0;
+            let t_visible = self.perf_instrumentation.then(Instant::now);
+            let mut visible: Vec<RenderableInstance> = Vec::new();
+            // Per-call asset caches: shared meshes/materials repeat per object,
+            // so the asset-manager lookups run once per distinct handle.
+            let mut mesh_cache: Vec<(Handle<MeshAsset>, Arc<MeshAsset>)> = Vec::new();
+            let mut material_cache: Vec<(Handle<MaterialAsset>, bool)> = Vec::new();
             for instance in &snapshot.renderables {
                 let renderable = instance.renderable;
-                let (Some(mesh), Some(material)) = (
-                    self.mesh_assets.get(renderable.mesh),
-                    self.material_assets.get(renderable.material),
-                ) else {
+                let material_exists = match material_cache
+                    .iter()
+                    .find(|(known, _)| *known == renderable.material)
+                {
+                    Some((_, exists)) => *exists,
+                    None if material_cache.len() < 16 => {
+                        let exists = self.material_assets.get(renderable.material).is_some();
+                        material_cache.push((renderable.material, exists));
+                        exists
+                    }
+                    None => self.material_assets.get(renderable.material).is_some(),
+                };
+                if !material_exists {
                     continue;
+                }
+                let mesh = match mesh_cache
+                    .iter()
+                    .find(|(known, _)| *known == renderable.mesh)
+                {
+                    Some((_, mesh)) => mesh.clone(),
+                    None if mesh_cache.len() < 16 => {
+                        let Some(mesh) = self.mesh_assets.get(renderable.mesh) else {
+                            continue;
+                        };
+                        mesh_cache.push((renderable.mesh, mesh.clone()));
+                        mesh
+                    }
+                    None => match self.mesh_assets.get(renderable.mesh) {
+                        Some(mesh) => mesh,
+                        None => continue,
+                    },
                 };
                 let key = (renderable.mesh.id(), instance.entity.to_bits());
-                let Some(model_group) = mesh.model_bind_groups.get(&key) else {
+                if mesh.model_bind_groups.get(&key).is_none() {
                     continue;
-                };
+                }
                 if !Self::bounds_allow_draw(&mesh.bounds) {
                     continue;
                 }
-                // Frustum culling: skip renderables completely outside the frustum.
                 let (sphere_center, sphere_radius) =
                     Self::world_space_sphere(&mesh.bounds, instance.global_transform);
                 if !frustum.intersects_sphere(sphere_center, sphere_radius) {
+                    viewport_culled = viewport_culled.saturating_add(1);
                     continue;
                 }
-                // Select pipeline based on MSAA sample count, wireframe mode
-                // and material sidedness (same as main renderer)
-                let pipeline = select_main_pipe(
-                    &self.material_pipelines,
-                    self.viewport_msaa_samples != 1,
-                    self.wireframe_mode,
-                    material.double_sided,
-                );
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                pass.set_bind_group(1, model_group, &[]);
-                pass.set_bind_group(2, &self.light_bind_group, &[]);
-                pass.set_bind_group(3, &material.material_bind_group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                viewport_draw_calls = viewport_draw_calls.saturating_add(1);
+                visible.push(*instance);
             }
+            drop(mesh_cache);
+            drop(material_cache);
+            if let Some(t) = t_visible {
+                self.perf_visible_collect_ns = self
+                    .perf_visible_collect_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+
+            let mut viewport_draw_calls = 0u32;
+            let mut viewport_visible = 0u32;
+            let mut instanced_batches = 0u32;
+            let mut instanced_objects = 0u64;
+            let mut instanced_draw_calls = 0u32;
+            let mut instanced_chunks = 0u32;
+            let mut fallback_batches = 0u32;
+            let mut fallback_objects = 0u64;
+
+            // Partition visible instances through the shared production helper
+            // (same ordering semantics as the main surface path).
+            let (candidates, individuals) = if self.reference_individual {
+                (Vec::new(), visible)
+            } else {
+                let t_batch = self.perf_instrumentation.then(Instant::now);
+                let partitioned =
+                    partition_visible_instances(&visible, self.wireframe_mode, |handle| {
+                        self.material_assets.get(handle).map(|m| m.alpha_mode)
+                    });
+                if let Some(t) = t_batch {
+                    self.perf_batch_prep_ns = self
+                        .perf_batch_prep_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                }
+                partitioned
+            };
+
+            if !candidates.is_empty() {
+                let t_batch = self.perf_instrumentation.then(Instant::now);
+                let output = build_instance_batches(&candidates, false);
+                if let Some(t) = t_batch {
+                    self.perf_batch_prep_ns = self
+                        .perf_batch_prep_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                }
+                // Builder never puts Blend here; keep any defensive excludes
+                // honest by routing them through the individual path.
+                let mut fallback_instances: Vec<Entity> =
+                    output.excluded_blend.iter().map(|i| i.entity).collect();
+                let total_instances: usize = output.batches.iter().map(|b| b.count()).sum();
+                let t_buffer = self.perf_instrumentation.then(Instant::now);
+                let instance_buffer = if self.fault_injection == InstanceFaultInjection::Capacity {
+                    None
+                } else {
+                    self.ensure_instance_buffer(true, total_instances)
+                };
+                let upload_ok = instance_buffer.is_some() && {
+                    let buffer = instance_buffer.as_ref().unwrap();
+                    // One write_buffer per batch directly from the batch's
+                    // InstanceRaw slice: no intermediate concatenation copy.
+                    let mut byte_offset = 0u64;
+                    for batch in &output.batches {
+                        self.queue.write_buffer(
+                            buffer,
+                            byte_offset,
+                            bytemuck::cast_slice(&batch.instances),
+                        );
+                        byte_offset = byte_offset.saturating_add(
+                            (batch.count() as u64) * std::mem::size_of::<InstanceRaw>() as u64,
+                        );
+                    }
+                    true
+                };
+                if upload_ok {
+                    self.perf_upload_bytes = self.perf_upload_bytes.saturating_add(
+                        (total_instances as u64)
+                            .saturating_mul(std::mem::size_of::<InstanceRaw>() as u64),
+                    );
+                }
+                self.viewport_instance_active_instances =
+                    if upload_ok { total_instances } else { 0 };
+                if let Some(t) = t_buffer {
+                    self.perf_buffer_prep_ns = self
+                        .perf_buffer_prep_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                }
+                if !upload_ok {
+                    tracing::error!(
+                        "P5.5.2: viewport instance buffer capacity unavailable for {total_instances} instances; falling back to individual draws"
+                    );
+                    fallback_batches = fallback_batches.saturating_add(output.batches.len() as u32);
+                    fallback_objects = fallback_objects.saturating_add(total_instances as u64);
+                    fallback_instances.extend(
+                        output
+                            .batches
+                            .iter()
+                            .flat_map(|batch| batch.entities.iter().copied()),
+                    );
+                }
+                let t_draw = self.perf_instrumentation.then(Instant::now);
+                if upload_ok && total_instances > 0 {
+                    let buffer = instance_buffer.unwrap();
+                    let mut base_instance: u32 = 0;
+                    for (batch_index, batch) in output.batches.iter().enumerate() {
+                        let mesh_handle = Handle::<MeshAsset>::from_id(batch.key.mesh_id);
+                        let material_handle =
+                            Handle::<MaterialAsset>::from_id(batch.key.material_id);
+                        let resolve_failed = self.fault_injection
+                            == InstanceFaultInjection::BatchKeyFirst
+                            && batch_index == 0;
+                        let _ = (mesh_handle, material_handle);
+                        let resolved = if resolve_failed {
+                            None
+                        } else {
+                            resolve_batch_assets(
+                                &self.mesh_assets,
+                                &self.material_assets,
+                                batch.key.mesh_id,
+                                batch.key.material_id,
+                                batch.entities.first().copied(),
+                                |entity| {
+                                    candidates
+                                        .iter()
+                                        .find(|c| c.instance.entity == entity)
+                                        .map(|c| c.instance)
+                                },
+                            )
+                        };
+                        let Some((mesh, material)) = resolved else {
+                            tracing::error!(
+                                "P5.5.2: viewport batch key no longer resolves; falling back {} instances to individual draws",
+                                batch.count()
+                            );
+                            fallback_batches = fallback_batches.saturating_add(1);
+                            fallback_objects =
+                                fallback_objects.saturating_add(batch.count() as u64);
+                            fallback_instances.extend(batch.entities.iter().copied());
+                            base_instance = base_instance.saturating_add(batch.count() as u32);
+                            continue;
+                        };
+                        let chunks = if self.fault_injection == InstanceFaultInjection::ChunkPlan {
+                            Err(ChunkOverflowError)
+                        } else {
+                            chunk_plan(batch.count())
+                        };
+                        let chunks = match chunks {
+                            Ok(chunks) => chunks,
+                            Err(error) => {
+                                tracing::error!(
+                                    "P5.5.2: viewport chunk plan failed for batch of {}: {error}; falling back to individual draws",
+                                    batch.count()
+                                );
+                                fallback_batches = fallback_batches.saturating_add(1);
+                                fallback_objects =
+                                    fallback_objects.saturating_add(batch.count() as u64);
+                                fallback_instances.extend(batch.entities.iter().copied());
+                                base_instance = base_instance.saturating_add(batch.count() as u32);
+                                continue;
+                            }
+                        };
+                        let pipeline = select_instanced_pipe(
+                            &self.material_pipelines,
+                            msaa4,
+                            material.double_sided,
+                        );
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                        pass.set_bind_group(1, &self.dummy_model_bind_group, &[]);
+                        pass.set_bind_group(2, &self.light_bind_group, &[]);
+                        pass.set_bind_group(3, &material.material_bind_group, &[]);
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        let batch_byte =
+                            u64::from(base_instance) * std::mem::size_of::<InstanceRaw>() as u64;
+                        pass.set_vertex_buffer(1, buffer.slice(batch_byte..));
+                        pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+                        for (start, count) in &chunks {
+                            // The vertex-buffer slice above already starts at
+                            // `base_instance * stride`; instance indices in this
+                            // draw are relative to that slice. Adding
+                            // base_instance here would double-offset batches
+                            // after the first (wrong data / validation failure).
+                            let (range_start, range_end) =
+                                slice_relative_draw_range(*start, *count);
+                            pass.draw_indexed(0..mesh.index_count, 0, range_start..range_end);
+                            viewport_draw_calls = viewport_draw_calls.saturating_add(1);
+                            instanced_draw_calls = instanced_draw_calls.saturating_add(1);
+                            instanced_chunks = instanced_chunks.saturating_add(1);
+                            viewport_triangles = viewport_triangles.saturating_add(
+                                (u64::from(mesh.index_count) / 3).saturating_mul(u64::from(*count)),
+                            );
+                        }
+                        instanced_batches = instanced_batches.saturating_add(1);
+                        instanced_objects = instanced_objects.saturating_add(batch.count() as u64);
+                        base_instance = base_instance.saturating_add(batch.count() as u32);
+                    }
+                }
+                for entity in fallback_instances {
+                    if let Some(instance) = candidates
+                        .iter()
+                        .find(|c| c.instance.entity == entity)
+                        .map(|c| c.instance)
+                    {
+                        if let Some((index_count, _vertex_count)) =
+                            self.draw_one_individual(&mut pass, &instance, msaa4)
+                        {
+                            viewport_draw_calls = viewport_draw_calls.saturating_add(1);
+                            viewport_triangles =
+                                viewport_triangles.saturating_add(u64::from(index_count) / 3);
+                            viewport_visible = viewport_visible.saturating_add(1);
+                        }
+                    }
+                }
+                if let Some(t) = t_draw {
+                    self.perf_draw_encode_ns = self
+                        .perf_draw_encode_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                }
+            }
+
+            for instance in &individuals {
+                if let Some((index_count, _vertex_count)) =
+                    self.draw_one_individual(&mut pass, instance, msaa4)
+                {
+                    viewport_draw_calls = viewport_draw_calls.saturating_add(1);
+                    viewport_triangles =
+                        viewport_triangles.saturating_add(u64::from(index_count) / 3);
+                    viewport_visible = viewport_visible.saturating_add(1);
+                }
+            }
+            viewport_visible =
+                viewport_visible.saturating_add(instanced_objects.min(u64::from(u32::MAX)) as u32);
+
+            // P5.5.0/P5.5.2 instrumentation: publish counters for this call.
+            // Candidates is the full snapshot size; culled counts frustum
+            // rejections only; visible counts visible instances.
+            self.viewport_draw_calls = viewport_draw_calls;
+            self.viewport_triangles = viewport_triangles;
+            self.viewport_candidates = snapshot.renderables.len() as u32;
+            self.viewport_culled = viewport_culled;
+            self.viewport_visible = viewport_visible;
+            self.viewport_instanced_batches = instanced_batches;
+            self.viewport_instanced_objects = instanced_objects;
+            self.viewport_instanced_draw_calls = instanced_draw_calls;
+            self.viewport_instanced_chunks = instanced_chunks;
+            self.viewport_instanced_fallback_batches = fallback_batches;
+            self.viewport_instanced_fallback_objects = fallback_objects;
         }
         self.queue.submit([encoder.finish()]);
         self.viewport_view.clone()
@@ -15592,11 +18398,15 @@ impl Renderer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         snapshot: &RenderSnapshot,
+        material_fingerprint: u64,
     ) -> u32 {
+        self.shadow_encode_serial = self.shadow_encode_serial.saturating_add(1);
+        self.shadow_pass_executed_this_frame = true;
+        self.shadow_cache_hit_this_frame = false;
+        self.shadow_instance_active_instances = 0;
         // Record the exact inputs this map is built from. Normally the state
         // already matches (update() compared it); this also covers the editor
         // viewport re-encoding after a UI edit in the same frame.
-        let material_fingerprint = self.shadow_material_fingerprint(snapshot);
         if !self
             .shadow_state
             .as_ref()
@@ -15609,11 +18419,154 @@ impl Renderer {
             self.shadow_pass_draw_calls = 0;
             self.shadow_caster_count = 0;
             self.shadow_sampling_enabled = false;
+            self.shadow_instanced_batches = 0;
+            self.shadow_instanced_draw_calls = 0;
+            self.shadow_instanced_instances = 0;
+            self.shadow_fallback_batches = 0;
+            self.shadow_fallback_casters = 0;
+            self.shadow_individual_draws = 0;
             return 0;
         }
 
-        let mut draw_calls = 0;
-        let mut caster_count = 0;
+        // P5.5.4: collect resolved casters with the exact pre-instancing skip
+        // semantics (unresolved mesh/material and failed bounds never enter
+        // any path; a missing per-entity model group keeps the caster on the
+        // individual fallback path, where the same check fails again, so it
+        // contributes exactly as before: not drawn, not counted).
+        let t_collect = self.perf_instrumentation.then(Instant::now);
+        let mut candidates: Vec<ShadowCandidate> = Vec::new();
+        let mut collected_all: Vec<RenderableInstance> = Vec::new();
+        let mut fallback_entities: Vec<Entity> = Vec::new();
+        let mut shadow_mesh_cache: Vec<(Handle<MeshAsset>, Arc<MeshAsset>)> = Vec::new();
+        let mut shadow_material_cache: Vec<(Handle<MaterialAsset>, ShadowPipeKind)> = Vec::new();
+        for inst in shadow_casters(&snapshot.renderables) {
+            let renderable = inst.renderable;
+            let kind = match shadow_material_cache
+                .iter()
+                .find(|(known, _)| *known == renderable.material)
+            {
+                Some((_, kind)) => *kind,
+                None => {
+                    let Some(material) = self.material_assets.get(renderable.material) else {
+                        continue;
+                    };
+                    let kind = select_shadow_pipe(material.alpha_mode, material.double_sided);
+                    if shadow_material_cache.len() < 16 {
+                        shadow_material_cache.push((renderable.material, kind));
+                    }
+                    kind
+                }
+            };
+            let mesh = match shadow_mesh_cache
+                .iter()
+                .find(|(known, _)| *known == renderable.mesh)
+            {
+                Some((_, mesh)) => mesh.clone(),
+                None if shadow_mesh_cache.len() < 16 => {
+                    let Some(mesh) = self.mesh_assets.get(renderable.mesh) else {
+                        continue;
+                    };
+                    shadow_mesh_cache.push((renderable.mesh, mesh.clone()));
+                    mesh
+                }
+                None => match self.mesh_assets.get(renderable.mesh) {
+                    Some(mesh) => mesh,
+                    None => continue,
+                },
+            };
+            if !Self::bounds_allow_draw(&mesh.bounds) {
+                continue;
+            }
+            collected_all.push(*inst);
+            let key = (renderable.mesh.id(), inst.entity.to_bits());
+            if mesh.model_bind_groups.get(&key).is_none() {
+                fallback_entities.push(inst.entity);
+                continue;
+            }
+            candidates.push(ShadowCandidate {
+                instance: *inst,
+                kind,
+            });
+        }
+        drop(shadow_mesh_cache);
+        drop(shadow_material_cache);
+        if let Some(t) = t_collect {
+            self.perf_shadow_collect_ns = self
+                .perf_shadow_collect_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+        // P5.5.5 benchmark-only reference mode draws every resolved caster
+        // individually through the same draw helper (no instanced batches).
+        let reference = self.reference_individual;
+        let output = if reference {
+            fallback_entities = collected_all.iter().map(|i| i.entity).collect();
+            ShadowBatchBuildOutput::default()
+        } else {
+            let t_batch = self.perf_instrumentation.then(Instant::now);
+            let output = build_shadow_batches(&candidates);
+            if let Some(t) = t_batch {
+                self.perf_batch_prep_ns = self
+                    .perf_batch_prep_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            output
+        };
+        let total_instances: usize = output.batches.iter().map(|b| b.count()).sum();
+        let mut fallback_batches: u32 = 0;
+        let mut fallback_casters: u64 = 0;
+        let t_buffer = self.perf_instrumentation.then(Instant::now);
+        let instance_buffer = if self.fault_injection == InstanceFaultInjection::Capacity {
+            None
+        } else {
+            self.ensure_shadow_instance_buffer(total_instances)
+        };
+        let mut upload_ok = total_instances == 0;
+        if total_instances > 0 {
+            match &instance_buffer {
+                Some(buffer) => {
+                    // Direct per-batch write from the batch slice; no staging copy.
+                    let mut byte_offset = 0u64;
+                    for batch in &output.batches {
+                        self.queue.write_buffer(
+                            buffer,
+                            byte_offset,
+                            bytemuck::cast_slice(&batch.instances),
+                        );
+                        byte_offset = byte_offset.saturating_add(
+                            (batch.count() as u64) * std::mem::size_of::<InstanceRaw>() as u64,
+                        );
+                    }
+                    self.perf_upload_bytes = self.perf_upload_bytes.saturating_add(
+                        (total_instances as u64)
+                            .saturating_mul(std::mem::size_of::<InstanceRaw>() as u64),
+                    );
+                    upload_ok = true;
+                }
+                None => {
+                    tracing::error!(
+                        "P5.5.4 shadow instance buffer unavailable for {total_instances} casters; falling back to individual shadow draws"
+                    );
+                    fallback_batches = fallback_batches.saturating_add(output.batches.len() as u32);
+                    fallback_casters = fallback_casters.saturating_add(total_instances as u64);
+                    for batch in &output.batches {
+                        fallback_entities.extend(batch.entities.iter().copied());
+                    }
+                }
+            }
+        }
+        if let Some(t) = t_buffer {
+            self.perf_buffer_prep_ns = self
+                .perf_buffer_prep_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+        self.shadow_instance_active_instances = if upload_ok { total_instances } else { 0 };
+
+        let mut draw_calls = 0u32;
+        let mut caster_count = 0u32;
+        let mut instanced_batches = 0u32;
+        let mut instanced_draw_calls = 0u32;
+        let mut instanced_instances: u64 = 0;
+        let mut individual_draws = 0u32;
         {
             let ts_query = self.gpu_timestamp_pair(GPU_TS_SHADOW);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -15642,50 +18595,114 @@ impl Renderer {
             // no back-face culling or their silhouettes vanish when
             // seen from behind in light space. Blend deliberately
             // uses the plain pipelines (solid caster; documented
-            // RE-004 limitation).
-            let mut current_pipe: Option<ShadowPipeKind> = None;
-
-            for inst in shadow_casters(&snapshot.renderables) {
-                let renderable = inst.renderable;
-                let (Some(mesh), Some(material)) = (
-                    self.mesh_assets.get(renderable.mesh),
-                    self.material_assets.get(renderable.material),
-                ) else {
-                    continue;
-                };
-                if !Self::bounds_allow_draw(&mesh.bounds) {
-                    continue;
-                }
-                let key = (renderable.mesh.id(), inst.entity.to_bits());
-                let Some(model_group) = mesh.model_bind_groups.get(&key) else {
-                    continue;
-                };
-
-                let wanted = select_shadow_pipe(material.alpha_mode, material.double_sided);
-                if current_pipe != Some(wanted) {
-                    pass.set_pipeline(match wanted {
-                        ShadowPipeKind::PlainBack => &self.shadow_pipeline,
-                        ShadowPipeKind::PlainNoCull => &self.shadow_pipeline_no_cull,
-                        ShadowPipeKind::AlphaBack => &self.shadow_pipeline_alpha,
-                        ShadowPipeKind::AlphaNoCull => &self.shadow_pipeline_alpha_no_cull,
+            // RE-004 limitation). P5.5.4: compatible casters (Plain and
+            // Alpha, Back and NoCull all have instanced pipelines) are
+            // drawn in deterministic shadow batches; anything that cannot
+            // be prepared falls back to the individual path below.
+            if upload_ok && total_instances > 0 {
+                let buffer = instance_buffer.as_ref().expect("upload_ok implies buffer");
+                let mut base_instance: u32 = 0;
+                for (batch_index, batch) in output.batches.iter().enumerate() {
+                    let count = batch.count();
+                    let mesh_handle = Handle::<MeshAsset>::from_id(batch.key.mesh_id);
+                    let material_handle = Handle::<MaterialAsset>::from_id(batch.key.material_id);
+                    let resolve_failed = self.fault_injection
+                        == InstanceFaultInjection::BatchKeyFirst
+                        && batch_index == 0;
+                    let _ = (mesh_handle, material_handle);
+                    let resolved = if resolve_failed {
+                        None
+                    } else {
+                        resolve_batch_assets(
+                            &self.mesh_assets,
+                            &self.material_assets,
+                            batch.key.mesh_id,
+                            batch.key.material_id,
+                            batch.entities.first().copied(),
+                            |entity| collected_all.iter().find(|i| i.entity == entity).copied(),
+                        )
+                    };
+                    let Some((mesh, material)) = resolved else {
+                        tracing::error!(
+                            "P5.5.4 shadow batch resolve failed for mesh {} material {}; falling back to individual shadow draws",
+                            batch.key.mesh_id,
+                            batch.key.material_id
+                        );
+                        fallback_batches = fallback_batches.saturating_add(1);
+                        fallback_casters = fallback_casters.saturating_add(count as u64);
+                        fallback_entities.extend(batch.entities.iter().copied());
+                        base_instance = base_instance.saturating_add(count as u32);
+                        continue;
+                    };
+                    let chunks = if self.fault_injection == InstanceFaultInjection::ChunkPlan {
+                        Err(ChunkOverflowError)
+                    } else {
+                        chunk_plan(count)
+                    };
+                    let Ok(chunks) = chunks else {
+                        tracing::error!(
+                            "P5.5.4 shadow chunk plan failed for batch of {count} casters; falling back to individual shadow draws"
+                        );
+                        fallback_batches = fallback_batches.saturating_add(1);
+                        fallback_casters = fallback_casters.saturating_add(count as u64);
+                        fallback_entities.extend(batch.entities.iter().copied());
+                        base_instance = base_instance.saturating_add(count as u32);
+                        continue;
+                    };
+                    pass.set_pipeline(match batch.key.kind {
+                        ShadowPipeKind::PlainBack => &self.shadow_pipeline_instanced,
+                        ShadowPipeKind::PlainNoCull => &self.shadow_pipeline_instanced_no_cull,
+                        ShadowPipeKind::AlphaBack => &self.shadow_pipeline_instanced_alpha,
+                        ShadowPipeKind::AlphaNoCull => {
+                            &self.shadow_pipeline_instanced_alpha_no_cull
+                        }
                     });
-                    current_pipe = Some(wanted);
+                    pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                    pass.set_bind_group(1, &self.dummy_model_bind_group, &[]);
+                    pass.set_bind_group(2, &self.light_uniform_bind_group, &[]);
+                    pass.set_bind_group(3, &material.material_bind_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    let batch_byte =
+                        u64::from(base_instance) * std::mem::size_of::<InstanceRaw>() as u64;
+                    pass.set_vertex_buffer(1, buffer.slice(batch_byte..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+                    for (start, chunk_count) in &chunks {
+                        // P5.5.3 regression guard: the slice starts at this
+                        // batch's byte offset, so chunk ranges are already
+                        // slice-relative; never add base_instance again.
+                        let (range_start, range_end) =
+                            slice_relative_draw_range(*start, *chunk_count);
+                        pass.draw_indexed(0..mesh.index_count, 0, range_start..range_end);
+                        draw_calls = draw_calls.saturating_add(1);
+                        instanced_draw_calls = instanced_draw_calls.saturating_add(1);
+                    }
+                    instanced_batches = instanced_batches.saturating_add(1);
+                    instanced_instances = instanced_instances.saturating_add(count as u64);
+                    base_instance = base_instance.saturating_add(count as u32);
                 }
-
-                caster_count += 1;
-                pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                pass.set_bind_group(1, model_group, &[]);
-                pass.set_bind_group(2, &self.light_uniform_bind_group, &[]);
-                pass.set_bind_group(3, &material.material_bind_group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                draw_calls += 1;
+            }
+            caster_count =
+                caster_count.saturating_add(instanced_instances.min(u64::from(u32::MAX)) as u32);
+            for entity in &fallback_entities {
+                let Some(inst) = collected_all.iter().find(|i| i.entity == *entity) else {
+                    continue;
+                };
+                if self.draw_one_shadow_caster(&mut pass, inst) {
+                    draw_calls = draw_calls.saturating_add(1);
+                    caster_count = caster_count.saturating_add(1);
+                    individual_draws = individual_draws.saturating_add(1);
+                }
             }
         }
+        self.shadow_individual_draws = individual_draws;
         self.shadow_pass_draw_calls = draw_calls;
         self.shadow_caster_count = caster_count;
         self.shadow_sampling_enabled = draw_calls > 0;
+        self.shadow_instanced_batches = instanced_batches;
+        self.shadow_instanced_draw_calls = instanced_draw_calls;
+        self.shadow_instanced_instances = instanced_instances;
+        self.shadow_fallback_batches = fallback_batches;
+        self.shadow_fallback_casters = fallback_casters;
         draw_calls
     }
 
@@ -15693,6 +18710,7 @@ impl Renderer {
         &mut self,
         snapshot: &RenderSnapshot,
     ) -> Result<(wgpu::SurfaceTexture, wgpu::TextureView), wgpu::SurfaceError> {
+        self.reset_perf_frame();
         let frame = self.surface.get_current_texture()?;
         let view = frame
             .texture
@@ -15707,14 +18725,33 @@ impl Renderer {
 
         // Encode the shadow pass only when the persistent map is stale. Static
         // scenes reuse the previous frame's depth map.
+        let t_fingerprint = self.perf_instrumentation.then(Instant::now);
         let material_fingerprint = self.shadow_material_fingerprint(snapshot);
+        if let Some(t) = t_fingerprint {
+            self.perf_shadow_fingerprint_ns = self
+                .perf_shadow_fingerprint_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+        let t_compare = self.perf_instrumentation.then(Instant::now);
         let shadow_state_matches = self.shadow_state.as_ref().is_some_and(|state| {
             state.matches(snapshot, self.shadow_quality, material_fingerprint)
         });
+        if let Some(t) = t_compare {
+            self.perf_shadow_state_compare_ns = self
+                .perf_shadow_state_compare_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
         if !self.shadow_pass_encoded || !shadow_state_matches {
-            self.encode_shadow_pass(&mut encoder, snapshot);
+            let t_encode = self.perf_instrumentation.then(Instant::now);
+            self.encode_shadow_pass(&mut encoder, snapshot, material_fingerprint);
+            if let Some(t) = t_encode {
+                self.perf_shadow_encode_ns = self
+                    .perf_shadow_encode_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
         } else if self.shadow_quality.pass_enabled() && snapshot.directional_light_casts {
             self.gpu_shadow_persistent_reuse = true;
+            self.shadow_cache_hit_this_frame = true;
         }
 
         // Claim the surface-main timestamp pair before any long-lived
@@ -15780,23 +18817,56 @@ impl Renderer {
         let mut frame_culled = 0u32;
         let mut frame_visible = 0u32;
 
+        // P5.5.2: collect visible instances first with the exact main-path
+        // candidate semantics (candidates increment only after the
+        // material/mesh/model-group/bounds checks), then partition.
+        let msaa4 = self.msaa_samples != 1;
+        let t_visible = self.perf_instrumentation.then(Instant::now);
+        let mut visible: Vec<RenderableInstance> = Vec::new();
+        let mut mesh_cache: Vec<(Handle<MeshAsset>, Arc<MeshAsset>)> = Vec::new();
+        let mut material_cache: Vec<(Handle<MaterialAsset>, bool)> = Vec::new();
         for instance in renderables {
             let entity = instance.entity;
             let renderable = instance.renderable;
-            let Some(material) = self.material_assets.get(renderable.material) else {
-                continue;
+            let material_exists = match material_cache
+                .iter()
+                .find(|(known, _)| *known == renderable.material)
+            {
+                Some((_, exists)) => *exists,
+                None if material_cache.len() < 16 => {
+                    let exists = self.material_assets.get(renderable.material).is_some();
+                    material_cache.push((renderable.material, exists));
+                    exists
+                }
+                None => self.material_assets.get(renderable.material).is_some(),
             };
-            let Some(mesh) = self.mesh_assets.get(renderable.mesh) else {
+            if !material_exists {
                 continue;
+            }
+            let mesh = match mesh_cache
+                .iter()
+                .find(|(known, _)| *known == renderable.mesh)
+            {
+                Some((_, mesh)) => mesh.clone(),
+                None if mesh_cache.len() < 16 => {
+                    let Some(mesh) = self.mesh_assets.get(renderable.mesh) else {
+                        continue;
+                    };
+                    mesh_cache.push((renderable.mesh, mesh.clone()));
+                    mesh
+                }
+                None => match self.mesh_assets.get(renderable.mesh) {
+                    Some(mesh) => mesh,
+                    None => continue,
+                },
             };
             let key = (renderable.mesh.id(), entity.to_bits());
-            let Some(bind_group) = mesh.model_bind_groups.get(&key) else {
+            if mesh.model_bind_groups.get(&key).is_none() {
                 continue;
-            };
+            }
             if !Self::bounds_allow_draw(&mesh.bounds) {
                 continue;
             }
-            // Frustum culling: skip renderables completely outside the camera frustum.
             frame_candidates = frame_candidates.saturating_add(1);
             let (sphere_center, sphere_radius) =
                 Self::world_space_sphere(&mesh.bounds, instance.global_transform);
@@ -15805,23 +18875,240 @@ impl Renderer {
                 continue;
             }
             frame_visible = frame_visible.saturating_add(1);
-            pass.set_pipeline(select_main_pipe(
-                &self.material_pipelines,
-                self.msaa_samples != 1,
-                self.wireframe_mode,
-                material.double_sided,
-            ));
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_bind_group(1, bind_group, &[]);
-            pass.set_bind_group(2, &self.light_bind_group, &[]);
-            pass.set_bind_group(3, &material.material_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-            draw_calls = draw_calls.saturating_add(1);
-            triangles = triangles.saturating_add((mesh.index_count / 3) as u32 as u64);
-            vertices = vertices.saturating_add(mesh.vertex_count as u64);
+            visible.push(*instance);
         }
+        drop(mesh_cache);
+        drop(material_cache);
+        if let Some(t) = t_visible {
+            self.perf_visible_collect_ns = self
+                .perf_visible_collect_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        }
+
+        let mut instanced_batches = 0u32;
+        let mut instanced_objects = 0u64;
+        let mut instanced_draw_calls = 0u32;
+        let mut instanced_chunks = 0u32;
+        let mut fallback_batches = 0u32;
+        let mut fallback_objects = 0u64;
+
+        let (candidates, individuals) = if self.reference_individual {
+            (Vec::new(), visible)
+        } else {
+            let t_batch = self.perf_instrumentation.then(Instant::now);
+            let partitioned =
+                partition_visible_instances(&visible, self.wireframe_mode, |handle| {
+                    self.material_assets.get(handle).map(|m| m.alpha_mode)
+                });
+            if let Some(t) = t_batch {
+                self.perf_batch_prep_ns = self
+                    .perf_batch_prep_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            partitioned
+        };
+
+        if !candidates.is_empty() {
+            let t_batch = self.perf_instrumentation.then(Instant::now);
+            let output = build_instance_batches(&candidates, false);
+            if let Some(t) = t_batch {
+                self.perf_batch_prep_ns = self
+                    .perf_batch_prep_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            let mut fallback_instances: Vec<Entity> =
+                output.excluded_blend.iter().map(|i| i.entity).collect();
+            let total_instances: usize = output.batches.iter().map(|b| b.count()).sum();
+            let t_buffer = self.perf_instrumentation.then(Instant::now);
+            let instance_buffer = if self.fault_injection == InstanceFaultInjection::Capacity {
+                None
+            } else {
+                self.ensure_instance_buffer(false, total_instances)
+            };
+            let upload_ok = instance_buffer.is_some() && {
+                let buffer = instance_buffer.as_ref().unwrap();
+                // One write_buffer per batch directly from the batch's
+                // InstanceRaw slice: no intermediate concatenation copy.
+                let mut byte_offset = 0u64;
+                for batch in &output.batches {
+                    self.queue.write_buffer(
+                        buffer,
+                        byte_offset,
+                        bytemuck::cast_slice(&batch.instances),
+                    );
+                    byte_offset = byte_offset.saturating_add(
+                        (batch.count() as u64) * std::mem::size_of::<InstanceRaw>() as u64,
+                    );
+                }
+                true
+            };
+            if upload_ok {
+                self.perf_upload_bytes = self.perf_upload_bytes.saturating_add(
+                    (total_instances as u64)
+                        .saturating_mul(std::mem::size_of::<InstanceRaw>() as u64),
+                );
+            }
+            self.main_instance_active_instances = if upload_ok { total_instances } else { 0 };
+            if let Some(t) = t_buffer {
+                self.perf_buffer_prep_ns = self
+                    .perf_buffer_prep_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            if !upload_ok {
+                tracing::error!(
+                    "P5.5.2: main instance buffer capacity unavailable for {total_instances} instances; falling back to individual draws"
+                );
+                fallback_batches = fallback_batches.saturating_add(output.batches.len() as u32);
+                fallback_objects = fallback_objects.saturating_add(total_instances as u64);
+                fallback_instances.extend(
+                    output
+                        .batches
+                        .iter()
+                        .flat_map(|batch| batch.entities.iter().copied()),
+                );
+            }
+            let t_draw = self.perf_instrumentation.then(Instant::now);
+            if upload_ok && total_instances > 0 {
+                let buffer = instance_buffer.unwrap();
+                let mut base_instance: u32 = 0;
+                for (batch_index, batch) in output.batches.iter().enumerate() {
+                    let mesh_handle = Handle::<MeshAsset>::from_id(batch.key.mesh_id);
+                    let material_handle = Handle::<MaterialAsset>::from_id(batch.key.material_id);
+                    let resolve_failed = self.fault_injection
+                        == InstanceFaultInjection::BatchKeyFirst
+                        && batch_index == 0;
+                    let _ = (mesh_handle, material_handle);
+                    let resolved = if resolve_failed {
+                        None
+                    } else {
+                        resolve_batch_assets(
+                            &self.mesh_assets,
+                            &self.material_assets,
+                            batch.key.mesh_id,
+                            batch.key.material_id,
+                            batch.entities.first().copied(),
+                            |entity| {
+                                candidates
+                                    .iter()
+                                    .find(|c| c.instance.entity == entity)
+                                    .map(|c| c.instance)
+                            },
+                        )
+                    };
+                    let Some((mesh, material)) = resolved else {
+                        tracing::error!(
+                            "P5.5.2: main batch key no longer resolves; falling back {} instances to individual draws",
+                            batch.count()
+                        );
+                        fallback_batches = fallback_batches.saturating_add(1);
+                        fallback_objects = fallback_objects.saturating_add(batch.count() as u64);
+                        fallback_instances.extend(batch.entities.iter().copied());
+                        base_instance = base_instance.saturating_add(batch.count() as u32);
+                        continue;
+                    };
+                    let chunks = if self.fault_injection == InstanceFaultInjection::ChunkPlan {
+                        Err(ChunkOverflowError)
+                    } else {
+                        chunk_plan(batch.count())
+                    };
+                    let chunks = match chunks {
+                        Ok(chunks) => chunks,
+                        Err(error) => {
+                            tracing::error!(
+                                "P5.5.2: main chunk plan failed for batch of {}: {error}; falling back to individual draws",
+                                batch.count()
+                            );
+                            fallback_batches = fallback_batches.saturating_add(1);
+                            fallback_objects =
+                                fallback_objects.saturating_add(batch.count() as u64);
+                            fallback_instances.extend(batch.entities.iter().copied());
+                            base_instance = base_instance.saturating_add(batch.count() as u32);
+                            continue;
+                        }
+                    };
+                    let pipeline = select_instanced_pipe(
+                        &self.material_pipelines,
+                        msaa4,
+                        material.double_sided,
+                    );
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                    pass.set_bind_group(1, &self.dummy_model_bind_group, &[]);
+                    pass.set_bind_group(2, &self.light_bind_group, &[]);
+                    pass.set_bind_group(3, &material.material_bind_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    let batch_byte =
+                        u64::from(base_instance) * std::mem::size_of::<InstanceRaw>() as u64;
+                    pass.set_vertex_buffer(1, buffer.slice(batch_byte..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+                    for (start, count) in &chunks {
+                        // Slice already starts at batch_byte; draw ranges are
+                        // slice-relative to avoid double-offsetting batches.
+                        let (range_start, range_end) = slice_relative_draw_range(*start, *count);
+                        pass.draw_indexed(0..mesh.index_count, 0, range_start..range_end);
+                        draw_calls = draw_calls.saturating_add(1);
+                        instanced_draw_calls = instanced_draw_calls.saturating_add(1);
+                        instanced_chunks = instanced_chunks.saturating_add(1);
+                        triangles = triangles.saturating_add(
+                            ((mesh.index_count / 3) as u32 as u64)
+                                .saturating_mul(u64::from(*count)),
+                        );
+                        vertices = vertices.saturating_add(
+                            (mesh.vertex_count as u64).saturating_mul(u64::from(*count)),
+                        );
+                    }
+                    instanced_batches = instanced_batches.saturating_add(1);
+                    instanced_objects = instanced_objects.saturating_add(batch.count() as u64);
+                    base_instance = base_instance.saturating_add(batch.count() as u32);
+                }
+            }
+            for entity in fallback_instances {
+                if let Some(instance) = candidates
+                    .iter()
+                    .find(|c| c.instance.entity == entity)
+                    .map(|c| c.instance)
+                {
+                    if let Some((index_count, vertex_count)) =
+                        self.draw_one_individual(&mut pass, &instance, msaa4)
+                    {
+                        draw_calls = draw_calls.saturating_add(1);
+                        triangles = triangles.saturating_add((index_count / 3) as u32 as u64);
+                        vertices = vertices.saturating_add(vertex_count as u64);
+                    }
+                }
+            }
+            if let Some(t) = t_draw {
+                self.perf_draw_encode_ns = self
+                    .perf_draw_encode_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+        }
+
+        for instance in &individuals {
+            if let Some((index_count, vertex_count)) =
+                self.draw_one_individual(&mut pass, instance, msaa4)
+            {
+                draw_calls = draw_calls.saturating_add(1);
+                triangles = triangles.saturating_add((index_count / 3) as u32 as u64);
+                vertices = vertices.saturating_add(vertex_count as u64);
+            }
+        }
+        self.frame_instanced_batches = self
+            .frame_instanced_batches
+            .saturating_add(instanced_batches);
+        self.frame_instanced_objects = self
+            .frame_instanced_objects
+            .saturating_add(instanced_objects);
+        self.frame_instanced_draw_calls = self
+            .frame_instanced_draw_calls
+            .saturating_add(instanced_draw_calls);
+        self.frame_instanced_chunks = self.frame_instanced_chunks.saturating_add(instanced_chunks);
+        self.frame_instanced_fallback_batches = self
+            .frame_instanced_fallback_batches
+            .saturating_add(fallback_batches);
+        self.frame_instanced_fallback_objects = self
+            .frame_instanced_fallback_objects
+            .saturating_add(fallback_objects);
 
         self.frame_candidates = self.frame_candidates.saturating_add(frame_candidates);
         self.frame_culled = self.frame_culled.saturating_add(frame_culled);
