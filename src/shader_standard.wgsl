@@ -61,6 +61,7 @@ struct InstanceInput {
     @location(10) normal_1: vec4<f32>,
     @location(11) normal_2: vec4<f32>,
     @location(12) normal_3: vec4<f32>,
+    @location(13) object_flags: vec4<u32>,
 };
 
 struct VertexOutput {
@@ -71,6 +72,7 @@ struct VertexOutput {
     @location(3) uv: vec2<f32>,
     @location(4) world_pos: vec3<f32>,
     @location(5) tangent: vec4<f32>,
+    @location(6) @interpolate(flat) object_flags: vec4<u32>,
 };
 
 @vertex
@@ -85,6 +87,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.world_pos = world_pos4.xyz;
     let world_tangent = normalize((model_data.normal_matrix * vec4<f32>(input.tangent.xyz, 0.0)).xyz);
     output.tangent = vec4<f32>(world_tangent, input.tangent.w);
+    output.object_flags = model_data.object_flags;
     return output;
 }
 
@@ -110,10 +113,25 @@ fn vs_shadow_uv(input: VertexInput) -> ShadowVertexOutput {
 
 /// Alpha-mask discard for the shadow pass, mirroring `fs_main`:
 /// alpha is base-color factor alpha times the base-color texture
-/// alpha when present (explicit level 0 — single-mip shadow source
+/// alpha when present (explicit level 0 вЂ” single-mip shadow source
 /// textures, and explicit-level sampling stays FXC-safe). Only
 /// Mask materials (flags.y == 1) discard below the cutoff; Opaque
 /// and Blend casters use the plain depth pipelines instead.
+@vertex
+fn vs_shadow_instanced(input: VertexInput, inst: InstanceInput) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    return light.view_proj * model * vec4<f32>(input.position, 1.0);
+}
+
+@vertex
+fn vs_shadow_uv_instanced(input: VertexInput, inst: InstanceInput) -> ShadowVertexOutput {
+    var output: ShadowVertexOutput;
+    let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
+    output.position = light.view_proj * model * vec4<f32>(input.position, 1.0);
+    output.uv = input.uv;
+    return output;
+}
+
 @fragment
 fn fs_shadow(input: ShadowVertexOutput) {
     if (material.flags.y == 1u) {
@@ -141,6 +159,7 @@ fn vs_instanced(input: VertexInput, inst: InstanceInput) -> VertexOutput {
     output.world_pos = world_pos4.xyz;
     let world_tangent = normalize((normal_matrix * vec4<f32>(input.tangent.xyz, 0.0)).xyz);
     output.tangent = vec4<f32>(world_tangent, input.tangent.w);
+    output.object_flags = inst.object_flags;
     return output;
 }
 
@@ -242,7 +261,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) is_front: bool) -> @locat
     // light.params.w is a shadow-valid flag; object_flags.x gates per-object
     // shadow reception. When either is disabled keep full direct visibility and
     // never sample the depth comparison texture.
-    let receive_shadows = (model_data.object_flags.x == 1u);
+    let receive_shadows = (input.object_flags.x == 1u);
     let dims = vec2<f32>(textureDimensions(shadow_map));
     if (light.params.w > 0.5 && receive_shadows && all(s_uv >= vec2<f32>(0.0)) && all(s_uv <= vec2<f32>(1.0)) && projected.z >= 0.0 && projected.z <= 1.0) {
         // Quality-dependent PCF driven by the light uniform:

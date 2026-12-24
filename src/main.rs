@@ -39,5 +39,17 @@ mod viewport;
 pub use crate::assets::AssetData;
 
 fn main() -> Result<(), winit::error::EventLoopError> {
+    // P5.5.0/P5.5.3: real-GPU benchmark/validation modes on the main thread
+    // (winit requires it). P55_BASELINE=surface selects the production main
+    // surface path; P55_BASELINE=fallback runs injected fallback checks;
+    // any other value keeps the original offscreen viewport baseline.
+    if let Some(mode) = std::env::var_os("P55_BASELINE") {
+        let code = match mode.to_str() {
+            Some("surface") => benchmark::run_p55_surface_validation_cli(),
+            Some("fallback") => benchmark::run_p55_fallback_validation_cli(),
+            _ => benchmark::run_p55_baseline_cli(),
+        };
+        std::process::exit(code);
+    }
     app::run()
 }
