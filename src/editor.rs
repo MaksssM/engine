@@ -8510,6 +8510,10 @@ impl Editor {
                         &self.project_paths,
                     );
                     let mut chosen_material: Option<String> = None;
+                    let mut shadow_flag_change: Option<(
+                        crate::commands::MeshRendererShadowFlag,
+                        bool,
+                    )> = None;
                     ui.collapsing("Mesh & Material", |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Mesh:");
@@ -8566,26 +8570,18 @@ impl Editor {
                             if info.blend_warning {
                                 ui.label(
                                     RichText::new(
-                                        "Blend: no transparent sorting; casts solid shadow",
+                                        "Blend: sorted back-to-front by bounds center; casts solid shadow",
                                     )
                                     .color(Color32::from_rgb(255, 200, 70)),
                                 );
                             }
                         }
                         if let Some(renderer_comp) = &mesh_renderer {
-                            ui.label(format!(
-                                "Cast shadows: {} \u{00b7} Receive shadows: {}",
-                                if renderer_comp.cast_shadows {
-                                    "yes"
-                                } else {
-                                    "no"
-                                },
-                                if renderer_comp.receive_shadows {
-                                    "yes"
-                                } else {
-                                    "no"
-                                }
-                            ));
+                            if let (Some((flag, value)), _, _) =
+                                shadow_flag_controls_ui(ui, Some(renderer_comp))
+                            {
+                                shadow_flag_change = Some((flag, value));
+                            }
                             egui::ComboBox::from_id_salt("inspector_material")
                                 .selected_text(if material_ref.is_empty() {
                                     "(mesh material)".to_string()
@@ -8644,6 +8640,13 @@ impl Editor {
                                 "Set Material Failed",
                                 "Entity has no MeshRenderer or the material is already assigned",
                             ),
+                        }
+                    }
+                    if let Some((flag, value)) = shadow_flag_change {
+                        if let Some(cmd) = crate::commands::SetMeshRendererShadowFlagCommand::new(
+                            world, entity, flag, value,
+                        ) {
+                            self.push_command(Box::new(cmd), world);
                         }
                     }
                 }
@@ -10684,6 +10687,44 @@ fn content_icon(path: &Path) -> &'static str {
     }
 }
 
+/// Inspector checkbox pair for the selected entity's shadow flags. The
+/// checkbox values come directly from the current `MeshRenderer`, so no UI
+/// copy of the state exists. Returns the single pending change (the flag and
+/// its new value) plus both checkbox rects for layout reuse; `None` renderer
+/// (for example an entity without `Renderable`/`MeshRenderer`) renders
+/// nothing and returns no change.
+fn shadow_flag_controls_ui(
+    ui: &mut egui::Ui,
+    mesh_renderer: Option<&crate::core::components::MeshRenderer>,
+) -> (
+    Option<(crate::commands::MeshRendererShadowFlag, bool)>,
+    egui::Rect,
+    egui::Rect,
+) {
+    use crate::commands::MeshRendererShadowFlag;
+    let Some(renderer) = mesh_renderer else {
+        return (None, egui::Rect::NOTHING, egui::Rect::NOTHING);
+    };
+    let mut cast = renderer.cast_shadows;
+    let mut receive = renderer.receive_shadows;
+    let mut change = None;
+    let mut cast_rect = egui::Rect::NOTHING;
+    let mut receive_rect = egui::Rect::NOTHING;
+    ui.horizontal(|ui| {
+        let cast_response = ui.checkbox(&mut cast, "Cast shadows");
+        cast_rect = cast_response.rect;
+        if cast_response.changed() {
+            change = Some((MeshRendererShadowFlag::CastShadows, cast));
+        }
+        let receive_response = ui.checkbox(&mut receive, "Receive shadows");
+        receive_rect = receive_response.rect;
+        if receive_response.changed() {
+            change = Some((MeshRendererShadowFlag::ReceiveShadows, receive));
+        }
+    });
+    (change, cast_rect, receive_rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10698,6 +10739,225 @@ mod tests {
         assert_eq!(overridden.tab_body.inner_margin, Margin::ZERO);
         // The global style must not be mutated.
         assert_ne!(global.tab_body.inner_margin, Margin::ZERO);
+    }
+
+    struct ShadowControlsTestFrame {
+        change: Option<(crate::commands::MeshRendererShadowFlag, bool)>,
+        cast_rect: egui::Rect,
+        receive_rect: egui::Rect,
+    }
+
+    /// Drives the production shadow-flag controls inside a headless egui frame.
+    fn run_shadow_controls_frame(
+        ctx: &egui::Context,
+        renderer: Option<&crate::core::components::MeshRenderer>,
+        click: Option<egui::Pos2>,
+    ) -> ShadowControlsTestFrame {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 240.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(pos) = click {
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            });
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        let mut frame = ShadowControlsTestFrame {
+            change: None,
+            cast_rect: egui::Rect::NOTHING,
+            receive_rect: egui::Rect::NOTHING,
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (change, cast_rect, receive_rect) = shadow_flag_controls_ui(ui, renderer);
+                frame.change = change;
+                frame.cast_rect = cast_rect;
+                frame.receive_rect = receive_rect;
+            });
+        });
+        frame
+    }
+
+    #[test]
+    fn shadow_checkboxes_show_ecs_value_and_emit_matching_change() {
+        use crate::commands::MeshRendererShadowFlag;
+        use crate::core::components::MeshRenderer;
+        let ctx = egui::Context::default();
+        let enabled = MeshRenderer {
+            material_path: "builtin/color".into(),
+            cast_shadows: true,
+            receive_shadows: true,
+        };
+        let layout = run_shadow_controls_frame(&ctx, Some(&enabled), None);
+        assert!(layout.change.is_none());
+        assert!(layout.cast_rect.is_positive());
+        assert!(layout.receive_rect.is_positive());
+
+        // Shown value true: clicking each checkbox emits false for that flag.
+        let cast_click =
+            run_shadow_controls_frame(&ctx, Some(&enabled), Some(layout.cast_rect.center()));
+        assert_eq!(
+            cast_click.change,
+            Some((MeshRendererShadowFlag::CastShadows, false))
+        );
+        let receive_click =
+            run_shadow_controls_frame(&ctx, Some(&enabled), Some(layout.receive_rect.center()));
+        assert_eq!(
+            receive_click.change,
+            Some((MeshRendererShadowFlag::ReceiveShadows, false))
+        );
+
+        // Shown values false: the same controls emit true from the new state.
+        let disabled = MeshRenderer {
+            material_path: "builtin/color".into(),
+            cast_shadows: false,
+            receive_shadows: false,
+        };
+        let layout = run_shadow_controls_frame(&ctx, Some(&disabled), None);
+        let cast_click =
+            run_shadow_controls_frame(&ctx, Some(&disabled), Some(layout.cast_rect.center()));
+        assert_eq!(
+            cast_click.change,
+            Some((MeshRendererShadowFlag::CastShadows, true))
+        );
+        let receive_click =
+            run_shadow_controls_frame(&ctx, Some(&disabled), Some(layout.receive_rect.center()));
+        assert_eq!(
+            receive_click.change,
+            Some((MeshRendererShadowFlag::ReceiveShadows, true))
+        );
+    }
+
+    #[test]
+    fn shadow_checkbox_change_drives_undoable_command_for_selected_entity() {
+        use crate::commands::{
+            HistoryManager, MeshRendererShadowFlag, SetMeshRendererShadowFlagCommand,
+        };
+        use crate::core::components::MeshRenderer;
+        let mut world = World::new();
+        let selected = world
+            .spawn(MeshRenderer {
+                material_path: "builtin/color".into(),
+                cast_shadows: true,
+                receive_shadows: true,
+            })
+            .id();
+        let other = world
+            .spawn(MeshRenderer {
+                material_path: "builtin/red".into(),
+                cast_shadows: true,
+                receive_shadows: true,
+            })
+            .id();
+        let mut history = HistoryManager::default();
+        let ctx = egui::Context::default();
+
+        let current = world.get::<MeshRenderer>(selected).unwrap().clone();
+        let layout = run_shadow_controls_frame(&ctx, Some(&current), None);
+        let click =
+            run_shadow_controls_frame(&ctx, Some(&current), Some(layout.cast_rect.center()));
+        let (flag, value) = click.change.expect("cast checkbox change");
+        assert_eq!(flag, MeshRendererShadowFlag::CastShadows);
+        let cmd = SetMeshRendererShadowFlagCommand::new(&world, selected, flag, value)
+            .expect("undoable cast command");
+        history.push(Box::new(cmd), &mut world).unwrap();
+
+        let mr = world.get::<MeshRenderer>(selected).unwrap();
+        assert!(!mr.cast_shadows);
+        assert!(mr.receive_shadows, "other flag untouched");
+        assert_eq!(mr.material_path, "builtin/color");
+        let other_mr = world.get::<MeshRenderer>(other).unwrap();
+        assert!(other_mr.cast_shadows && other_mr.receive_shadows);
+
+        history.undo(&mut world).unwrap();
+        assert!(world.get::<MeshRenderer>(selected).unwrap().cast_shadows);
+        history.redo(&mut world).unwrap();
+        assert!(!world.get::<MeshRenderer>(selected).unwrap().cast_shadows);
+
+        // Receive shadows via the checkbox follows the same command path.
+        let current = world.get::<MeshRenderer>(selected).unwrap().clone();
+        let layout = run_shadow_controls_frame(&ctx, Some(&current), None);
+        let click =
+            run_shadow_controls_frame(&ctx, Some(&current), Some(layout.receive_rect.center()));
+        let (flag, value) = click.change.expect("receive checkbox change");
+        assert_eq!(flag, MeshRendererShadowFlag::ReceiveShadows);
+        let cmd = SetMeshRendererShadowFlagCommand::new(&world, selected, flag, value)
+            .expect("undoable receive command");
+        history.push(Box::new(cmd), &mut world).unwrap();
+        let mr = world.get::<MeshRenderer>(selected).unwrap();
+        assert!(!mr.receive_shadows);
+        assert!(!mr.cast_shadows, "cast flag stays false");
+        history.undo(&mut world).unwrap();
+        assert!(world.get::<MeshRenderer>(selected).unwrap().receive_shadows);
+        history.redo(&mut world).unwrap();
+        assert!(!world.get::<MeshRenderer>(selected).unwrap().receive_shadows);
+    }
+
+    #[test]
+    fn shadow_checkbox_switch_selection_and_missing_renderable_is_safe() {
+        use crate::commands::MeshRendererShadowFlag;
+        use crate::core::components::MeshRenderer;
+        let mut world = World::new();
+        let first = world
+            .spawn(MeshRenderer {
+                material_path: "builtin/color".into(),
+                cast_shadows: true,
+                receive_shadows: true,
+            })
+            .id();
+        let second = world
+            .spawn(MeshRenderer {
+                material_path: "builtin/red".into(),
+                cast_shadows: false,
+                receive_shadows: false,
+            })
+            .id();
+        let without_renderer = world.spawn_empty().id();
+        let ctx = egui::Context::default();
+
+        // Selection on the first entity: values are true/true.
+        let first_mr = world.get::<MeshRenderer>(first).unwrap().clone();
+        let layout = run_shadow_controls_frame(&ctx, Some(&first_mr), None);
+        let click =
+            run_shadow_controls_frame(&ctx, Some(&first_mr), Some(layout.receive_rect.center()));
+        assert_eq!(
+            click.change,
+            Some((MeshRendererShadowFlag::ReceiveShadows, false))
+        );
+
+        // Switch selection to the second entity: the controls now reflect its
+        // false/false state without carrying state over from the first entity.
+        let second_mr = world.get::<MeshRenderer>(second).unwrap().clone();
+        let layout = run_shadow_controls_frame(&ctx, Some(&second_mr), None);
+        let click =
+            run_shadow_controls_frame(&ctx, Some(&second_mr), Some(layout.cast_rect.center()));
+        assert_eq!(
+            click.change,
+            Some((MeshRendererShadowFlag::CastShadows, true))
+        );
+
+        // Selected entity without Renderable/MeshRenderer: no controls, no panic.
+        let missing = world.get::<MeshRenderer>(without_renderer);
+        assert!(missing.is_none());
+        let layout = run_shadow_controls_frame(&ctx, missing, None);
+        assert!(layout.change.is_none());
+        assert_eq!(layout.cast_rect, egui::Rect::NOTHING);
+        assert_eq!(layout.receive_rect, egui::Rect::NOTHING);
+        let click = run_shadow_controls_frame(&ctx, None, Some(egui::pos2(10.0, 10.0)));
+        assert!(click.change.is_none());
     }
 
     /// Graphics Settings labels must reach the renderer's shadow-quality enum.

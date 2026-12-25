@@ -183,6 +183,179 @@ pub(crate) fn partition_visible_instances(
     (candidates, individuals)
 }
 
+/// P5.6.2: one Blend draw item with precomputed, deterministic sort keys.
+/// It wraps the existing `RenderableInstance` (handles + world transform)
+/// and never copies GPU resources. Keys are computed once per item so the
+/// comparator only reads fields.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct TransparentDrawItem {
+    pub instance: RenderableInstance,
+    /// View-space depth: larger is farther. Never NaN; non-finite values
+    /// are normalized to `f32::INFINITY`. Sorted descending (far-to-near).
+    pub depth: f32,
+    /// Full 128-bit mesh AssetId (high half first, then low half).
+    pub mesh_id: u128,
+    /// Full 128-bit material AssetId.
+    pub material_id: u128,
+    pub entity_bits: u64,
+}
+
+/// Full 128-bit asset identity for deterministic tie-breaks. `Handle::id()`
+/// only exposes the high 64 bits, so it must not be used here.
+pub(crate) fn full_asset_id_u128<T>(handle: Handle<T>) -> u128 {
+    let (high, low) = handle.asset_id().as_u64_pair();
+    (u128::from(high) << 64) | u128::from(low)
+}
+
+/// Normalize a camera forward vector. A non-finite or zero vector falls
+/// back to -Z (the project's camera look direction) so NaN never enters a
+/// sort key.
+fn normalized_camera_forward(camera_forward: Vec3) -> Vec3 {
+    let length_squared = camera_forward.length_squared();
+    if length_squared.is_finite() && length_squared > 0.0 {
+        let normalized = camera_forward / length_squared.sqrt();
+        if normalized.is_finite() {
+            return normalized;
+        }
+    }
+    Vec3::NEG_Z
+}
+
+/// Local center of valid mesh bounds, or `None` when bounds are absent,
+/// invalid, or the midpoint overflows to a non-finite value.
+pub(crate) fn blend_local_bounds_center(bounds: Option<MeshBounds>) -> Option<Vec3> {
+    let bounds = bounds?;
+    if !bounds.is_valid() {
+        return None;
+    }
+    let center = (Vec3::from_array(bounds.min) + Vec3::from_array(bounds.max)) * 0.5;
+    center.is_finite().then_some(center)
+}
+
+/// P5.6.2 sort depth for one Blend draw item:
+/// `dot(world_center - camera_position, normalized_camera_forward)`.
+/// `world_center` is the transformed local bounds center; when bounds are
+/// missing or non-finite the object translation is used; when that is also
+/// non-finite (or the depth result is non-finite) the depth is positive
+/// infinity. Negative, non-uniform and rotated transforms are handled by
+/// the regular Mat4 point transform.
+pub(crate) fn blend_sort_depth(
+    transform: glam::Mat4,
+    local_center: Option<Vec3>,
+    camera_position: Vec3,
+    camera_forward: Vec3,
+) -> f32 {
+    let forward = normalized_camera_forward(camera_forward);
+    let world_center = local_center.and_then(|center| {
+        let point = transform.transform_point3(center);
+        point.is_finite().then_some(point)
+    });
+    let reference = match world_center {
+        Some(point) => point,
+        None => transform.w_axis.truncate(),
+    };
+    if !reference.is_finite() || !camera_position.is_finite() {
+        return f32::INFINITY;
+    }
+    let depth = (reference - camera_position).dot(forward);
+    if depth.is_finite() {
+        depth
+    } else {
+        f32::INFINITY
+    }
+}
+
+impl TransparentDrawItem {
+    pub(crate) fn new(
+        instance: RenderableInstance,
+        bounds: Option<MeshBounds>,
+        camera_position: Vec3,
+        camera_forward: Vec3,
+    ) -> Self {
+        let local_center = blend_local_bounds_center(bounds);
+        let depth = blend_sort_depth(
+            instance.global_transform,
+            local_center,
+            camera_position,
+            camera_forward,
+        );
+        Self {
+            instance,
+            depth,
+            mesh_id: full_asset_id_u128(instance.renderable.mesh),
+            material_id: full_asset_id_u128(instance.renderable.material),
+            entity_bits: instance.entity.to_bits(),
+        }
+    }
+}
+
+/// Build unsorted Blend draw items (keys prepared once per item). Pure CPU:
+/// no GPU access, no buffers, no ECS mutation, no renderer state. `bounds_of`
+/// is queried once per distinct mesh handle (small per-call cache).
+pub(crate) fn prepare_blend_draw_items(
+    instances: &[RenderableInstance],
+    bounds_of: impl Fn(Handle<MeshAsset>) -> Option<MeshBounds>,
+    camera_position: Vec3,
+    camera_forward: Vec3,
+) -> Vec<TransparentDrawItem> {
+    let mut bounds_cache: Vec<(Handle<MeshAsset>, Option<MeshBounds>)> = Vec::new();
+    let mut items = Vec::with_capacity(instances.len());
+    for instance in instances {
+        let handle = instance.renderable.mesh;
+        let bounds = match bounds_cache.iter().find(|(known, _)| *known == handle) {
+            Some((_, bounds)) => *bounds,
+            None if bounds_cache.len() < 16 => {
+                let bounds = bounds_of(handle);
+                bounds_cache.push((handle, bounds));
+                bounds
+            }
+            None => bounds_of(handle),
+        };
+        items.push(TransparentDrawItem::new(
+            *instance,
+            bounds,
+            camera_position,
+            camera_forward,
+        ));
+    }
+    items
+}
+
+/// P5.6.2 deterministic far-to-near order. Larger depth draws first; equal
+/// depth (exact f32 equality) is resolved by full mesh AssetId, then full
+/// material AssetId, then entity bits. Input order is never a tie-break.
+/// `total_cmp` gives a total order over all f32 bit patterns and never
+/// panics; NaN was already normalized to +infinity when keys were built.
+pub(crate) fn sort_blend_draw_items(items: &mut [TransparentDrawItem]) {
+    items.sort_by(|a, b| {
+        b.depth
+            .total_cmp(&a.depth)
+            .then_with(|| a.mesh_id.cmp(&b.mesh_id))
+            .then_with(|| a.material_id.cmp(&b.material_id))
+            .then_with(|| a.entity_bits.cmp(&b.entity_bits))
+    });
+}
+
+/// P5.6.2 camera sort basis for the offscreen Viewport path.
+pub(crate) fn viewport_sort_basis(camera: &crate::viewport::ViewportCamera) -> (Vec3, Vec3) {
+    (camera.position, normalized_camera_forward(camera.forward()))
+}
+
+/// P5.6.2 camera sort basis for the Main surface path (`camera_position` /
+/// `camera_target` mirror the view matrix built by `look_at_rh`).
+pub(crate) fn main_sort_basis(position: Vec3, target: Vec3) -> (Vec3, Vec3) {
+    (position, normalized_camera_forward(target - position))
+}
+
+/// P5.6.2 shared partition/sort result drawn by both render paths:
+/// instanced candidates, snapshot-order individuals (reference Opaque/Mask or
+/// wireframe), and sorted Blend items.
+struct PathDrawLists {
+    candidates: Vec<BatchCandidate>,
+    individuals: Vec<RenderableInstance>,
+    blend_items: Vec<TransparentDrawItem>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 struct LightUniform {
@@ -1021,6 +1194,12 @@ pub(crate) struct MaterialPipelines {
     pub pipeline_instanced_no_cull_1x: wgpu::RenderPipeline,
     pub pipeline_instanced_4x: wgpu::RenderPipeline,
     pub pipeline_instanced_no_cull_4x: wgpu::RenderPipeline,
+    // P5.6.1 Blend variants (individual path only): depth testing on,
+    // depth writing off, ALPHA_BLENDING. Wireframe keeps its own set.
+    pub transparent_pipeline_1x: wgpu::RenderPipeline,
+    pub transparent_pipeline_no_cull_1x: wgpu::RenderPipeline,
+    pub transparent_pipeline_4x: wgpu::RenderPipeline,
+    pub transparent_pipeline_no_cull_4x: wgpu::RenderPipeline,
 }
 
 /// CPU-side summary of an uploaded material for editor/runtime
@@ -2286,8 +2465,29 @@ impl ShadowFrameState {
             && self.directional_light == snapshot.directional_light
             && self.directional_light_casts == snapshot.directional_light_casts
             && self.material_fingerprint == material_fingerprint
-            && self.renderables == snapshot.renderables
+            && shadow_map_renderables_equal(&self.renderables, &snapshot.renderables)
     }
+
+    /// Replace the stored renderable list without touching the cached shadow
+    /// map. Used for receive-only edits: the color model buffers need the new
+    /// `object_flags`, while the shadow map contents stay identical.
+    fn refresh_renderables(&mut self, snapshot: &RenderSnapshot) {
+        self.renderables.clear();
+        self.renderables.extend_from_slice(&snapshot.renderables);
+    }
+}
+
+/// Shadow-map equality of renderable lists. `receive_shadows` only gates
+/// color-pass shadow sampling (`object_flags.x`); it never changes the shadow
+/// map, so a receive-only edit must reuse the cached shadow map.
+fn shadow_map_renderables_equal(a: &[RenderableInstance], b: &[RenderableInstance]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(left, right)| {
+            left.entity == right.entity
+                && left.renderable == right.renderable
+                && left.global_transform == right.global_transform
+                && left.cast_shadows == right.cast_shadows
+        })
 }
 
 /// Keys for every living `Renderable`, including entities hidden this frame.
@@ -2434,6 +2634,443 @@ mod tests {
 
     fn fab_entity(index: u64) -> Entity {
         Entity::from_bits((Entity::PLACEHOLDER.to_bits() & !0xffff_ffff) | (index & 0xffff_ffff))
+    }
+
+    // ---- P5.6.2 deterministic Blend sort tests (pure CPU) ----
+
+    const SORT_CAM_POS: Vec3 = Vec3::new(0.0, 0.0, 10.0);
+    const SORT_CAM_FWD: Vec3 = Vec3::NEG_Z;
+
+    fn sort_test_instance(
+        entity_index: u64,
+        mesh: crate::asset_database::AssetId,
+        material: crate::asset_database::AssetId,
+        transform: Mat4,
+    ) -> RenderableInstance {
+        RenderableInstance {
+            entity: fab_entity(entity_index),
+            renderable: Renderable {
+                mesh: Handle::new(mesh),
+                material: Handle::new(material),
+            },
+            global_transform: transform,
+            cast_shadows: true,
+            receive_shadows: true,
+        }
+    }
+
+    fn sort_test_bounds() -> MeshBounds {
+        MeshBounds {
+            min: [-0.5, -0.5, -0.5],
+            max: [0.5, 0.5, 0.5],
+        }
+    }
+
+    fn sort_test_items(
+        instances: &[RenderableInstance],
+        bounds_of: impl Fn(Handle<MeshAsset>) -> Option<MeshBounds>,
+    ) -> Vec<TransparentDrawItem> {
+        let mut items = prepare_blend_draw_items(instances, bounds_of, SORT_CAM_POS, SORT_CAM_FWD);
+        sort_blend_draw_items(&mut items);
+        items
+    }
+
+    fn sort_test_entity_bits(items: &[TransparentDrawItem]) -> Vec<u64> {
+        items.iter().map(|item| item.entity_bits).collect()
+    }
+
+    #[test]
+    fn blend_sort_three_depths_far_to_near() {
+        use crate::asset_database::AssetId;
+        let mesh = AssetId::from_u64_pair(1, 1);
+        let material = AssetId::from_u64_pair(2, 2);
+        // z = 0 (near, depth 10), z = -2 (depth 12), z = -5 (far, depth 15).
+        let instances = vec![
+            sort_test_instance(
+                1,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            ),
+            sort_test_instance(
+                2,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0)),
+            ),
+            sort_test_instance(
+                3,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+            ),
+        ];
+        let items = sort_test_items(&instances, |_| Some(sort_test_bounds()));
+        assert_eq!(
+            sort_test_entity_bits(&items),
+            vec![
+                fab_entity(3).to_bits(),
+                fab_entity(2).to_bits(),
+                fab_entity(1).to_bits()
+            ]
+        );
+        assert_eq!(items[0].depth, 15.0);
+        assert_eq!(items[1].depth, 12.0);
+        assert_eq!(items[2].depth, 10.0);
+    }
+
+    #[test]
+    fn blend_sort_input_order_independent() {
+        use crate::asset_database::AssetId;
+        let mesh_a = AssetId::from_u64_pair(1, 1);
+        let mesh_b = AssetId::from_u64_pair(1, 2);
+        let material = AssetId::from_u64_pair(2, 2);
+        let make = |index: u64, z: f32| {
+            let mesh = if index % 2 == 0 { mesh_a } else { mesh_b };
+            sort_test_instance(
+                index,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, z)),
+            )
+        };
+        let original = vec![make(1, 0.0), make(2, -2.0), make(3, -5.0), make(4, -1.0)];
+        let mut reversed = original.clone();
+        reversed.reverse();
+        let mut shuffled = vec![original[2], original[0], original[3], original[1]];
+        let bounds = |_: Handle<MeshAsset>| Some(sort_test_bounds());
+        let base = sort_test_items(&original, bounds);
+        let rev = sort_test_items(&reversed, bounds);
+        let shuf = sort_test_items(&shuffled, bounds);
+        let base_bits = sort_test_entity_bits(&base);
+        assert_eq!(sort_test_entity_bits(&rev), base_bits);
+        assert_eq!(sort_test_entity_bits(&shuf), base_bits);
+        // Far-to-near strictly by depth.
+        assert!(base.windows(2).all(|pair| pair[0].depth >= pair[1].depth));
+        // Same keys for the same instances.
+        for item in &base {
+            let matching = shuf
+                .iter()
+                .find(|other| other.entity_bits == item.entity_bits)
+                .expect("item present in shuffled input");
+            assert_eq!(item.depth.to_bits(), matching.depth.to_bits());
+            assert_eq!(item.mesh_id, matching.mesh_id);
+            assert_eq!(item.material_id, matching.material_id);
+            assert_eq!(item.entity_bits, matching.entity_bits);
+        }
+        // Sorting the same set twice gives an identical result.
+        let again = sort_test_items(&shuffled, bounds);
+        assert_eq!(sort_test_entity_bits(&again), base_bits);
+    }
+
+    #[test]
+    fn blend_sort_equal_depth_resolves_full_mesh_asset_id() {
+        use crate::asset_database::AssetId;
+        // Same high 64 bits, different low 64 bits: `Handle::id()` cannot tell
+        // them apart, the full 128-bit tie-break must.
+        let mesh_low_1 = AssetId::from_u64_pair(0xAAAA_BBBB_CCCC_DDDD, 1);
+        let mesh_low_2 = AssetId::from_u64_pair(0xAAAA_BBBB_CCCC_DDDD, 2);
+        assert_eq!(
+            Handle::<MeshAsset>::new(mesh_low_1).id(),
+            Handle::<MeshAsset>::new(mesh_low_2).id()
+        );
+        assert_ne!(
+            full_asset_id_u128(Handle::<MeshAsset>::new(mesh_low_1)),
+            full_asset_id_u128(Handle::<MeshAsset>::new(mesh_low_2))
+        );
+        let material = AssetId::from_u64_pair(5, 5);
+        let high_index =
+            sort_test_instance(1, mesh_low_2, material, Mat4::from_translation(Vec3::ZERO));
+        let low_index =
+            sort_test_instance(2, mesh_low_1, material, Mat4::from_translation(Vec3::ZERO));
+        let bounds = |_: Handle<MeshAsset>| Some(sort_test_bounds());
+        let items = sort_test_items(&[high_index, low_index], bounds);
+        // Ascending mesh AssetId: low half 1 before low half 2, regardless of
+        // input order and entity bits.
+        assert_eq!(
+            items[0].mesh_id,
+            full_asset_id_u128(Handle::<MeshAsset>::new(mesh_low_1))
+        );
+        assert_eq!(
+            items[1].mesh_id,
+            full_asset_id_u128(Handle::<MeshAsset>::new(mesh_low_2))
+        );
+        let reversed = sort_test_items(&[low_index, high_index], bounds);
+        assert_eq!(
+            sort_test_entity_bits(&reversed),
+            sort_test_entity_bits(&items)
+        );
+    }
+
+    #[test]
+    fn blend_sort_equal_mesh_resolves_full_material_asset_id() {
+        use crate::asset_database::AssetId;
+        let mesh = AssetId::from_u64_pair(7, 7);
+        let mat_low_1 = AssetId::from_u64_pair(0x1111_2222_3333_4444, 10);
+        let mat_low_2 = AssetId::from_u64_pair(0x1111_2222_3333_4444, 20);
+        assert_eq!(
+            Handle::<MaterialAsset>::new(mat_low_1).id(),
+            Handle::<MaterialAsset>::new(mat_low_2).id()
+        );
+        let first = sort_test_instance(1, mesh, mat_low_2, Mat4::from_translation(Vec3::ZERO));
+        let second = sort_test_instance(2, mesh, mat_low_1, Mat4::from_translation(Vec3::ZERO));
+        let bounds = |_: Handle<MeshAsset>| Some(sort_test_bounds());
+        let items = sort_test_items(&[first, second], bounds);
+        assert_eq!(
+            items[0].material_id,
+            full_asset_id_u128(Handle::<MaterialAsset>::new(mat_low_1))
+        );
+        assert_eq!(
+            items[1].material_id,
+            full_asset_id_u128(Handle::<MaterialAsset>::new(mat_low_2))
+        );
+    }
+
+    #[test]
+    fn blend_sort_equal_mesh_and_material_resolves_entity_bits() {
+        use crate::asset_database::AssetId;
+        let mesh = AssetId::from_u64_pair(9, 9);
+        let material = AssetId::from_u64_pair(8, 8);
+        let bounds = |_: Handle<MeshAsset>| Some(sort_test_bounds());
+        let a = sort_test_instance(2, mesh, material, Mat4::from_translation(Vec3::ZERO));
+        let b = sort_test_instance(1, mesh, material, Mat4::from_translation(Vec3::ZERO));
+        let items = sort_test_items(&[a, b], bounds);
+        assert_eq!(items[0].entity_bits, fab_entity(1).to_bits());
+        assert_eq!(items[1].entity_bits, fab_entity(2).to_bits());
+    }
+
+    #[test]
+    fn blend_sort_negative_scale_uses_transformed_bounds_center() {
+        let bounds = MeshBounds {
+            min: [-1.0, -2.0, -3.0],
+            max: [2.0, 4.0, 5.0],
+        };
+        // local center (0.5, 1.0, 1.0); mirror X and translate to x = 9.5.
+        let transform = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0))
+            * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let expected_center = transform.transform_point3(Vec3::new(0.5, 1.0, 1.0));
+        assert_eq!(expected_center, Vec3::new(9.5, 1.0, 1.0));
+        let depth = blend_sort_depth(
+            transform,
+            blend_local_bounds_center(Some(bounds)),
+            SORT_CAM_POS,
+            SORT_CAM_FWD,
+        );
+        let expected = (expected_center - SORT_CAM_POS).dot(SORT_CAM_FWD);
+        assert!((depth - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blend_sort_rotation_transforms_local_center() {
+        let bounds = MeshBounds {
+            min: [-1.0, -1.0, 0.0],
+            max: [1.0, 1.0, 2.0],
+        }; // local center (0, 0, 1)
+        let transform = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let center = transform.transform_point3(Vec3::new(0.0, 0.0, 1.0));
+        assert!(
+            (center.x - 1.0).abs() < 1e-5 && center.z.abs() < 1e-5,
+            "center {center:?}"
+        );
+        let depth = blend_sort_depth(
+            transform,
+            blend_local_bounds_center(Some(bounds)),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::NEG_X,
+        );
+        assert!((depth - 9.0).abs() < 1e-4, "depth {depth}");
+    }
+
+    #[test]
+    fn blend_sort_missing_bounds_uses_translation() {
+        use crate::asset_database::AssetId;
+        let instance = sort_test_instance(
+            1,
+            AssetId::from_u64_pair(1, 1),
+            AssetId::from_u64_pair(2, 2),
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -4.0)),
+        );
+        let items = sort_test_items(&[instance], |_| None);
+        assert_eq!(items[0].depth, 14.0);
+    }
+
+    #[test]
+    fn blend_sort_nonfinite_bounds_center_uses_translation_fallback() {
+        use crate::asset_database::AssetId;
+        // Valid finite limits whose midpoint sum overflows to +infinity: the
+        // bounds center is non-finite and must not enter the key; translation
+        // is the fallback.
+        let overflow_bounds = MeshBounds {
+            min: [f32::MAX, 0.0, 0.0],
+            max: [f32::MAX, 0.0, 0.0],
+        };
+        assert!(overflow_bounds.is_valid());
+        assert!(blend_local_bounds_center(Some(overflow_bounds)).is_none());
+        let instance = sort_test_instance(
+            1,
+            AssetId::from_u64_pair(1, 1),
+            AssetId::from_u64_pair(2, 2),
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0)),
+        );
+        let items = sort_test_items(&[instance], |_| Some(overflow_bounds));
+        assert_eq!(items[0].depth, 12.0);
+        // NaN bounds are invalid for the same reason.
+        let nan_bounds = MeshBounds {
+            min: [f32::NAN, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+        };
+        assert!(blend_local_bounds_center(Some(nan_bounds)).is_none());
+    }
+
+    #[test]
+    fn blend_sort_nonfinite_translation_is_positive_infinity() {
+        use crate::asset_database::AssetId;
+        let mesh = AssetId::from_u64_pair(1, 1);
+        let material = AssetId::from_u64_pair(2, 2);
+        let cases = [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::new(f32::NEG_INFINITY, 0.0, 0.0),
+        ];
+        for translation in cases {
+            for bounds in [None, Some(sort_test_bounds())] {
+                let instance =
+                    sort_test_instance(1, mesh, material, Mat4::from_translation(translation));
+                let depth = blend_sort_depth(
+                    instance.global_transform,
+                    blend_local_bounds_center(bounds),
+                    SORT_CAM_POS,
+                    SORT_CAM_FWD,
+                );
+                assert_eq!(
+                    depth,
+                    f32::INFINITY,
+                    "translation {translation:?} bounds {bounds:?}"
+                );
+                assert!(!depth.is_nan());
+            }
+        }
+    }
+
+    #[test]
+    fn blend_sort_nan_never_panics_and_stays_deterministic() {
+        use crate::asset_database::AssetId;
+        let mesh = AssetId::from_u64_pair(1, 1);
+        let material = AssetId::from_u64_pair(2, 2);
+        let nan_transform = Mat4::from_translation(Vec3::new(f32::NAN, f32::NAN, f32::NAN));
+        let bad = sort_test_instance(1, mesh, material, nan_transform);
+        let good_far = sort_test_instance(
+            2,
+            mesh,
+            material,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0)),
+        );
+        let good_near = sort_test_instance(
+            3,
+            mesh,
+            material,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+        );
+        let bounds = |_: Handle<MeshAsset>| Some(sort_test_bounds());
+        let mut items = prepare_blend_draw_items(
+            &[good_near, bad, good_far],
+            bounds,
+            SORT_CAM_POS,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+        );
+        assert!(items.iter().all(|item| !item.depth.is_nan()));
+        sort_blend_draw_items(&mut items);
+        // Bad item is treated as farthest (+infinity) and drawn first; the
+        // NaN camera forward falls back to -Z, so far -> near order holds.
+        assert_eq!(items[0].entity_bits, fab_entity(1).to_bits());
+        assert_eq!(items[0].depth, f32::INFINITY);
+        assert_eq!(items[1].entity_bits, fab_entity(2).to_bits());
+        assert_eq!(items[2].entity_bits, fab_entity(3).to_bits());
+        let mut repeated = prepare_blend_draw_items(
+            &[good_far, good_near, bad],
+            bounds,
+            SORT_CAM_POS,
+            Vec3::NEG_Z,
+        );
+        sort_blend_draw_items(&mut repeated);
+        assert_eq!(
+            sort_test_entity_bits(&repeated),
+            sort_test_entity_bits(&items)
+        );
+    }
+
+    #[test]
+    fn main_and_viewport_blend_sort_parity() {
+        use crate::asset_database::AssetId;
+        // Same renderables and equivalent cameras: Main surface basis
+        // (camera_position/target) and ViewportCamera basis must produce the
+        // identical deterministic Blend draw sequence.
+        let mesh = AssetId::from_u64_pair(3, 3);
+        let material = AssetId::from_u64_pair(4, 4);
+        let instances = vec![
+            sort_test_instance(
+                1,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)),
+            ),
+            sort_test_instance(
+                2,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(-0.5, 0.0, -2.0)),
+            ),
+            sort_test_instance(
+                3,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+            ),
+            sort_test_instance(
+                4,
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)),
+            ),
+        ];
+        let bounds = |_: Handle<MeshAsset>| Some(sort_test_bounds());
+        let main_basis = main_sort_basis(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO);
+        let viewport = crate::viewport::ViewportCamera {
+            position: Vec3::new(0.0, 0.0, 10.0),
+            target: Vec3::ZERO,
+            fov_y: 1.0,
+            near: 0.1,
+            far: 100.0,
+            orthographic: false,
+            ortho_scale: 10.0,
+        };
+        let viewport_basis = viewport_sort_basis(&viewport);
+        assert!((main_basis.0 - viewport_basis.0).length() < 1e-6);
+        assert!((main_basis.1 - viewport_basis.1).length() < 1e-6);
+        let mut main_items =
+            prepare_blend_draw_items(&instances, bounds, main_basis.0, main_basis.1);
+        sort_blend_draw_items(&mut main_items);
+        let mut viewport_items =
+            prepare_blend_draw_items(&instances, bounds, viewport_basis.0, viewport_basis.1);
+        sort_blend_draw_items(&mut viewport_items);
+        assert_eq!(
+            sort_test_entity_bits(&main_items),
+            sort_test_entity_bits(&viewport_items)
+        );
+        assert!(
+            main_items
+                .windows(2)
+                .all(|pair| pair[0].depth >= pair[1].depth)
+        );
+        assert_eq!(
+            sort_test_entity_bits(&main_items),
+            vec![
+                fab_entity(3).to_bits(),
+                fab_entity(2).to_bits(),
+                fab_entity(4).to_bits(),
+                fab_entity(1).to_bits()
+            ]
+        );
     }
 
     #[test]
@@ -3483,7 +4120,11 @@ mod tests {
             pipeline_instanced_1x: pipeline.clone(),
             pipeline_instanced_no_cull_1x: pipeline.clone(),
             pipeline_instanced_4x: pipeline.clone(),
-            pipeline_instanced_no_cull_4x: pipeline,
+            pipeline_instanced_no_cull_4x: pipeline.clone(),
+            transparent_pipeline_1x: pipeline.clone(),
+            transparent_pipeline_no_cull_1x: pipeline.clone(),
+            transparent_pipeline_4x: pipeline.clone(),
+            transparent_pipeline_no_cull_4x: pipeline,
         }
     }
 
@@ -3900,7 +4541,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_state_matches_tracks_cast_receive_and_fingerprint() {
+    fn shadow_state_matches_tracks_cast_and_fingerprint_but_not_receive_only() {
         let mut world = World::new();
         let entity = world
             .spawn((
@@ -3932,10 +4573,15 @@ mod tests {
         let uncasted = collect_render_snapshot(&mut world);
         assert!(!state.matches(&uncasted, ShadowQuality::High, 7));
 
-        // receive_shadows flip carried into the snapshot.
+        // receive_shadows flip reaches the snapshot for color sampling, but the
+        // shadow map contents do not change, so the cached map stays valid.
         let mut no_receive = snapshot.clone();
         no_receive.renderables[0].receive_shadows = false;
-        assert!(!state.matches(&no_receive, ShadowQuality::High, 7));
+        assert!(state.matches(&no_receive, ShadowQuality::High, 7));
+        assert!(
+            state.renderables != no_receive.renderables,
+            "receive flip must still be visible to the model-buffer sync"
+        );
 
         // Light cast flag is part of the shadow state.
         let mut light_off = snapshot.clone();
@@ -4080,6 +4726,113 @@ mod tests {
             None
         );
         assert_eq!(first_free_gpu_slot(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn cast_shadows_flag_toggles_shadow_pass_membership_and_cache() {
+        let mut world = World::new();
+        let mesh = Handle::<MeshAsset>::from_id(101);
+        let material = Handle::<MaterialAsset>::from_id(201);
+        let entity = spawn_shadow_test_renderable(&mut world, mesh, material, Mat4::IDENTITY, true);
+        let bounds = || Some(sort_test_bounds());
+
+        let casting = collect_render_snapshot(&mut world);
+        let state = ShadowFrameState::from_snapshot(&casting, ShadowQuality::High, 7);
+        assert_eq!(shadow_casters(&casting.renderables).count(), 1);
+        assert!(compute_shadow_caster_bounds_with(&casting.renderables, |_| bounds()).is_some());
+        let batch_output = build_shadow_batches(&[ShadowCandidate {
+            instance: casting.renderables[0],
+            kind: ShadowPipeKind::PlainBack,
+        }]);
+        assert_eq!(batch_output.batches.len(), 1);
+        assert_eq!(batch_output.batches[0].entities, vec![entity]);
+        assert!(state.matches(&casting, ShadowQuality::High, 7));
+
+        // cast_shadows = false removes the object from the shadow pass and
+        // invalidates the cached shadow map.
+        world
+            .get_mut::<MeshRenderer>(entity)
+            .expect("mesh renderer")
+            .cast_shadows = false;
+        let non_casting = collect_render_snapshot(&mut world);
+        assert_eq!(shadow_casters(&non_casting.renderables).count(), 0);
+        assert!(
+            compute_shadow_caster_bounds_with(&non_casting.renderables, |_| bounds()).is_none()
+        );
+        let batch_output = build_shadow_batches(&[ShadowCandidate {
+            instance: non_casting.renderables[0],
+            kind: ShadowPipeKind::PlainBack,
+        }]);
+        assert!(batch_output.batches.is_empty());
+        assert_eq!(batch_output.excluded_non_casters.len(), 1);
+        assert!(!state.matches(&non_casting, ShadowQuality::High, 7));
+        assert!(!non_casting.renderables[0].cast_shadows);
+
+        // cast_shadows = true returns it to the shadow pass; the original
+        // cached state matches again.
+        world
+            .get_mut::<MeshRenderer>(entity)
+            .expect("mesh renderer")
+            .cast_shadows = true;
+        let restored = collect_render_snapshot(&mut world);
+        assert_eq!(shadow_casters(&restored.renderables).count(), 1);
+        assert!(compute_shadow_caster_bounds_with(&restored.renderables, |_| bounds()).is_some());
+        let batch_output = build_shadow_batches(&[ShadowCandidate {
+            instance: restored.renderables[0],
+            kind: ShadowPipeKind::PlainBack,
+        }]);
+        assert_eq!(batch_output.batches.len(), 1);
+        assert!(state.matches(&restored, ShadowQuality::High, 7));
+    }
+
+    #[test]
+    fn receive_shadows_flag_reaches_color_flags_without_shadow_cache_invalidation() {
+        let mut world = World::new();
+        let material = Handle::<MaterialAsset>::from_id(201);
+        let entity = spawn_shadow_test_renderable(
+            &mut world,
+            Handle::from_id(101),
+            material,
+            Mat4::IDENTITY,
+            true,
+        );
+        let receiving = collect_render_snapshot(&mut world);
+        let state = ShadowFrameState::from_snapshot(&receiving, ShadowQuality::High, 7);
+        assert_eq!(
+            instance_raw_from(&receiving.renderables[0]).object_flags[0],
+            1
+        );
+
+        // receive_shadows = false: the color-pass flag (object_flags.x) changes
+        // to 0, but casters and bounds do not change and the cached shadow map
+        // stays valid.
+        world
+            .get_mut::<MeshRenderer>(entity)
+            .expect("mesh renderer")
+            .receive_shadows = false;
+        let not_receiving = collect_render_snapshot(&mut world);
+        assert_eq!(
+            instance_raw_from(&not_receiving.renderables[0]).object_flags[0],
+            0
+        );
+        assert_eq!(shadow_casters(&not_receiving.renderables).count(), 1);
+        assert!(state.matches(&not_receiving, ShadowQuality::High, 7));
+        assert!(
+            state.renderables != not_receiving.renderables,
+            "model-buffer sync must still observe the receive flag change"
+        );
+
+        // receive_shadows = true returns the flag and still leaves the cache valid.
+        world
+            .get_mut::<MeshRenderer>(entity)
+            .expect("mesh renderer")
+            .receive_shadows = true;
+        let restored = collect_render_snapshot(&mut world);
+        assert_eq!(
+            instance_raw_from(&restored.renderables[0]).object_flags[0],
+            1
+        );
+        assert!(state.matches(&restored, ShadowQuality::High, 7));
     }
 
     #[test]
@@ -10508,8 +11261,13 @@ mod visual_tests {
                                 receive_shadows,
                                 ..UploadedRenderOpts::default()
                             };
-                            let individual_pipe =
-                                select_main_pipe(&ctx.pipelines, msaa4, false, double_sided);
+                            let individual_pipe = select_main_pipe(
+                                &ctx.pipelines,
+                                msaa4,
+                                false,
+                                double_sided,
+                                alpha_mode,
+                            );
                             let instanced_pipe =
                                 select_instanced_pipe(&ctx.pipelines, msaa4, double_sided);
                             let ind = render_uploaded_material_with_pipeline(
@@ -11322,7 +12080,9 @@ mod visual_tests {
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
         // Per-draw model/instance resources stay alive until submit.
         let mut model_buffers: Vec<wgpu::Buffer> = Vec::new();
-        let mut instance_buffers: Vec<wgpu::Buffer> = Vec::new();
+        // One slot per draw (including non-instanced draws) so the render
+        // loop can index by draw position for any draw sequence order.
+        let mut instance_buffers: Vec<Option<wgpu::Buffer>> = Vec::new();
         let mut model_bgs = Vec::new();
         for draw in draws {
             let model = ModelUniform {
@@ -11341,20 +12101,19 @@ mod visual_tests {
             });
             model_bgs.push(bg);
             model_buffers.push(buffer);
-            if draw.instanced {
+            let instance_buffer = draw.instanced.then(|| {
                 let raw = InstanceRaw {
                     model: model.model,
                     normal_matrix: model.normal_matrix,
                     object_flags: model.object_flags,
                 };
-                instance_buffers.push(device.create_buffer_init(
-                    &wgpu::util::BufferInitDescriptor {
-                        label: Some("seq instances"),
-                        contents: bytemuck::cast_slice(&[raw]),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    },
-                ));
-            }
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("seq instances"),
+                    contents: bytemuck::cast_slice(&[raw]),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            });
+            instance_buffers.push(instance_buffer);
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
@@ -11388,8 +12147,8 @@ mod visual_tests {
                 pass.set_pipeline(draw.pipeline);
                 pass.set_bind_group(1, &model_bgs[index], &[]);
                 pass.set_bind_group(3, &draw.material.material_bind_group, &[]);
-                if draw.instanced {
-                    pass.set_vertex_buffer(1, instance_buffers[index].slice(..));
+                if let Some(instance_buffer) = &instance_buffers[index] {
+                    pass.set_vertex_buffer(1, instance_buffer.slice(..));
                 }
                 pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
             }
@@ -12179,48 +12938,92 @@ mod visual_tests {
         // (non-wireframe) material selects the no-cull main
         // pipelines, so its back faces reach the shader's normal
         // flip. Wireframe variants are already no-cull and win over
-        // sidedness. (Shadow selection is unchanged; see
-        // `select_shadow_pipe_matrix`.) The test pipelines clone
-        // the normal GPU pipelines into the no-cull/wireframe slots,
-        // so fields are told apart by pointer identity.
+        // sidedness. Blend (P5.6.1) takes its own transparent variants
+        // with the same sidedness/MSAA rules; Opaque and Mask share the
+        // original pipelines. (Shadow selection is unchanged; see
+        // `select_shadow_pipe_matrix`.) Fields are told apart by pointer
+        // identity.
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping double_sided_selects_no_cull_main_pipe: no adapter");
             return;
         };
         let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
         let pipes = &ctx.pipelines;
-        // 1x variants (msaa4 = false).
+        for alpha_mode in [AlphaMode::Opaque, AlphaMode::Mask] {
+            // 1x variants (msaa4 = false).
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, false, false, false, alpha_mode),
+                &pipes.pipeline_1x
+            ));
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, false, false, true, alpha_mode),
+                &pipes.pipeline_no_cull_1x
+            ));
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, false, true, false, alpha_mode),
+                &pipes.wireframe_pipeline_1x
+            ));
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, false, true, true, alpha_mode),
+                &pipes.wireframe_pipeline_1x
+            ));
+            // 4x variants (msaa4 = true).
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, true, false, false, alpha_mode),
+                &pipes.pipeline_4x
+            ));
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, true, false, true, alpha_mode),
+                &pipes.pipeline_no_cull_4x
+            ));
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, true, true, false, alpha_mode),
+                &pipes.wireframe_pipeline_4x
+            ));
+            assert!(std::ptr::eq(
+                select_main_pipe(&pipes, true, true, true, alpha_mode),
+                &pipes.wireframe_pipeline_4x
+            ));
+        }
+        // Blend: 1x/4x × Back/NoCull transparent variants, MSAA 2x uses
+        // the 4x variant via the existing msaa4 rule, and wireframe keeps
+        // the diagnostic pipelines.
         assert!(std::ptr::eq(
-            select_main_pipe(&pipes, false, false, false),
-            &pipes.pipeline_1x
+            select_main_pipe(&pipes, false, false, false, AlphaMode::Blend),
+            &pipes.transparent_pipeline_1x
         ));
         assert!(std::ptr::eq(
-            select_main_pipe(&pipes, false, false, true),
-            &pipes.pipeline_no_cull_1x
+            select_main_pipe(&pipes, false, false, true, AlphaMode::Blend),
+            &pipes.transparent_pipeline_no_cull_1x
         ));
         assert!(std::ptr::eq(
-            select_main_pipe(&pipes, false, true, false),
+            select_main_pipe(&pipes, true, false, false, AlphaMode::Blend),
+            &pipes.transparent_pipeline_4x
+        ));
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, true, false, true, AlphaMode::Blend),
+            &pipes.transparent_pipeline_no_cull_4x
+        ));
+        assert!(
+            std::ptr::eq(
+                select_main_pipe(&pipes, 2 != 1, false, false, AlphaMode::Blend),
+                &pipes.transparent_pipeline_4x
+            ),
+            "MSAA 2x must select the 4x transparent variant"
+        );
+        assert!(
+            std::ptr::eq(
+                select_main_pipe(&pipes, 2 != 1, false, false, AlphaMode::Opaque),
+                &pipes.pipeline_4x
+            ),
+            "MSAA 2x must keep selecting the 4x opaque variant"
+        );
+        assert!(std::ptr::eq(
+            select_main_pipe(&pipes, false, true, false, AlphaMode::Blend),
             &pipes.wireframe_pipeline_1x
         ));
         assert!(std::ptr::eq(
-            select_main_pipe(&pipes, false, true, true),
-            &pipes.wireframe_pipeline_1x
-        ));
-        // 4x variants (msaa4 = true).
-        assert!(std::ptr::eq(
-            select_main_pipe(&pipes, true, false, false),
-            &pipes.pipeline_4x
-        ));
-        assert!(std::ptr::eq(
-            select_main_pipe(&pipes, true, false, true),
-            &pipes.pipeline_no_cull_4x
-        ));
-        assert!(std::ptr::eq(
-            select_main_pipe(&pipes, true, true, false),
-            &pipes.wireframe_pipeline_4x
-        ));
-        assert!(std::ptr::eq(
-            select_main_pipe(&pipes, true, true, true),
+            select_main_pipe(&pipes, true, true, true, AlphaMode::Blend),
             &pipes.wireframe_pipeline_4x
         ));
     }
@@ -12306,7 +13109,13 @@ mod visual_tests {
             center_pixel(&render_uploaded_material_with_pipeline(
                 &ctx,
                 material,
-                select_main_pipe(&ctx.pipelines, false, false, material.double_sided),
+                select_main_pipe(
+                    &ctx.pipelines,
+                    false,
+                    false,
+                    material.double_sided,
+                    material.alpha_mode,
+                ),
                 1,
                 &opts,
             ))
@@ -12456,11 +13265,15 @@ mod visual_tests {
         );
     }
 
-    /// P5.5.3 blend ordering characterization through production materials and
-    /// pipelines: opaque instanced first, Blend individuals afterwards. This
-    /// confirms front/behind opaque results and documents that overlapping
-    /// transparents are snapshot-order dependent (no back-to-front sort and
-    /// depth_write stays enabled in the existing production pipeline).
+    /// P5.6.1/P5.6.2 Blend characterization through production materials and
+    /// pipelines: Blend selects the transparent individual pipeline (depth
+    /// test LessEqual, depth write off, ALPHA_BLENDING), while Opaque keeps
+    /// the depth-writing instanced path. This harness passes an explicit draw
+    /// sequence, so it characterizes the pipelines and alpha-over order
+    /// sensitivity directly; the production Main/Viewport paths additionally
+    /// sort Blend far-to-near (P5.6.2, covered by the sorted_blend tests).
+    /// Because depth is not written, a nearer transparent layer no longer
+    /// hides a farther one; the old P5.5 depth-write hiding is gone.
     #[test]
     fn blend_ordering_transparent_depth_and_multiple_transparent_behavior() {
         let Some((device, queue)) = try_gpu_test_device() else {
@@ -12481,7 +13294,7 @@ mod visual_tests {
         green_data.base_color_factor = [0.0, 1.0, 0.0, 0.5];
         green_data.alpha_mode = AlphaMode::Blend;
         let green = uploaded_make_material(&ctx, &green_data);
-        let ind_pipe = select_main_pipe(&ctx.pipelines, false, false, false);
+        let blend_pipe = select_main_pipe(&ctx.pipelines, false, false, false, AlphaMode::Blend);
         let inst_pipe = select_instanced_pipe(&ctx.pipelines, false, false);
 
         // Opaque red instanced first; transparent blue in front (larger z is
@@ -12497,7 +13310,7 @@ mod visual_tests {
                 },
                 UploadedDraw {
                     material: &blue,
-                    pipeline: ind_pipe,
+                    pipeline: blend_pipe,
                     translation: [0.0, 0.0, 0.5],
                     instanced: false,
                 },
@@ -12522,7 +13335,7 @@ mod visual_tests {
                 },
                 UploadedDraw {
                     material: &blue,
-                    pipeline: ind_pipe,
+                    pipeline: blend_pipe,
                     translation: [0.0, 0.0, 0.0],
                     instanced: false,
                 },
@@ -12534,22 +13347,22 @@ mod visual_tests {
             "transparent behind opaque must stay hidden: {behind_px:?}"
         );
 
-        // Multiple overlapping transparents: with depth_write=true and no
-        // back-to-front sort, drawing back->front keeps both layers, while
-        // front->back hides the back layer. This is the existing renderer
-        // semantics (not claimed as correct transparency sorting).
+        // Multiple overlapping transparents in snapshot order: with depth
+        // write off, both front->back and back->front reach the target. The
+        // final color still depends on draw order because alpha-over is not
+        // commutative; no back-to-front sort is implemented in P5.6.1.
         let back_then_front = render_uploaded_draw_sequence(
             &ctx,
             &[
                 UploadedDraw {
                     material: &green,
-                    pipeline: ind_pipe,
+                    pipeline: blend_pipe,
                     translation: [0.0, 0.0, 0.0],
                     instanced: false,
                 },
                 UploadedDraw {
                     material: &blue,
-                    pipeline: ind_pipe,
+                    pipeline: blend_pipe,
                     translation: [0.0, 0.0, 0.5],
                     instanced: false,
                 },
@@ -12565,13 +13378,13 @@ mod visual_tests {
             &[
                 UploadedDraw {
                     material: &blue,
-                    pipeline: ind_pipe,
+                    pipeline: blend_pipe,
                     translation: [0.0, 0.0, 0.5],
                     instanced: false,
                 },
                 UploadedDraw {
                     material: &green,
-                    pipeline: ind_pipe,
+                    pipeline: blend_pipe,
                     translation: [0.0, 0.0, 0.0],
                     instanced: false,
                 },
@@ -12579,12 +13392,738 @@ mod visual_tests {
         );
         let fb_px = center_pixel(&front_then_back);
         assert!(
-            fb_px[1] < 10 && fb_px[2] > 20,
-            "front->back order hides the back layer under depth write: {fb_px:?}"
+            fb_px[1] > 20 && fb_px[2] > 20,
+            "front->back order must also show both layers now that Blend does not write depth: {fb_px:?}"
         );
         assert_ne!(
             back_then_front, front_then_back,
-            "transparent result must be order dependent (no sorting)"
+            "alpha-over is not commutative; explicit draw order changes the result (this harness bypasses production sorting)"
+        );
+    }
+
+    /// P5.6.1: all four transparent pipeline variants create and render
+    /// through the production factory without validation errors, with the
+    /// matching sample count and cull mode.
+    #[test]
+    fn transparent_pipeline_variants_render_without_validation_errors() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!(
+                "Skipping transparent_pipeline_variants_render_without_validation_errors: no adapter"
+            );
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let mut data = uploaded_material_data();
+        data.base_color_factor = [0.0, 0.4, 1.0, 0.5];
+        data.alpha_mode = AlphaMode::Blend;
+        let material = uploaded_make_material(&ctx, &data);
+        let pipes = &ctx.pipelines;
+        let render =
+            |pipeline: &wgpu::RenderPipeline, sample_count: u32, reversed_winding: bool| {
+                let opts = UploadedRenderOpts {
+                    reversed_winding,
+                    ..UploadedRenderOpts::default()
+                };
+                center_pixel(&render_uploaded_material_with_pipeline(
+                    &ctx,
+                    &material,
+                    pipeline,
+                    sample_count,
+                    &opts,
+                ))
+            };
+        let back_1x = render(&pipes.transparent_pipeline_1x, 1, false);
+        let back_4x = render(&pipes.transparent_pipeline_4x, 4, false);
+        let no_cull_1x = render(&pipes.transparent_pipeline_no_cull_1x, 1, true);
+        let no_cull_4x = render(&pipes.transparent_pipeline_no_cull_4x, 4, true);
+        for (name, px) in [
+            ("1x back", back_1x),
+            ("4x back", back_4x),
+            ("1x no cull", no_cull_1x),
+            ("4x no cull", no_cull_4x),
+        ] {
+            assert!(
+                px[2] > 10 && px[3] > 100 && px[3] < 160,
+                "{name}: transparent draw must composite over clear: {px:?}"
+            );
+        }
+        assert!(
+            uploaded_max_channel_diff(back_1x, back_4x) <= 2,
+            "transparent 1x/4x back must agree: {back_1x:?} vs {back_4x:?}"
+        );
+        assert!(
+            uploaded_max_channel_diff(no_cull_1x, no_cull_4x) <= 2,
+            "transparent 1x/4x no-cull must agree: {no_cull_1x:?} vs {no_cull_4x:?}"
+        );
+    }
+
+    /// P5.6.1 test A: a near Blend draw does not write depth, so a far Blend
+    /// drawn afterwards still passes the LessEqual depth test and composites.
+    /// Low-level pipeline property, not final back-to-front ordering (P5.6.2).
+    #[test]
+    fn transparent_pipeline_does_not_write_depth() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping transparent_pipeline_does_not_write_depth: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let mut blue_data = uploaded_material_data();
+        blue_data.base_color_factor = [0.0, 0.0, 1.0, 0.5];
+        blue_data.alpha_mode = AlphaMode::Blend;
+        let blue = uploaded_make_material(&ctx, &blue_data);
+        let mut green_data = uploaded_material_data();
+        green_data.base_color_factor = [0.0, 1.0, 0.0, 0.5];
+        green_data.alpha_mode = AlphaMode::Blend;
+        let green = uploaded_make_material(&ctx, &green_data);
+        let blend_pipe = select_main_pipe(&ctx.pipelines, false, false, false, AlphaMode::Blend);
+        let pixels = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: blend_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: false,
+                },
+                UploadedDraw {
+                    material: &green,
+                    pipeline: blend_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: false,
+                },
+            ],
+        );
+        let px = center_pixel(&pixels);
+        assert!(
+            px[1] > 20 && px[2] > 20,
+            "far Blend drawn after near Blend must pass depth test and composite: {px:?}"
+        );
+        assert!(
+            px[3] > 150,
+            "both 0.5-alpha layers must accumulate alpha without depth rejection: {px:?}"
+        );
+    }
+
+    /// P5.6.1 test B: Blend keeps depth testing and Opaque keeps depth
+    /// writing. A far Blend behind an opaque caster stays hidden, while an
+    /// opaque object drawn after a near Blend still passes the depth test.
+    #[test]
+    fn transparent_pipeline_keeps_depth_testing() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping transparent_pipeline_keeps_depth_testing: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let mut red_data = uploaded_material_data();
+        red_data.base_color_factor = [1.0, 0.0, 0.0, 1.0];
+        let red = uploaded_make_material(&ctx, &red_data);
+        let mut blue_data = uploaded_material_data();
+        blue_data.base_color_factor = [0.0, 0.0, 1.0, 0.5];
+        blue_data.alpha_mode = AlphaMode::Blend;
+        let blue = uploaded_make_material(&ctx, &blue_data);
+        let blend_pipe = select_main_pipe(&ctx.pipelines, false, false, false, AlphaMode::Blend);
+        let inst_pipe = select_instanced_pipe(&ctx.pipelines, false, false);
+
+        // Opaque near, Blend far drawn after: opaque depth writes, so the
+        // Blend fails LessEqual and must not tint the opaque pixel.
+        let behind_opaque = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &red,
+                    pipeline: inst_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: true,
+                },
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: blend_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: false,
+                },
+            ],
+        );
+        let hidden_px = center_pixel(&behind_opaque);
+        assert!(
+            hidden_px[0] > 20 && hidden_px[2] < 10,
+            "Blend behind opaque must fail the depth test: {hidden_px:?}"
+        );
+
+        // Blend near drawn first then opaque far drawn second: because Blend
+        // did not write depth, the opaque passes LessEqual and overwrites.
+        let opaque_after = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: blend_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: false,
+                },
+                UploadedDraw {
+                    material: &red,
+                    pipeline: inst_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: true,
+                },
+            ],
+        );
+        let opaque_px = center_pixel(&opaque_after);
+        assert!(
+            opaque_px[0] > 20 && opaque_px[2] < 10,
+            "opaque drawn after near Blend must pass depth test and cover it: {opaque_px:?}"
+        );
+    }
+
+    /// P5.6.1 test C: alpha compositing matches the ALPHA_BLENDING equation on
+    /// the Rgba8Unorm test target within rounding tolerance. The expected
+    /// color is built from the separately read back opaque red and the Blend
+    /// over the transparent clear, so the check does not depend on exact
+    /// shading constants.
+    #[test]
+    fn transparent_pipeline_alpha_compositing() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping transparent_pipeline_alpha_compositing: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let mut red_data = uploaded_material_data();
+        red_data.base_color_factor = [1.0, 0.0, 0.0, 1.0];
+        let red = uploaded_make_material(&ctx, &red_data);
+        let mut blue_data = uploaded_material_data();
+        blue_data.base_color_factor = [0.0, 0.0, 1.0, 0.5];
+        blue_data.alpha_mode = AlphaMode::Blend;
+        let blue = uploaded_make_material(&ctx, &blue_data);
+        let blend_pipe = select_main_pipe(&ctx.pipelines, false, false, false, AlphaMode::Blend);
+        let inst_pipe = select_instanced_pipe(&ctx.pipelines, false, false);
+
+        let red_only = center_pixel(&render_uploaded_draw_sequence(
+            &ctx,
+            &[UploadedDraw {
+                material: &red,
+                pipeline: inst_pipe,
+                translation: [0.0, 0.0, 0.0],
+                instanced: true,
+            }],
+        ));
+        let blue_solo = center_pixel(&render_uploaded_draw_sequence(
+            &ctx,
+            &[UploadedDraw {
+                material: &blue,
+                pipeline: blend_pipe,
+                translation: [0.0, 0.0, 0.0],
+                instanced: false,
+            }],
+        ));
+        let composite = center_pixel(&render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &red,
+                    pipeline: inst_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: true,
+                },
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: blend_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: false,
+                },
+            ],
+        ));
+        assert!(red_only[0] > 20, "opaque red must be lit: {red_only:?}");
+        assert!(
+            blue_solo[2] > 10 && (110..=145).contains(&blue_solo[3]),
+            "solo 0.5-alpha blue over clear: {blue_solo:?}"
+        );
+        assert!(
+            composite[3] >= 250,
+            "0.5 alpha over alpha 1.0 must produce alpha 1.0: {composite:?}"
+        );
+        // src alpha = 0.5: rgb = 0.5 * blue + 0.5 * red. blue_solo already
+        // holds 0.5 * blue over the transparent clear, so rgb = blue_solo +
+        // 0.5 * red within 8-bit rounding and 1x sample quantization.
+        for channel in 0..3 {
+            let expected = blue_solo[channel] as f32 + red_only[channel] as f32 * 0.5;
+            let delta = (composite[channel] as f32 - expected).abs();
+            assert!(
+                delta <= 4.0,
+                "channel {channel}: composite {:?} vs expected {expected:.1} from red {:?} solo {:?}",
+                composite,
+                red_only,
+                blue_solo
+            );
+        }
+    }
+
+    // ---- P5.6.2 GPU readback tests: deterministic back-to-front Blend ----
+
+    struct SortedBlendSpec<'a> {
+        material: &'a MaterialAsset,
+        translation: Vec3,
+        mesh_key: (u64, u64),
+        material_key: (u64, u64),
+        entity_index: u64,
+    }
+
+    fn sorted_blend_spec<'a>(
+        material: &'a MaterialAsset,
+        translation: Vec3,
+        mesh_key: (u64, u64),
+        material_key: (u64, u64),
+        entity_index: u64,
+    ) -> SortedBlendSpec<'a> {
+        SortedBlendSpec {
+            material,
+            translation,
+            mesh_key,
+            material_key,
+            entity_index,
+        }
+    }
+
+    fn uploaded_blend_material(ctx: &UploadedRenderCtx, rgba: [f32; 4]) -> MaterialAsset {
+        let mut data = uploaded_material_data();
+        data.base_color_factor = rgba;
+        data.alpha_mode = AlphaMode::Blend;
+        uploaded_make_material(ctx, &data)
+    }
+
+    fn uploaded_opaque_material(ctx: &UploadedRenderCtx, rgba: [f32; 4]) -> MaterialAsset {
+        let mut data = uploaded_material_data();
+        data.base_color_factor = rgba;
+        data.alpha_mode = AlphaMode::Opaque;
+        uploaded_make_material(ctx, &data)
+    }
+
+    /// Production-equivalent Blend test path: runs the real pure sort
+    /// (`prepare_blend_draw_items` + `sort_blend_draw_items`) with the
+    /// offscreen harness camera (position (0,0,3), forward -Z), then draws
+    /// opaque prefix items in order and the sorted Blend items through the
+    /// production pipelines. Mirrors production draw order: opaque first,
+    /// sorted Blend afterwards. The camera is orthographic, so depth ordering
+    /// along -Z matches the sort depth exactly.
+    fn render_sorted_blend_scene(
+        ctx: &UploadedRenderCtx,
+        entries: &[SortedBlendSpec<'_>],
+        opaque_prefix: &[(&MaterialAsset, Vec3)],
+    ) -> Vec<u8> {
+        let bounds = MeshBounds {
+            min: [-1.0, -1.0, -0.5],
+            max: [1.0, 1.0, 0.5],
+        };
+        let camera_position = Vec3::new(0.0, 0.0, 3.0);
+        let camera_forward = Vec3::NEG_Z;
+        let instances: Vec<RenderableInstance> = entries
+            .iter()
+            .map(|entry| {
+                let entity = Entity::from_bits(
+                    (Entity::PLACEHOLDER.to_bits() & !0xffff_ffff)
+                        | (entry.entity_index.max(1) & 0xffff_ffff),
+                );
+                let (mesh_high, mesh_low) = entry.mesh_key;
+                let (material_high, material_low) = entry.material_key;
+                RenderableInstance {
+                    entity,
+                    renderable: Renderable {
+                        mesh: Handle::new(crate::asset_database::AssetId::from_u64_pair(
+                            mesh_high, mesh_low,
+                        )),
+                        material: Handle::new(crate::asset_database::AssetId::from_u64_pair(
+                            material_high,
+                            material_low,
+                        )),
+                    },
+                    global_transform: Mat4::from_translation(entry.translation),
+                    cast_shadows: true,
+                    receive_shadows: true,
+                }
+            })
+            .collect();
+        let mut items = prepare_blend_draw_items(
+            &instances,
+            |_| Some(bounds),
+            camera_position,
+            camera_forward,
+        );
+        sort_blend_draw_items(&mut items);
+        let material_by_entity: Vec<(u64, &MaterialAsset)> = instances
+            .iter()
+            .zip(entries.iter())
+            .map(|(instance, entry)| (instance.entity.to_bits(), entry.material))
+            .collect();
+        let opaque_pipe = select_main_pipe(&ctx.pipelines, false, false, false, AlphaMode::Opaque);
+        let blend_pipe = select_main_pipe(&ctx.pipelines, false, false, false, AlphaMode::Blend);
+        let mut draws: Vec<UploadedDraw> = opaque_prefix
+            .iter()
+            .map(|(material, translation)| UploadedDraw {
+                material,
+                pipeline: opaque_pipe,
+                translation: translation.to_array(),
+                instanced: false,
+            })
+            .collect();
+        draws.extend(items.iter().map(|item| {
+            let material = material_by_entity
+                .iter()
+                .find(|(bits, _)| *bits == item.entity_bits)
+                .expect("material for sorted item")
+                .1;
+            UploadedDraw {
+                material,
+                pipeline: blend_pipe,
+                translation: item.instance.global_transform.w_axis.truncate().to_array(),
+                instanced: false,
+            }
+        }));
+        render_uploaded_draw_sequence(ctx, &draws)
+    }
+
+    fn blend_expected_rgb(layers_far_to_near: &[[u8; 4]]) -> [f32; 3] {
+        // Each layer is an alpha-0.5 Blend over the transparent clear, so its
+        // solo pixel already carries 0.5 * color. Drawn far-to-near, every
+        // nearer layer halves the farther one: two layers give
+        // near_solo + 0.5 * far_solo, three give
+        // near_solo + 0.5 * mid_solo + 0.25 * far_solo.
+        let count = layers_far_to_near.len();
+        let mut color = [0.0f32; 3];
+        for (index, layer) in layers_far_to_near.iter().enumerate() {
+            let weight = 0.5f32.powi((count - 1 - index) as i32);
+            color[0] += weight * layer[0] as f32;
+            color[1] += weight * layer[1] as f32;
+            color[2] += weight * layer[2] as f32;
+        }
+        color
+    }
+
+    fn assert_rgb_close(actual: [u8; 4], expected: [f32; 3], tolerance: f32, label: &str) {
+        for channel in 0..3 {
+            let delta = (actual[channel] as f32 - expected[channel]).abs();
+            assert!(
+                delta <= tolerance,
+                "{label}: channel {channel} actual {actual:?} expected {expected:?} (delta {delta:.1})"
+            );
+        }
+    }
+
+    /// P5.6.2 test A+B: two overlapping Blend objects. Near-first snapshot is
+    /// sorted far-to-near; reversed snapshot gives the same image. The
+    /// composite matches the alpha-over formula, and differs from the wrong
+    /// near-first order.
+    #[test]
+    fn sorted_blend_two_objects_far_to_near_and_input_order_independent() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!(
+                "Skipping sorted_blend_two_objects_far_to_near_and_input_order_independent: no adapter"
+            );
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let green = uploaded_blend_material(&ctx, [0.0, 1.0, 0.0, 0.5]);
+        let blue = uploaded_blend_material(&ctx, [0.0, 0.0, 1.0, 0.5]);
+        let green_solo = center_pixel(&render_sorted_blend_scene(
+            &ctx,
+            &[sorted_blend_spec(
+                &green,
+                Vec3::new(0.0, 0.0, 0.0),
+                (1, 1),
+                (2, 2),
+                1,
+            )],
+            &[],
+        ));
+        let blue_solo = center_pixel(&render_sorted_blend_scene(
+            &ctx,
+            &[sorted_blend_spec(
+                &blue,
+                Vec3::new(0.0, 0.0, 0.5),
+                (1, 2),
+                (2, 2),
+                2,
+            )],
+            &[],
+        ));
+        // Snapshot lists the near object first; production sort must draw far first.
+        let near_first = render_sorted_blend_scene(
+            &ctx,
+            &[
+                sorted_blend_spec(&blue, Vec3::new(0.0, 0.0, 0.5), (1, 2), (2, 2), 2),
+                sorted_blend_spec(&green, Vec3::new(0.0, 0.0, 0.0), (1, 1), (2, 2), 1),
+            ],
+            &[],
+        );
+        let far_first = render_sorted_blend_scene(
+            &ctx,
+            &[
+                sorted_blend_spec(&green, Vec3::new(0.0, 0.0, 0.0), (1, 1), (2, 2), 1),
+                sorted_blend_spec(&blue, Vec3::new(0.0, 0.0, 0.5), (1, 2), (2, 2), 2),
+            ],
+            &[],
+        );
+        assert_eq!(
+            center_pixel(&near_first),
+            center_pixel(&far_first),
+            "reversed snapshot order must give the identical sorted result"
+        );
+        let px = center_pixel(&near_first);
+        let expected = blend_expected_rgb(&[green_solo, blue_solo]);
+        assert_rgb_close(px, expected, 5.0, "two-layer composite");
+        // Alpha accumulates: 0.5 over 0.5 over clear = 0.75 -> ~191.
+        assert!(
+            (180..=202).contains(&px[3]),
+            "composite alpha must be ~191: {px:?}"
+        );
+
+        // Explicit wrong order (near drawn first) must differ, proving the
+        // sorted order is what produced the composite above.
+        let blend_pipe = select_main_pipe(&ctx.pipelines, false, false, false, AlphaMode::Blend);
+        let wrong = render_uploaded_draw_sequence(
+            &ctx,
+            &[
+                UploadedDraw {
+                    material: &blue,
+                    pipeline: blend_pipe,
+                    translation: [0.0, 0.0, 0.5],
+                    instanced: false,
+                },
+                UploadedDraw {
+                    material: &green,
+                    pipeline: blend_pipe,
+                    translation: [0.0, 0.0, 0.0],
+                    instanced: false,
+                },
+            ],
+        );
+        let wrong_px = center_pixel(&wrong);
+        assert_ne!(
+            wrong_px, px,
+            "unsorted near-first order must differ from sorted result"
+        );
+        assert_rgb_close(
+            wrong_px,
+            blend_expected_rgb(&[blue_solo, green_solo]),
+            5.0,
+            "unsorted order sanity",
+        );
+    }
+
+    /// P5.6.2 test C: three overlapping Blend objects with shuffled snapshot
+    /// order compose in strict far-to-near order.
+    #[test]
+    fn sorted_blend_three_objects_compose_expected_order() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping sorted_blend_three_objects_compose_expected_order: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let red = uploaded_blend_material(&ctx, [1.0, 0.0, 0.0, 0.5]);
+        let green = uploaded_blend_material(&ctx, [0.0, 1.0, 0.0, 0.5]);
+        let blue = uploaded_blend_material(&ctx, [0.0, 0.0, 1.0, 0.5]);
+        let solo = |material: &MaterialAsset, z: f32, mesh_low: u64, entity: u64| {
+            center_pixel(&render_sorted_blend_scene(
+                &ctx,
+                &[sorted_blend_spec(
+                    material,
+                    Vec3::new(0.0, 0.0, z),
+                    (1, mesh_low),
+                    (2, 2),
+                    entity,
+                )],
+                &[],
+            ))
+        };
+        let red_solo = solo(&red, -0.5, 1, 1);
+        let green_solo = solo(&green, 0.0, 2, 2);
+        let blue_solo = solo(&blue, 0.5, 3, 3);
+        // Shuffled snapshot: near, far, middle.
+        let shuffled = render_sorted_blend_scene(
+            &ctx,
+            &[
+                sorted_blend_spec(&blue, Vec3::new(0.0, 0.0, 0.5), (1, 3), (2, 2), 3),
+                sorted_blend_spec(&red, Vec3::new(0.0, 0.0, -0.5), (1, 1), (2, 2), 1),
+                sorted_blend_spec(&green, Vec3::new(0.0, 0.0, 0.0), (1, 2), (2, 2), 2),
+            ],
+            &[],
+        );
+        let reversed = render_sorted_blend_scene(
+            &ctx,
+            &[
+                sorted_blend_spec(&green, Vec3::new(0.0, 0.0, 0.0), (1, 2), (2, 2), 2),
+                sorted_blend_spec(&red, Vec3::new(0.0, 0.0, -0.5), (1, 1), (2, 2), 1),
+                sorted_blend_spec(&blue, Vec3::new(0.0, 0.0, 0.5), (1, 3), (2, 2), 3),
+            ],
+            &[],
+        );
+        assert_eq!(
+            shuffled, reversed,
+            "three-layer output must be input-order independent"
+        );
+        let px = center_pixel(&shuffled);
+        let expected = blend_expected_rgb(&[red_solo, green_solo, blue_solo]);
+        assert_rgb_close(px, expected, 6.0, "three-layer composite");
+        // 1 - 0.5^3 = 0.875 -> ~223.
+        assert!(
+            (212..=234).contains(&px[3]),
+            "three-layer alpha must be ~223: {px:?}"
+        );
+    }
+
+    /// P5.6.2 test D: Opaque keeps depth writing; Blend behind Opaque stays
+    /// hidden; Blend in front of Opaque composites over it.
+    #[test]
+    fn sorted_blend_with_opaque_depth_interaction() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping sorted_blend_with_opaque_depth_interaction: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let red = uploaded_opaque_material(&ctx, [1.0, 0.0, 0.0, 1.0]);
+        let blue = uploaded_blend_material(&ctx, [0.0, 0.0, 1.0, 0.5]);
+        let red_solo = center_pixel(&render_sorted_blend_scene(
+            &ctx,
+            &[],
+            &[(&red, Vec3::new(0.0, 0.0, 0.0))],
+        ));
+        let blue_solo = center_pixel(&render_sorted_blend_scene(
+            &ctx,
+            &[sorted_blend_spec(
+                &blue,
+                Vec3::new(0.0, 0.0, 0.5),
+                (1, 1),
+                (2, 2),
+                1,
+            )],
+            &[],
+        ));
+        // Opaque near (z=0.5) writes depth; Blend far (z=0.0) drawn later by the
+        // sorted Blend loop must fail LessEqual and leave the opaque pixel.
+        let hidden = render_sorted_blend_scene(
+            &ctx,
+            &[sorted_blend_spec(
+                &blue,
+                Vec3::new(0.0, 0.0, 0.0),
+                (1, 1),
+                (2, 2),
+                1,
+            )],
+            &[(&red, Vec3::new(0.0, 0.0, 0.5))],
+        );
+        let hidden_px = center_pixel(&hidden);
+        assert!(
+            hidden_px[0] > 20 && hidden_px[2] < 10,
+            "Blend behind Opaque must stay hidden: {hidden_px:?}"
+        );
+        // Opaque far (z=0.0), Blend near (z=0.5): composite over opaque.
+        let front = render_sorted_blend_scene(
+            &ctx,
+            &[sorted_blend_spec(
+                &blue,
+                Vec3::new(0.0, 0.0, 0.5),
+                (1, 1),
+                (2, 2),
+                1,
+            )],
+            &[(&red, Vec3::new(0.0, 0.0, 0.0))],
+        );
+        let front_px = center_pixel(&front);
+        assert!(
+            front_px[0] > 20 && front_px[2] > 20,
+            "Blend in front of Opaque must composite: {front_px:?}"
+        );
+        assert!(
+            front_px[3] >= 250,
+            "opaque alpha must stay 1.0: {front_px:?}"
+        );
+        let expected = [
+            blue_solo[0] as f32 + 0.5 * red_solo[0] as f32,
+            blue_solo[1] as f32 + 0.5 * red_solo[1] as f32,
+            blue_solo[2] as f32 + 0.5 * red_solo[2] as f32,
+        ];
+        assert_rgb_close(front_px, expected, 5.0, "Blend over Opaque");
+    }
+
+    /// P5.6.2 test E: equal-depth Blend items use the full 128-bit mesh
+    /// AssetId tie-break (same high 64 bits, different low 64 bits), so the
+    /// result is deterministic for both input orders and independent of
+    /// `Handle::id()`.
+    #[test]
+    fn sorted_blend_equal_depth_tie_break_is_deterministic() {
+        let Some((device, queue)) = try_gpu_test_device() else {
+            eprintln!("Skipping sorted_blend_equal_depth_tie_break_is_deterministic: no adapter");
+            return;
+        };
+        let ctx = uploaded_render_ctx(&device, &queue, include_str!("shader_standard.wgsl"));
+        let blue = uploaded_blend_material(&ctx, [0.0, 0.0, 1.0, 0.5]);
+        let green = uploaded_blend_material(&ctx, [0.0, 1.0, 0.0, 0.5]);
+        let mesh_a = Handle::<MeshAsset>::new(crate::asset_database::AssetId::from_u64_pair(
+            0x1234_5678_9abc_def0,
+            10,
+        ));
+        let mesh_b = Handle::<MeshAsset>::new(crate::asset_database::AssetId::from_u64_pair(
+            0x1234_5678_9abc_def0,
+            20,
+        ));
+        assert_eq!(
+            mesh_a.id(),
+            mesh_b.id(),
+            "test requires equal Handle::id high half"
+        );
+        assert_ne!(full_asset_id_u128(mesh_a), full_asset_id_u128(mesh_b));
+        let blue_solo = center_pixel(&render_sorted_blend_scene(
+            &ctx,
+            &[sorted_blend_spec(
+                &blue,
+                Vec3::ZERO,
+                (0x1234_5678_9abc_def0, 10),
+                (2, 2),
+                1,
+            )],
+            &[],
+        ));
+        let green_solo = center_pixel(&render_sorted_blend_scene(
+            &ctx,
+            &[sorted_blend_spec(
+                &green,
+                Vec3::ZERO,
+                (0x1234_5678_9abc_def0, 20),
+                (2, 2),
+                2,
+            )],
+            &[],
+        ));
+        // Mesh A (low 10) sorts before mesh B (low 20): A drawn first, B over it.
+        let forward = render_sorted_blend_scene(
+            &ctx,
+            &[
+                sorted_blend_spec(&blue, Vec3::ZERO, (0x1234_5678_9abc_def0, 10), (2, 2), 1),
+                sorted_blend_spec(&green, Vec3::ZERO, (0x1234_5678_9abc_def0, 20), (2, 2), 2),
+            ],
+            &[],
+        );
+        let reversed = render_sorted_blend_scene(
+            &ctx,
+            &[
+                sorted_blend_spec(&green, Vec3::ZERO, (0x1234_5678_9abc_def0, 20), (2, 2), 2),
+                sorted_blend_spec(&blue, Vec3::ZERO, (0x1234_5678_9abc_def0, 10), (2, 2), 1),
+            ],
+            &[],
+        );
+        assert_eq!(
+            forward, reversed,
+            "tie-break result must not depend on input order"
+        );
+        let px = center_pixel(&forward);
+        let expected = blend_expected_rgb(&[blue_solo, green_solo]);
+        assert_rgb_close(px, expected, 5.0, "equal-depth tie-break order");
+        // The opposite order would put blue over green; ensure the test can
+        // tell the two orders apart.
+        assert_ne!(blue_solo, green_solo);
+        let expected_wrong = blend_expected_rgb(&[green_solo, blue_solo]);
+        let blue_over_green = expected_wrong;
+        assert!(
+            (px[2] as f32 - blue_over_green[2]).abs() > 5.0,
+            "tie-break order must be distinguishable: actual {px:?}, opposite {blue_over_green:?}"
         );
     }
 
@@ -13264,22 +14803,32 @@ fn select_shadow_pipe(alpha_mode: AlphaMode, double_sided: bool) -> ShadowPipeKi
 }
 
 /// Which main-pass pipeline a material draws with. Wireframe wins
-/// (its variants are already no-cull), then double-sided materials
-/// take the no-cull variants so their back faces reach the shader's
-/// normal flip; everything else takes the normal Back-cull variants.
-/// `msaa4` selects the 4x sample-count variants. Pure so the
-/// msaa×wireframe×sidedness matrix is unit-testable.
+/// (its variants are already no-cull), then Blend materials take the
+/// P5.6.1 transparent variants (depth test on, depth write off);
+/// Opaque and Mask keep the original shared pipelines. Double-sided
+/// materials take the no-cull variants so their back faces reach the
+/// shader's normal flip. `msaa4` selects the 4x sample-count variants
+/// (MSAA 2x uses the 4x pipelines, matching the renderer's msaa4 rule).
+/// Pure so the msaa×wireframe×alpha×sidedness matrix is unit-testable.
 pub(crate) fn select_main_pipe<'a>(
     pipes: &'a MaterialPipelines,
     msaa4: bool,
     wireframe: bool,
     double_sided: bool,
+    alpha_mode: AlphaMode,
 ) -> &'a wgpu::RenderPipeline {
     if wireframe {
         if msaa4 {
             &pipes.wireframe_pipeline_4x
         } else {
             &pipes.wireframe_pipeline_1x
+        }
+    } else if alpha_mode == AlphaMode::Blend {
+        match (msaa4, double_sided) {
+            (true, true) => &pipes.transparent_pipeline_no_cull_4x,
+            (true, false) => &pipes.transparent_pipeline_4x,
+            (false, true) => &pipes.transparent_pipeline_no_cull_1x,
+            (false, false) => &pipes.transparent_pipeline_1x,
         }
     } else if double_sided {
         if msaa4 {
@@ -13326,6 +14875,13 @@ pub(crate) fn create_material_pipelines(
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
     };
+    let transparent_depth_stencil = wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: false,
+        depth_compare: wgpu::CompareFunction::LessEqual,
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    };
     let color_targets = [Some(wgpu::ColorTargetState {
         format,
         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -13340,43 +14896,76 @@ pub(crate) fn create_material_pipelines(
         unclipped_depth: false,
         conservative: false,
     };
-    let create_scene_pipeline = |label, primitive, sample_count| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Vertex::layout()],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_main"),
-                targets: &color_targets,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive,
-            depth_stencil: Some(depth_stencil.clone()),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview: None,
-            cache: None,
-        })
-    };
-    let pipeline_1x = create_scene_pipeline("scene pipeline 1x", primitive, 1);
-    let pipeline_4x = create_scene_pipeline("scene pipeline 4x", primitive, 4);
+    let create_scene_pipeline =
+        |label, primitive, sample_count, depth_stencil: &wgpu::DepthStencilState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Vertex::layout()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    targets: &color_targets,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive,
+                depth_stencil: Some(depth_stencil.clone()),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            })
+        };
+    let pipeline_1x = create_scene_pipeline("scene pipeline 1x", primitive, 1, &depth_stencil);
+    let pipeline_4x = create_scene_pipeline("scene pipeline 4x", primitive, 4, &depth_stencil);
     let pipeline_no_cull_primitive = wgpu::PrimitiveState {
         cull_mode: None,
         ..primitive
     };
-    let pipeline_no_cull_1x =
-        create_scene_pipeline("scene pipeline no cull 1x", pipeline_no_cull_primitive, 1);
-    let pipeline_no_cull_4x =
-        create_scene_pipeline("scene pipeline no cull 4x", pipeline_no_cull_primitive, 4);
+    let pipeline_no_cull_1x = create_scene_pipeline(
+        "scene pipeline no cull 1x",
+        pipeline_no_cull_primitive,
+        1,
+        &depth_stencil,
+    );
+    let pipeline_no_cull_4x = create_scene_pipeline(
+        "scene pipeline no cull 4x",
+        pipeline_no_cull_primitive,
+        4,
+        &depth_stencil,
+    );
+    let transparent_pipeline_1x = create_scene_pipeline(
+        "transparent pipeline 1x",
+        primitive,
+        1,
+        &transparent_depth_stencil,
+    );
+    let transparent_pipeline_4x = create_scene_pipeline(
+        "transparent pipeline 4x",
+        primitive,
+        4,
+        &transparent_depth_stencil,
+    );
+    let transparent_pipeline_no_cull_1x = create_scene_pipeline(
+        "transparent pipeline no cull 1x",
+        pipeline_no_cull_primitive,
+        1,
+        &transparent_depth_stencil,
+    );
+    let transparent_pipeline_no_cull_4x = create_scene_pipeline(
+        "transparent pipeline no cull 4x",
+        pipeline_no_cull_primitive,
+        4,
+        &transparent_depth_stencil,
+    );
     let wireframe_primitive = wgpu::PrimitiveState {
         topology: wgpu::PrimitiveTopology::TriangleList,
         strip_index_format: None,
@@ -13386,10 +14975,18 @@ pub(crate) fn create_material_pipelines(
         unclipped_depth: false,
         conservative: false,
     };
-    let wireframe_pipeline_1x =
-        create_scene_pipeline("wireframe pipeline 1x", wireframe_primitive, 1);
-    let wireframe_pipeline_4x =
-        create_scene_pipeline("wireframe pipeline 4x", wireframe_primitive, 4);
+    let wireframe_pipeline_1x = create_scene_pipeline(
+        "wireframe pipeline 1x",
+        wireframe_primitive,
+        1,
+        &depth_stencil,
+    );
+    let wireframe_pipeline_4x = create_scene_pipeline(
+        "wireframe pipeline 4x",
+        wireframe_primitive,
+        4,
+        &depth_stencil,
+    );
     let instance_attrs = instance_vertex_attributes();
     let instance_vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<InstanceRaw>() as u64,
@@ -13446,6 +15043,10 @@ pub(crate) fn create_material_pipelines(
         pipeline_instanced_no_cull_1x,
         pipeline_instanced_4x,
         pipeline_instanced_no_cull_4x,
+        transparent_pipeline_1x,
+        transparent_pipeline_no_cull_1x,
+        transparent_pipeline_4x,
+        transparent_pipeline_no_cull_4x,
     }
 }
 
@@ -13766,6 +15367,13 @@ pub struct Renderer {
     pub frame_instanced_fallback_batches: u32,
     pub frame_instanced_fallback_objects: u64,
     pub frame_visible: u32,
+    /// P5.6.2 transparent-path counters for the last `render_scene` call:
+    /// `visible_items` = visible Blend instances routed to the sorted queue;
+    /// `sort_items` = items passed through the shared sort; `draw_calls` =
+    /// successful Blend individual draws. All zero in wireframe mode.
+    pub frame_transparent_visible_items: u32,
+    pub frame_transparent_sort_items: u32,
+    pub frame_transparent_draw_calls: u32,
     /// P5.5.0 benchmark instrumentation: counters describing the most
     /// recent `render_scene_to_viewport` call. `viewport_candidates` is
     /// the snapshot renderable count; `viewport_culled` counts frustum
@@ -13783,6 +15391,11 @@ pub struct Renderer {
     pub viewport_instanced_chunks: u32,
     pub viewport_instanced_fallback_batches: u32,
     pub viewport_instanced_fallback_objects: u64,
+    /// P5.6.2 transparent-path counters for the last
+    /// `render_scene_to_viewport` call (same semantics as `frame_*`).
+    pub viewport_transparent_visible_items: u32,
+    pub viewport_transparent_sort_items: u32,
+    pub viewport_transparent_draw_calls: u32,
     /// P5.5.2: zeroed per-instance bind group bound as group 1 for
     /// instanced draws (vs_instanced does not read model_data; the shared
     /// explicit pipeline layout still declares group 1).
@@ -13819,6 +15432,10 @@ pub struct Renderer {
     pub perf_shadow_collect_ns: u64,
     pub perf_shadow_encode_ns: u64,
     pub perf_draw_encode_ns: u64,
+    /// P5.6.2 CPU time for Blend sort-key preparation + sort (key build is
+    /// linear, sort is O(n log n)). Only filled when `perf_instrumentation`
+    /// is enabled; separate from batch prep, submission and GPU time.
+    pub perf_transparent_sort_ns: u64,
     /// P5.5.5 shadow metric semantics: the `shadow_*` counters describe the
     /// last actual shadow encode. These flags say what the most recent render
     /// call did: execute the shadow pass or reuse the persistent cached map.
@@ -16038,6 +17655,9 @@ impl Renderer {
             frame_instanced_chunks: 0,
             frame_instanced_fallback_batches: 0,
             frame_instanced_fallback_objects: 0,
+            frame_transparent_visible_items: 0,
+            frame_transparent_sort_items: 0,
+            frame_transparent_draw_calls: 0,
             viewport_draw_calls: 0,
             viewport_triangles: 0,
             viewport_candidates: 0,
@@ -16049,6 +17669,9 @@ impl Renderer {
             viewport_instanced_chunks: 0,
             viewport_instanced_fallback_batches: 0,
             viewport_instanced_fallback_objects: 0,
+            viewport_transparent_visible_items: 0,
+            viewport_transparent_sort_items: 0,
+            viewport_transparent_draw_calls: 0,
             dummy_model_bind_group,
             main_instance_buffer: None,
             main_instance_capacity: 0,
@@ -16069,6 +17692,7 @@ impl Renderer {
             perf_shadow_collect_ns: 0,
             perf_shadow_encode_ns: 0,
             perf_draw_encode_ns: 0,
+            perf_transparent_sort_ns: 0,
             shadow_pass_executed_this_frame: false,
             shadow_cache_hit_this_frame: false,
             shadow_encode_serial: 0,
@@ -16648,10 +18272,18 @@ impl Renderer {
         let shadow_state_matches = self.shadow_state.as_ref().is_some_and(|state| {
             state.matches(snapshot, self.shadow_quality, material_fingerprint)
         });
+        let model_state_matches = self
+            .shadow_state
+            .as_ref()
+            .is_some_and(|state| state.renderables == snapshot.renderables);
         if !shadow_state_matches {
             self.record_shadow_state(snapshot, material_fingerprint);
             self.shadow_pass_encoded = false;
             self.last_light_uniform = None;
+        } else if !model_state_matches {
+            if let Some(state) = self.shadow_state.as_mut() {
+                state.refresh_renderables(snapshot);
+            }
         }
 
         let aspect = self.window_size.width as f32 / self.window_size.height.max(1) as f32;
@@ -16678,11 +18310,13 @@ impl Renderer {
 
         // Upload/update the per-entity model uniform for every renderable so the
         // main surface pass can draw even before the editor viewport pass runs.
-        // A matching shadow state implies the renderables and transforms are
-        // unchanged, so their model buffers are already current. Deferred
-        // uploads invalidate the state when they are applied, which re-enables
-        // this pass for the frame that needs it.
-        if !shadow_state_matches {
+        // A matching model state implies the renderables, transforms and
+        // `receive_shadows` flags are unchanged, so their model buffers are
+        // already current. Receive-only edits keep the shadow map cached but
+        // still sync the color model buffers. Deferred uploads invalidate the
+        // state when they are applied, which re-enables this pass for the
+        // frame that needs it.
+        if !model_state_matches {
             for instance in &snapshot.renderables {
                 self.sync_model_buffer(
                     instance.entity,
@@ -17323,6 +18957,7 @@ impl Renderer {
                         false,
                         false,
                         material.double_sided,
+                        material.alpha_mode,
                     ));
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);
                     pass.set_bind_group(1, model_group, &[]);
@@ -17605,6 +19240,7 @@ impl Renderer {
         self.perf_shadow_collect_ns = 0;
         self.perf_shadow_encode_ns = 0;
         self.perf_draw_encode_ns = 0;
+        self.perf_transparent_sort_ns = 0;
         self.shadow_pass_executed_this_frame = false;
         self.shadow_cache_hit_this_frame = false;
         self.main_instance_active_instances = 0;
@@ -17636,6 +19272,7 @@ impl Renderer {
             msaa4,
             self.wireframe_mode,
             material.double_sided,
+            material.alpha_mode,
         );
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -17683,6 +19320,91 @@ impl Renderer {
         pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
         true
+    }
+
+    /// P5.6.2: single source of truth for path draw lists used by both
+    /// `render_scene` (Main surface) and `render_scene_to_viewport`. Blend is
+    /// sorted by the shared pure function; Opaque/Mask stay in the existing
+    /// batch/fallback flow; wireframe keeps its diagnostic snapshot order.
+    fn prepare_path_draw_lists(
+        &mut self,
+        visible: Vec<RenderableInstance>,
+        camera_position: Vec3,
+        camera_forward: Vec3,
+    ) -> PathDrawLists {
+        use crate::gltf_importer::AlphaMode;
+        let mut candidates = Vec::new();
+        let mut individuals = Vec::new();
+        let mut blend_instances = Vec::new();
+        if self.wireframe_mode {
+            // Diagnostic wireframe: every visible instance stays an individual
+            // in snapshot order; Blend is not sorted and transparent counters
+            // stay zero for this mode.
+            if self.reference_individual {
+                individuals = visible;
+            } else {
+                let t_partition = self.perf_instrumentation.then(Instant::now);
+                let partitioned = partition_visible_instances(&visible, true, |handle| {
+                    self.material_assets.get(handle).map(|m| m.alpha_mode)
+                });
+                if let Some(t) = t_partition {
+                    self.perf_batch_prep_ns = self
+                        .perf_batch_prep_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                }
+                candidates = partitioned.0;
+                individuals = partitioned.1;
+            }
+        } else if self.reference_individual {
+            // Reference mode draws every visible item individually, but uses
+            // the same Blend membership, depth, tie-break, order and transparent
+            // pipelines as production. Opaque/Mask keep snapshot order.
+            for instance in visible {
+                let is_blend = self
+                    .material_assets
+                    .get(instance.renderable.material)
+                    .is_some_and(|material| material.alpha_mode == AlphaMode::Blend);
+                if is_blend {
+                    blend_instances.push(instance);
+                } else {
+                    individuals.push(instance);
+                }
+            }
+        } else {
+            let t_partition = self.perf_instrumentation.then(Instant::now);
+            let partitioned = partition_visible_instances(&visible, false, |handle| {
+                self.material_assets.get(handle).map(|m| m.alpha_mode)
+            });
+            if let Some(t) = t_partition {
+                self.perf_batch_prep_ns = self
+                    .perf_batch_prep_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            candidates = partitioned.0;
+            blend_instances = partitioned.1;
+        }
+        let mut blend_items = Vec::new();
+        if !self.wireframe_mode {
+            let t_sort = self.perf_instrumentation.then(Instant::now);
+            let mut items = prepare_blend_draw_items(
+                &blend_instances,
+                |handle| self.mesh_assets.get(handle).map(|mesh| mesh.bounds),
+                camera_position,
+                camera_forward,
+            );
+            sort_blend_draw_items(&mut items);
+            if let Some(t) = t_sort {
+                self.perf_transparent_sort_ns = self
+                    .perf_transparent_sort_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            }
+            blend_items = items;
+        }
+        PathDrawLists {
+            candidates,
+            individuals,
+            blend_items,
+        }
     }
 
     pub fn render_scene_to_viewport(
@@ -17976,23 +19698,14 @@ impl Renderer {
             let mut fallback_batches = 0u32;
             let mut fallback_objects = 0u64;
 
-            // Partition visible instances through the shared production helper
-            // (same ordering semantics as the main surface path).
-            let (candidates, individuals) = if self.reference_individual {
-                (Vec::new(), visible)
-            } else {
-                let t_batch = self.perf_instrumentation.then(Instant::now);
-                let partitioned =
-                    partition_visible_instances(&visible, self.wireframe_mode, |handle| {
-                        self.material_assets.get(handle).map(|m| m.alpha_mode)
-                    });
-                if let Some(t) = t_batch {
-                    self.perf_batch_prep_ns = self
-                        .perf_batch_prep_ns
-                        .saturating_add(t.elapsed().as_nanos() as u64);
-                }
-                partitioned
-            };
+            // P5.6.2: shared partition + deterministic Blend sort for both
+            // render paths (Main and Viewport).
+            let (sort_position, sort_forward) = viewport_sort_basis(camera);
+            let PathDrawLists {
+                candidates,
+                individuals,
+                blend_items,
+            } = self.prepare_path_draw_lists(visible, sort_position, sort_forward);
 
             if !candidates.is_empty() {
                 let t_batch = self.perf_instrumentation.then(Instant::now);
@@ -18186,6 +19899,20 @@ impl Renderer {
                     viewport_visible = viewport_visible.saturating_add(1);
                 }
             }
+            let transparent_visible_items = blend_items.len().min(u32::MAX as usize) as u32;
+            let transparent_sort_items = blend_items.len().min(u32::MAX as usize) as u32;
+            let mut transparent_draw_calls = 0u32;
+            for item in &blend_items {
+                if let Some((index_count, _vertex_count)) =
+                    self.draw_one_individual(&mut pass, &item.instance, msaa4)
+                {
+                    viewport_draw_calls = viewport_draw_calls.saturating_add(1);
+                    viewport_triangles =
+                        viewport_triangles.saturating_add(u64::from(index_count) / 3);
+                    viewport_visible = viewport_visible.saturating_add(1);
+                    transparent_draw_calls = transparent_draw_calls.saturating_add(1);
+                }
+            }
             viewport_visible =
                 viewport_visible.saturating_add(instanced_objects.min(u64::from(u32::MAX)) as u32);
 
@@ -18203,6 +19930,9 @@ impl Renderer {
             self.viewport_instanced_chunks = instanced_chunks;
             self.viewport_instanced_fallback_batches = fallback_batches;
             self.viewport_instanced_fallback_objects = fallback_objects;
+            self.viewport_transparent_visible_items = transparent_visible_items;
+            self.viewport_transparent_sort_items = transparent_sort_items;
+            self.viewport_transparent_draw_calls = transparent_draw_calls;
         }
         self.queue.submit([encoder.finish()]);
         self.viewport_view.clone()
@@ -18892,20 +20622,16 @@ impl Renderer {
         let mut fallback_batches = 0u32;
         let mut fallback_objects = 0u64;
 
-        let (candidates, individuals) = if self.reference_individual {
-            (Vec::new(), visible)
-        } else {
-            let t_batch = self.perf_instrumentation.then(Instant::now);
-            let partitioned =
-                partition_visible_instances(&visible, self.wireframe_mode, |handle| {
-                    self.material_assets.get(handle).map(|m| m.alpha_mode)
-                });
-            if let Some(t) = t_batch {
-                self.perf_batch_prep_ns = self
-                    .perf_batch_prep_ns
-                    .saturating_add(t.elapsed().as_nanos() as u64);
-            }
-            partitioned
+        // P5.6.2: shared partition + deterministic Blend sort for both
+        // render paths (Main and Viewport).
+        let PathDrawLists {
+            candidates,
+            individuals,
+            blend_items,
+        } = {
+            let (sort_position, sort_forward) =
+                main_sort_basis(self.camera_position, self.camera_target);
+            self.prepare_path_draw_lists(visible, sort_position, sort_forward)
         };
 
         if !candidates.is_empty() {
@@ -19093,6 +20819,22 @@ impl Renderer {
                 vertices = vertices.saturating_add(vertex_count as u64);
             }
         }
+        let transparent_visible_items = blend_items.len().min(u32::MAX as usize) as u32;
+        let transparent_sort_items = blend_items.len().min(u32::MAX as usize) as u32;
+        let mut transparent_draw_calls = 0u32;
+        for item in &blend_items {
+            if let Some((index_count, vertex_count)) =
+                self.draw_one_individual(&mut pass, &item.instance, msaa4)
+            {
+                draw_calls = draw_calls.saturating_add(1);
+                triangles = triangles.saturating_add((index_count / 3) as u32 as u64);
+                vertices = vertices.saturating_add(vertex_count as u64);
+                transparent_draw_calls = transparent_draw_calls.saturating_add(1);
+            }
+        }
+        self.frame_transparent_visible_items = transparent_visible_items;
+        self.frame_transparent_sort_items = transparent_sort_items;
+        self.frame_transparent_draw_calls = transparent_draw_calls;
         self.frame_instanced_batches = self
             .frame_instanced_batches
             .saturating_add(instanced_batches);
