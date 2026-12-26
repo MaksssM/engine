@@ -670,6 +670,11 @@ impl EngineApp {
         if let Some(editor) = self.editor.as_mut() {
             editor.apply_view_camera(&mut self.ecs.world);
         }
+        // P5.7.1: drain confirmed asset deletions queued by the editor
+        // before renderer preparation and ECS resolution for this frame.
+        if let (Some(editor), Some(renderer)) = (self.editor.as_mut(), self.renderer.as_mut()) {
+            editor.drain_gpu_unloads_to(renderer);
+        }
         // Resolve MeshFilter/MeshRenderer refs and upload on demand
         // BEFORE snapshot extraction, so entities spawned or edited
         // this frame (scene load, undo, gizmo/panel edits) render

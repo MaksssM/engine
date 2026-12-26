@@ -331,6 +331,16 @@ impl GpuResourceRegistry {
         self.entries.get(&asset_id)
     }
 
+    /// Whether an upload result at `revision` may replace the current GPU
+    /// state for `asset_id`. A late result for an older revision must never
+    /// overwrite a newer registered revision; equal or newer revisions stay
+    /// valid replacement uploads (P5.7.1, late upload protection).
+    pub fn accepts_upload_revision(&self, asset_id: AssetId, revision: u64) -> bool {
+        self.entries
+            .get(&asset_id)
+            .is_none_or(|entry| revision >= entry.revision)
+    }
+
     /// Register or update an uploaded GPU resource
     pub fn register_upload(
         &mut self,
@@ -729,6 +739,41 @@ mod tests {
         // Test loading the asset
         let loaded = manager.get::<TestAsset>(handle).unwrap();
         assert_eq!(loaded.value, 42);
+    }
+
+    #[test]
+    fn gpu_resource_registry_remove_drops_entry_and_keeps_cumulative_counters() {
+        let mut registry = GpuResourceRegistry::new();
+        let asset_id = AssetId::new();
+        registry.register_upload(asset_id, 1, GpuResourceKind::Mesh, 1001, 4096);
+        registry.record_uploaded_mesh();
+        registry.record_cache_miss();
+        registry.mark_stale(asset_id);
+
+        let removed = registry.remove(asset_id).expect("entry must be removed");
+        assert_eq!(removed.asset_id, asset_id);
+        assert!(registry.get(asset_id).is_none());
+        assert!(!registry.is_up_to_date(asset_id, 1));
+        assert_eq!(registry.total_gpu_memory(), 0);
+        assert_eq!(registry.count_by_status(GpuResourceStatus::Stale), 0);
+        // Cumulative statistics keep their meaning after removal.
+        let stats = registry.stats();
+        assert_eq!(stats.uploaded_meshes, 1);
+        assert_eq!(stats.cache_misses, 1);
+        assert_eq!(stats.stale_count, 0);
+        assert!(registry.remove(asset_id).is_none());
+    }
+
+    #[test]
+    fn gpu_resource_registry_rejects_stale_upload_revision_only() {
+        let mut registry = GpuResourceRegistry::new();
+        let asset_id = AssetId::new();
+        assert!(registry.accepts_upload_revision(asset_id, 1));
+
+        registry.register_upload(asset_id, 2, GpuResourceKind::Texture, 7, 16);
+        assert!(!registry.accepts_upload_revision(asset_id, 1));
+        assert!(registry.accepts_upload_revision(asset_id, 2));
+        assert!(registry.accepts_upload_revision(asset_id, 3));
     }
 
     #[test]

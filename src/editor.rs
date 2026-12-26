@@ -1344,12 +1344,15 @@ fn rename_imported_source_impl(
 /// stored payload fails, registry entries are restored and an
 /// explicit error is returned (already-removed payloads are NOT
 /// restored; reimport repopulates them). Live scene ref strings are NOT rewritten вЂ” they simply
-/// become unresolved. Returns the number of removed registry assets.
+/// become unresolved. Returns the ids of registry assets that were actually
+/// removed (confirmed by both registry removal and payload removal); on any
+/// error or rollback the registry entries are restored and `Err` is returned
+/// with no confirmed ids.
 pub(crate) fn delete_imported_source(
     registry: &mut crate::asset_database::AssetRegistry,
     storage: &mut crate::asset_storage::AssetStorage,
     source: &Path,
-) -> Result<usize, String> {
+) -> Result<Vec<crate::asset_database::AssetId>, String> {
     use crate::asset_database::{
         AssetType, RootMatch, match_model_roots_at, normalize_source_path,
     };
@@ -1367,7 +1370,7 @@ pub(crate) fn delete_imported_source(
                     .trim_end_matches('/')
                     .to_string();
                 if source_norm.is_empty() {
-                    return Ok(0);
+                    return Ok(Vec::new());
                 }
                 let mut affected: HashSet<crate::asset_database::AssetId> = HashSet::new();
                 for root in registry.get_by_type(AssetType::Model) {
@@ -1432,7 +1435,73 @@ pub(crate) fn delete_imported_source(
         }
         return Err(message);
     }
-    Ok(count)
+    Ok(removed_assets
+        .into_iter()
+        .map(|asset| asset.metadata.id)
+        .collect())
+}
+
+/// Pending GPU unload queue owned by the editor (P5.7.1).
+///
+/// The editor collects asset ids whose removal from the disk database and
+/// storage payloads is confirmed. `App` (and the viewport preparation pass)
+/// drains the queue before renderer work and calls `Renderer::unload_asset`.
+/// Duplicate ids are harmless and are stored once.
+#[derive(Default)]
+pub(crate) struct PendingGpuUnloadQueue {
+    ids: Vec<crate::asset_database::AssetId>,
+    queued: std::collections::HashSet<crate::asset_database::AssetId>,
+}
+
+impl PendingGpuUnloadQueue {
+    /// Add one confirmed deleted id. Returns `true` when it was newly queued.
+    pub(crate) fn enqueue(&mut self, id: crate::asset_database::AssetId) -> bool {
+        if self.queued.insert(id) {
+            self.ids.push(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Add several confirmed deleted ids (duplicates are ignored).
+    pub(crate) fn extend<I: IntoIterator<Item = crate::asset_database::AssetId>>(
+        &mut self,
+        ids: I,
+    ) {
+        for id in ids {
+            self.enqueue(id);
+        }
+    }
+
+    /// Take all queued ids in insertion order and clear the queue.
+    pub(crate) fn drain(&mut self) -> Vec<crate::asset_database::AssetId> {
+        self.queued.clear();
+        std::mem::take(&mut self.ids)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
+/// Ids present in `previous` that are no longer registered after a successful
+/// reimport (dropped sub-assets, P5.7.1 section 3.5). Sorted for determinism.
+pub(crate) fn dropped_asset_ids(
+    previous: &std::collections::HashSet<crate::asset_database::AssetId>,
+    registry: &crate::asset_database::AssetRegistry,
+) -> Vec<crate::asset_database::AssetId> {
+    let mut dropped: Vec<crate::asset_database::AssetId> = previous
+        .iter()
+        .copied()
+        .filter(|id| !registry.contains(*id))
+        .collect();
+    dropped.sort_by_key(|id| id.0.as_u128());
+    dropped
 }
 
 /// Spawn a registered model root's hierarchy into `world` as one
@@ -2066,6 +2135,9 @@ pub struct Editor {
     pub open_asset_pending: Option<PathBuf>,
     pub pending_instantiate_model: Option<PathBuf>,
     pub pending_reimport_asset: Option<PathBuf>,
+    /// Confirmed deleted asset ids waiting for `Renderer::unload_asset`
+    /// (drained by `App` / viewport preparation before renderer work).
+    pub pending_gpu_unloads: PendingGpuUnloadQueue,
     // The project asset database lives in `EngineApp` (loaded once,
     // before the editor exists) and is threaded through `draw` as
     // `&mut AssetDatabase`; the editor never owns a second copy.
@@ -2453,6 +2525,7 @@ impl Editor {
             open_asset_pending: None,
             pending_instantiate_model: None,
             pending_reimport_asset: None,
+            pending_gpu_unloads: PendingGpuUnloadQueue::default(),
             notifications: NotificationManager::default(),
             health: EditorHealthState::default(),
             preview_errors: PreviewErrorTracker::default(),
@@ -2486,6 +2559,26 @@ impl Editor {
         self.platform
             .as_mut()
             .is_some_and(|p| p.on_window_event(window, event).consumed)
+    }
+
+    /// Queue confirmed deleted asset ids for the renderer unload pass.
+    pub(crate) fn queue_gpu_unloads(
+        &mut self,
+        ids: impl IntoIterator<Item = crate::asset_database::AssetId>,
+    ) {
+        self.pending_gpu_unloads.extend(ids);
+    }
+
+    /// Take all queued unload ids (used by `App` before renderer work).
+    pub(crate) fn take_pending_gpu_unloads(&mut self) -> Vec<crate::asset_database::AssetId> {
+        self.pending_gpu_unloads.drain()
+    }
+
+    /// Drain queued unload ids straight into the renderer.
+    pub(crate) fn drain_gpu_unloads_to(&mut self, renderer: &mut crate::renderer::Renderer) {
+        for id in self.pending_gpu_unloads.drain() {
+            renderer.unload_asset(id);
+        }
     }
 
     /// True while a text widget owns the keyboard. Used to keep editor
@@ -2932,6 +3025,9 @@ impl Editor {
         frame_snapshot: &crate::renderer::RenderSnapshot,
         asset_database: &crate::asset_database::AssetDatabase,
     ) -> Option<ViewportTextureState> {
+        // Apply confirmed deletions before this viewport pass resolves
+        // assets, so no stale GPU resource is drawn in the same frame.
+        self.drain_gpu_unloads_to(renderer);
         // Make imported MeshFilter/MeshRenderer entities visible to the
         // snapshot collector before the viewport pass runs. The app
         // already synced once per frame before its snapshot; this
@@ -3028,6 +3124,12 @@ impl Editor {
         asset_database: &mut crate::asset_database::AssetDatabase,
         asset_context_load_failed: bool,
     ) -> Result<crate::asset_importer::ImportResult, String> {
+        // Snapshot the registered ids before the import so dropped
+        // sub-assets of a successful shrink-reimport are unloaded from GPU
+        // ownership (P5.7.1 section 3.5). Failed/rolled-back reimports
+        // return early and queue nothing.
+        let previous_ids: std::collections::HashSet<crate::asset_database::AssetId> =
+            asset_database.registry.iter().map(|(id, _)| *id).collect();
         let storage = crate::asset_storage::AssetStorage::new(self.project_paths.storage_config())
             .map_err(|e| e.to_string())?;
         let result = import_model_file_at(
@@ -3036,6 +3138,10 @@ impl Editor {
             path,
             &self.project_paths.project_root,
         )?;
+        let dropped = dropped_asset_ids(&previous_ids, &asset_database.registry);
+        if !dropped.is_empty() {
+            self.queue_gpu_unloads(dropped);
+        }
 
         renderer.invalidate_asset(result.asset_id);
         for dependency in &result.dependencies {
@@ -3378,6 +3484,9 @@ impl Editor {
                             self.notifications.error("Instantiation Failed", message);
                         }
                         Ok(storage) => {
+                            let previous_ids: std::collections::HashSet<
+                                crate::asset_database::AssetId,
+                            > = asset_database.registry.iter().map(|(id, _)| *id).collect();
                             match ensure_model_root_imported(
                                 &mut asset_database.registry,
                                 storage,
@@ -3394,6 +3503,15 @@ impl Editor {
                                     self.notifications.error("Instantiation Failed", err);
                                 }
                                 Ok((root_id, imported)) => {
+                                    if imported.is_some() {
+                                        let dropped = dropped_asset_ids(
+                                            &previous_ids,
+                                            &asset_database.registry,
+                                        );
+                                        if !dropped.is_empty() {
+                                            self.queue_gpu_unloads(dropped);
+                                        }
+                                    }
                                     if let Some(result) = &imported {
                                         for diagnostic in &result.diagnostics {
                                             self.log.push((
@@ -4745,12 +4863,15 @@ impl Editor {
                                             self.project_paths.storage_config(),
                                         ) {
                                             Ok(mut storage) => {
-                                                let removed = match delete_imported_source(
+                                                let removed_ids = match delete_imported_source(
                                                     &mut asset_database.registry,
                                                     &mut storage,
                                                     &path,
                                                 ) {
-                                                    Ok(count) => count,
+                                                    Ok(ids) => {
+                                                        self.queue_gpu_unloads(ids.iter().copied());
+                                                        ids
+                                                    }
                                                     Err(e) => {
                                                         self.log.push((
                                                             "ERROR".into(),
@@ -4760,9 +4881,10 @@ impl Editor {
                                                             ),
                                                         ));
                                                         cleanup_error = Some(e);
-                                                        0
+                                                        Vec::new()
                                                     }
                                                 };
+                                                let removed = removed_ids.len();
                                                 if removed > 0 {
                                                     let saved = save_asset_database(
                                                         asset_database,
@@ -7622,12 +7744,15 @@ impl Editor {
                 let mut cleanup_error: Option<String> = None;
                 match crate::asset_storage::AssetStorage::new(self.project_paths.storage_config()) {
                     Ok(mut storage) => {
-                        let removed = match delete_imported_source(
+                        let removed_ids = match delete_imported_source(
                             &mut asset_database.registry,
                             &mut storage,
                             path,
                         ) {
-                            Ok(count) => count,
+                            Ok(ids) => {
+                                self.queue_gpu_unloads(ids.iter().copied());
+                                ids
+                            }
                             Err(e) => {
                                 self.log.push((
                                     "ERROR".into(),
@@ -7637,9 +7762,10 @@ impl Editor {
                                     ),
                                 ));
                                 cleanup_error = Some(e);
-                                0
+                                Vec::new()
                             }
                         };
+                        let removed = removed_ids.len();
                         if removed > 0 {
                             let saved = save_asset_database(
                                 asset_database,
@@ -13092,10 +13218,15 @@ mod tests {
         let len_before = registry.len();
 
         let mut storage = crate::test_support::temp_storage(temp.path());
-        let count = delete_imported_source(&mut registry, &mut storage, &old_source)
+        let removed = delete_imported_source(&mut registry, &mut storage, &old_source)
             .expect("delete must succeed");
-        assert_eq!(count, affected.len());
-        assert_eq!(registry.len(), len_before - count);
+        let mut expected = affected.clone();
+        expected.sort_by_key(|id| id.0.as_u128());
+        let mut returned = removed.clone();
+        returned.sort_by_key(|id| id.0.as_u128());
+        assert_eq!(returned, expected, "every confirmed removed id is returned");
+        assert_eq!(removed.len(), affected.len());
+        assert_eq!(registry.len(), len_before - removed.len());
         for id in &affected {
             assert!(!registry.contains(*id), "asset {id} must be removed");
         }
@@ -13135,6 +13266,191 @@ mod tests {
             storage.has_asset(root),
             "payload whose removal failed must remain stored"
         );
+    }
+
+    #[test]
+    fn delete_imported_source_ids_feed_pending_gpu_unload_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut registry, root, _path) = p4_import_two_mesh(temp.path());
+        let old_source = registry.get(root).expect("root meta").source_path.clone();
+        let mut storage = crate::test_support::temp_storage(temp.path());
+
+        let removed = delete_imported_source(&mut registry, &mut storage, &old_source)
+            .expect("delete must succeed");
+        assert!(!removed.is_empty());
+
+        let mut queue = PendingGpuUnloadQueue::default();
+        // Duplicate ids (for example a repeated delete signal) are harmless.
+        queue.extend(removed.iter().copied());
+        queue.extend(removed.iter().copied());
+        assert_eq!(queue.len(), removed.len(), "duplicates are stored once");
+        let drained = queue.drain();
+        assert_eq!(
+            drained, removed,
+            "drained ids match the confirmed removed set"
+        );
+        assert!(queue.is_empty());
+        assert!(queue.drain().is_empty(), "drain clears the queue");
+    }
+
+    #[test]
+    fn delete_imported_source_failure_queues_no_gpu_unloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut registry, root, _path) = p4_import_two_mesh(temp.path());
+        let old_source = registry.get(root).expect("root meta").source_path.clone();
+        let len_before = registry.len();
+        let mut storage = crate::test_support::temp_storage(temp.path());
+        storage
+            .store_asset(root, AssetType::Mesh, b"payload")
+            .expect("store payload");
+        storage.fail_next_index_save();
+
+        let mut queue = PendingGpuUnloadQueue::default();
+        match delete_imported_source(&mut registry, &mut storage, &old_source) {
+            Ok(ids) => queue.extend(ids),
+            Err(error) => {
+                assert!(error.contains("delete failed"), "unexpected error: {error}");
+            }
+        }
+        assert!(queue.is_empty(), "failed/rolled-back delete queues nothing");
+        assert!(queue.drain().is_empty());
+        assert_eq!(registry.len(), len_before, "registry restored");
+        assert!(registry.contains(root));
+    }
+
+    #[test]
+    fn delete_then_reimport_same_source_mints_new_id_not_blocked_by_tombstones() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_gltf(temp.path());
+        let mut registry = AssetRegistry::new();
+        let first = import_model_file_at(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            temp.path(),
+        )
+        .expect("first import");
+        let old_root = first.asset_id;
+        let old_source = registry
+            .get(old_root)
+            .expect("root meta")
+            .source_path
+            .clone();
+        let mut storage = crate::test_support::temp_storage(temp.path());
+        let removed = delete_imported_source(&mut registry, &mut storage, &old_source)
+            .expect("delete must succeed");
+        assert!(removed.contains(&old_root));
+        let mut tombstones = crate::renderer::UnloadedAssetTombstones::default();
+        for id in &removed {
+            tombstones.insert(*id);
+        }
+        // The deleted ids have no GPU registry entry (unloaded), so the
+        // tombstone alone rejects a late upload.
+        let gpu_registry = crate::assets::GpuResourceRegistry::new();
+        for id in &removed {
+            assert!(
+                !crate::renderer::upload_result_accepted(&tombstones, &gpu_registry, *id, 1),
+                "deleted id {id} stays rejected"
+            );
+        }
+        assert!(!registry.contains(old_root));
+
+        // The source file stays on disk; a fresh import after delete is a new
+        // asset lifecycle and must not be blocked by the old tombstone.
+        let second = import_model_file_at(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            temp.path(),
+        )
+        .expect("reimport after delete");
+        assert_ne!(
+            second.asset_id, old_root,
+            "reimport after delete mints a new UUID root"
+        );
+        assert!(!removed.contains(&second.asset_id));
+        assert!(
+            crate::renderer::upload_result_accepted(&tombstones, &gpu_registry, second.asset_id, 1),
+            "old tombstone must not block the new asset id"
+        );
+        for (id, _) in registry.iter() {
+            assert!(
+                !removed.contains(id),
+                "reimport after delete must not reuse a tombstoned id"
+            );
+        }
+    }
+
+    #[test]
+    fn shrink_reimport_reports_dropped_sub_asset_ids_for_unload() {
+        use crate::asset_database::derive_sub_asset_id;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_gltf(temp.path());
+        let (mut registry, result) = crate::test_support::import_via_editor(temp.path(), &path);
+        let root = result.asset_id;
+        let dropped_mesh = derive_sub_asset_id(root, "mesh", 1, Some(0));
+        let dropped_mat = derive_sub_asset_id(root, "material", 1, None);
+        assert!(registry.contains(dropped_mesh));
+        assert!(registry.contains(dropped_mat));
+        let previous: std::collections::HashSet<AssetId> =
+            registry.iter().map(|(id, _)| *id).collect();
+
+        // Replace the source with a one-mesh document (shrink reimport).
+        let reduced = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "NodeA", "mesh": 0}],
+            "meshes": [{"name": "MeshA", "primitives": [
+                {"attributes": {"POSITION": 0}, "material": 0}
+            ]}],
+            "materials": [{
+                "name": "MatA",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1, 1, 1, 1],
+                    "baseColorTexture": {"index": 0}
+                }
+            }],
+            "textures": [{"source": 0}],
+            "images": [{"uri": "tex.png"}],
+            "buffers": [{"uri": "data.bin", "byteLength": 36}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962}],
+            "accessors": [{
+                "bufferView": 0, "byteOffset": 0, "componentType": 5126, "count": 3,
+                "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]
+            }]
+        });
+        std::fs::write(&path, reduced.to_string()).expect("reduced fixture must write");
+
+        let result = import_model_file_at(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            temp.path(),
+        )
+        .expect("shrink reimport must succeed");
+        assert_eq!(result.asset_id, root, "root id preserved on reimport");
+
+        let mut queue = PendingGpuUnloadQueue::default();
+        let dropped = dropped_asset_ids(&previous, &registry);
+        queue.extend(dropped.iter().copied());
+        assert!(
+            dropped.contains(&dropped_mesh),
+            "dropped mesh must be queued"
+        );
+        assert!(
+            dropped.contains(&dropped_mat),
+            "dropped material must be queued"
+        );
+        assert!(
+            !dropped.contains(&root),
+            "surviving root must not be unloaded"
+        );
+        for id in &dropped {
+            assert!(!registry.contains(*id));
+        }
+        assert_eq!(queue.drain(), dropped);
     }
 
     // --- Inspector status ------------------------------------------
@@ -14346,9 +14662,13 @@ mod tests {
 
         let storage_temp = tempfile::tempdir().unwrap();
         let mut storage = crate::test_support::temp_storage(storage_temp.path());
-        let count = delete_imported_source(&mut registry, &mut storage, Path::new("assets/models"))
-            .expect("folder delete must succeed");
-        assert_eq!(count, 3, "folder delete removes root + sub-assets");
+        let removed =
+            delete_imported_source(&mut registry, &mut storage, Path::new("assets/models"))
+                .expect("folder delete must succeed");
+        assert_eq!(removed.len(), 3, "folder delete removes root + sub-assets");
+        for id in [root, mesh_id, mat_id] {
+            assert!(removed.contains(&id), "removed ids include {id}");
+        }
         for id in [root, mesh_id, mat_id] {
             assert!(!registry.contains(id), "asset {id} must be removed");
         }

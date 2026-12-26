@@ -2555,6 +2555,11 @@ fn shared_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
             force_fallback_adapter: false,
         }))
         .ok()?;
+        let info = adapter.get_info();
+        eprintln!(
+            "[gpu-tests] adapter={} backend={:?} device_type={:?} vendor=0x{:x} device=0x{:x}",
+            info.name, info.backend, info.device_type, info.vendor, info.device
+        );
         let required_features = adapter.features() & wgpu::Features::POLYGON_MODE_LINE;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("shared test device"),
@@ -8971,6 +8976,776 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             Handle::<MaterialAsset>::from_id(9101).id()
         );
     }
+
+    // --- P5.7.1 GPU resource lifecycle tests -----------------------
+
+    #[test]
+    fn unload_asset_state_removes_mesh_manager_pending_and_resolution_entries() {
+        let Some((device, mut mesh_manager, mesh)) = lifecycle_manager() else {
+            eprintln!(
+                "skipping unload_asset_state_removes_mesh_manager_pending_and_resolution_entries: no GPU adapter/device available"
+            );
+            return;
+        };
+        let asset_id = mesh.asset_id();
+        let path_key = "assets/models/test.glb#mesh/0/primitive/0".to_string();
+        mesh_manager.insert_key(path_key.clone(), mesh);
+        assert_eq!(
+            mesh_manager
+                .get_by_key(&path_key)
+                .map(|handle| handle.asset_id()),
+            Some(asset_id)
+        );
+        {
+            let mesh_mut = mesh_manager.get_mut(mesh).expect("unique mesh");
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("p57 model"),
+                size: 64,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &mesh_mut.model_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            mesh_mut.model_buffers.insert((mesh.id(), 5), buffer);
+            mesh_mut
+                .model_bind_groups
+                .insert((mesh.id(), 5), bind_group);
+        }
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mut texture_assets: AssetManager<TextureAsset> = AssetManager::default();
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        registry.register_upload(
+            asset_id,
+            1,
+            crate::assets::GpuResourceKind::Mesh,
+            mesh.id(),
+            128,
+        );
+        registry.record_uploaded_mesh();
+        let mut resolution_cache = RenderableResolutionCache::default();
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        resolution_cache.entries.insert(
+            entity,
+            ResolutionCacheEntry {
+                mesh_id: Some(asset_id),
+                mesh_handle: Some(mesh),
+                mesh_ref: "ref-a".into(),
+                resolved_mesh: true,
+                ..Default::default()
+            },
+        );
+        resolution_cache
+            .negative
+            .insert(None, "missing/ref", false, 3, RefResolution::Missing);
+        assert_eq!(resolution_cache.len(), 1);
+        assert_eq!(resolution_cache.negative_len(), 1);
+        let mut pending: PendingMap = HashMap::new();
+        pending.insert(
+            (mesh, (mesh.id(), 5)),
+            pending_entry(&device, &mesh_manager, mesh, (mesh.id(), 5), "p57 pending"),
+        );
+        let mut transforms: HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)> = HashMap::new();
+        transforms.insert((mesh, (mesh.id(), 5)), (Mat4::IDENTITY, true));
+        let other_id = AssetId::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        pending_rebinds.insert(Handle::new(other_id));
+        pending_rebinds.insert(Handle::new(asset_id));
+        let mut unloaded = UnloadedAssetTombstones::default();
+
+        let outcome = unload_asset_state(
+            asset_id,
+            &mut mesh_manager,
+            &mut material_assets,
+            &mut texture_assets,
+            &mut registry,
+            &mut resolution_cache,
+            &mut pending,
+            &mut transforms,
+            &mut pending_rebinds,
+            &mut unloaded,
+        );
+
+        assert!(outcome.removed_mesh);
+        assert!(!outcome.removed_material && !outcome.removed_texture);
+        assert_eq!(outcome.dropped_pending_model_uploads, 1);
+        assert_eq!(outcome.dropped_model_transforms, 1);
+        assert_eq!(outcome.invalidated_resolution_entries, 1);
+        assert!(outcome.dependent_materials.is_empty());
+        assert!(mesh_manager.get(mesh).is_none());
+        assert!(
+            mesh_manager.get_by_key(&path_key).is_none(),
+            "alias detached"
+        );
+        assert!(mesh_manager.get_by_asset_id(asset_id).is_none());
+        assert!(
+            registry.get(asset_id).is_none(),
+            "registry entry removed, not left Unloaded"
+        );
+        assert_eq!(
+            registry.stats().uploaded_meshes,
+            1,
+            "cumulative stats stay cumulative"
+        );
+        assert!(pending.is_empty());
+        assert!(transforms.is_empty());
+        assert_eq!(resolution_cache.len(), 0);
+        assert_eq!(resolution_cache.negative_len(), 0);
+        assert!(pending_rebinds.contains(&Handle::new(other_id)));
+        assert!(!pending_rebinds.contains(&Handle::new(asset_id)));
+        assert!(unloaded.contains(&asset_id));
+    }
+
+    #[test]
+    fn unload_texture_returns_dependent_materials_and_rebind_uses_fallbacks() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "skipping unload_texture_returns_dependent_materials_and_rebind_uses_fallbacks: no adapter"
+            );
+            return;
+        };
+        let tex_id = AssetId::new();
+        let tex_handle =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([255, 0, 0, 255]), 1);
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        let material = phase2_create_material(&ctx, &data);
+        let bound_view = material.texture_views[0].clone();
+        assert_ne!(bound_view, ctx.fallbacks.white);
+        let mat_id = AssetId::new();
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mat_handle = material_assets.insert_with_id(mat_id.to_string(), mat_id, material);
+        material_assets.insert_key("assets/models/tex.glb#material/0".to_string(), mat_handle);
+        let mut mesh_assets: AssetManager<MeshAsset> = AssetManager::default();
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        registry.register_upload(
+            tex_id,
+            1,
+            crate::assets::GpuResourceKind::Texture,
+            tex_handle.id(),
+            4,
+        );
+        registry.register_upload(
+            mat_id,
+            1,
+            crate::assets::GpuResourceKind::Material,
+            mat_handle.id(),
+            16,
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut pending_model = HashMap::new();
+        let mut transforms = HashMap::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        let mut unloaded = UnloadedAssetTombstones::default();
+
+        let outcome = unload_asset_state(
+            tex_id,
+            &mut mesh_assets,
+            &mut material_assets,
+            &mut ctx.textures,
+            &mut registry,
+            &mut cache,
+            &mut pending_model,
+            &mut transforms,
+            &mut pending_rebinds,
+            &mut unloaded,
+        );
+        assert!(outcome.removed_texture);
+        assert!(!outcome.removed_mesh && !outcome.removed_material);
+        assert_eq!(outcome.dependent_materials.len(), 1);
+        assert_eq!(
+            outcome.dependent_materials[0].asset_id(),
+            mat_handle.asset_id()
+        );
+        assert!(ctx.textures.get_by_asset_id(tex_id).is_none());
+        assert!(registry.get(tex_id).is_none());
+        assert!(registry.get(mat_id).is_some());
+        assert!(material_assets.get_ref(mat_handle).is_some());
+
+        let queued = apply_dependent_material_rebinds(
+            &ctx.device,
+            &mut material_assets,
+            &ctx.textures,
+            &ctx.fallbacks,
+            &ctx.scene_sampler,
+            &mut pending_rebinds,
+            outcome.dependent_materials,
+        );
+        assert_eq!(queued, 0, "unique material must rebind immediately");
+        assert!(pending_rebinds.is_empty());
+        let material = material_assets.get_ref(mat_handle).expect("material");
+        assert_eq!(material.texture_views[0], ctx.fallbacks.white);
+        assert_eq!(material.texture_samplers[0], ctx.scene_sampler);
+        assert_ne!(material.texture_views[0], bound_view);
+        assert_eq!(material.texture_asset_ids[0], Some(tex_id));
+        assert!(material_drawable(
+            &material_assets,
+            &pending_rebinds,
+            mat_handle
+        ));
+    }
+
+    #[test]
+    fn unload_material_removes_manager_entry_alias_pending_rebind_and_resolution() {
+        let Some(ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "skipping unload_material_removes_manager_entry_alias_pending_rebind_and_resolution: no adapter"
+            );
+            return;
+        };
+        let data = phase2_material_data();
+        let material = phase2_create_material(&ctx, &data);
+        let mat_id = AssetId::new();
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mat_handle = material_assets.insert_with_id(mat_id.to_string(), mat_id, material);
+        let alias = "assets/models/mat.glb#material/0".to_string();
+        material_assets.insert_key(alias.clone(), mat_handle);
+        let mut mesh_assets: AssetManager<MeshAsset> = AssetManager::default();
+        let mut textures = ctx.textures;
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        registry.register_upload(
+            mat_id,
+            2,
+            crate::assets::GpuResourceKind::Material,
+            mat_handle.id(),
+            16,
+        );
+        let mut cache = RenderableResolutionCache::default();
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        cache.entries.insert(
+            entity,
+            ResolutionCacheEntry {
+                mat_id: Some(mat_id),
+                mat_handle: Some(mat_handle),
+                material_ref: alias.clone(),
+                resolved_mat: true,
+                ..Default::default()
+            },
+        );
+        let mut pending_model = HashMap::new();
+        let mut transforms = HashMap::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        pending_rebinds.insert(mat_handle);
+        let mut unloaded = UnloadedAssetTombstones::default();
+
+        let outcome = unload_asset_state(
+            mat_id,
+            &mut mesh_assets,
+            &mut material_assets,
+            &mut textures,
+            &mut registry,
+            &mut cache,
+            &mut pending_model,
+            &mut transforms,
+            &mut pending_rebinds,
+            &mut unloaded,
+        );
+
+        assert!(outcome.removed_material);
+        assert!(!outcome.removed_mesh && !outcome.removed_texture);
+        assert!(outcome.dependent_materials.is_empty());
+        assert_eq!(outcome.invalidated_resolution_entries, 1);
+        assert!(material_assets.get_ref(mat_handle).is_none());
+        assert!(
+            material_assets.get_by_key(&alias).is_none(),
+            "material alias detached"
+        );
+        assert!(registry.get(mat_id).is_none());
+        assert!(cache.entry(entity).is_none());
+        assert!(pending_rebinds.is_empty());
+        assert!(unloaded.contains(&mat_id));
+        // A removed material cannot be drawn in Main Surface or Viewport.
+        assert!(!material_drawable(
+            &material_assets,
+            &pending_rebinds,
+            mat_handle
+        ));
+    }
+
+    #[test]
+    fn shared_material_arc_suppresses_draw_until_fallback_rebind_completes() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "skipping shared_material_arc_suppresses_draw_until_fallback_rebind_completes: no adapter"
+            );
+            return;
+        };
+        let tex_id = AssetId::new();
+        let _tex =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([10, 20, 30, 255]), 1);
+        let mut data = phase2_material_data();
+        data.base_color_texture = Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        });
+        let material = phase2_create_material(&ctx, &data);
+        let stale_view = material.texture_views[0].clone();
+        let stale_bind_group = material.material_bind_group.clone();
+        let mat_id = AssetId::new();
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mat_handle = material_assets.insert_with_id(mat_id.to_string(), mat_id, material);
+        let mut mesh_assets: AssetManager<MeshAsset> = AssetManager::default();
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        registry.register_upload(tex_id, 1, crate::assets::GpuResourceKind::Texture, 1, 4);
+        let mut cache = RenderableResolutionCache::default();
+        let mut pending_model = HashMap::new();
+        let mut transforms = HashMap::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        let mut unloaded = UnloadedAssetTombstones::default();
+
+        // Hold a second strong reference: AssetManager::get_mut must fail.
+        let held_arc = material_assets.get(mat_handle).expect("material arc");
+        assert!(material_assets.get_mut(mat_handle).is_none());
+
+        let outcome = unload_asset_state(
+            tex_id,
+            &mut mesh_assets,
+            &mut material_assets,
+            &mut ctx.textures,
+            &mut registry,
+            &mut cache,
+            &mut pending_model,
+            &mut transforms,
+            &mut pending_rebinds,
+            &mut unloaded,
+        );
+        assert_eq!(outcome.dependent_materials.len(), 1);
+        assert_eq!(
+            outcome.dependent_materials[0].asset_id(),
+            mat_handle.asset_id()
+        );
+        let queued = apply_dependent_material_rebinds(
+            &ctx.device,
+            &mut material_assets,
+            &ctx.textures,
+            &ctx.fallbacks,
+            &ctx.scene_sampler,
+            &mut pending_rebinds,
+            outcome.dependent_materials,
+        );
+        assert_eq!(queued, 1, "shared Arc queues the fallback rebind");
+        assert!(pending_rebinds.contains(&mat_handle));
+        // Main Surface and Viewport share this gate before encoding draws.
+        assert!(!material_drawable(
+            &material_assets,
+            &pending_rebinds,
+            mat_handle
+        ));
+        {
+            let material = material_assets.get_ref(mat_handle).expect("material");
+            assert_eq!(
+                material.material_bind_group, stale_bind_group,
+                "old bind group is still retained by the shared Arc"
+            );
+            assert_eq!(material.texture_views[0], stale_view);
+        }
+
+        drop(held_arc);
+        let rebound = rebind_material_against_textures(
+            &ctx.device,
+            &mut material_assets,
+            &ctx.textures,
+            &ctx.fallbacks,
+            &ctx.scene_sampler,
+            mat_handle,
+        );
+        assert!(rebound, "retry succeeds after the shared Arc is released");
+        pending_rebinds.remove(&mat_handle);
+        assert!(material_drawable(
+            &material_assets,
+            &pending_rebinds,
+            mat_handle
+        ));
+        let material = material_assets.get_ref(mat_handle).expect("material");
+        assert_eq!(material.texture_views[0], ctx.fallbacks.white);
+        assert_ne!(material.material_bind_group, stale_bind_group);
+    }
+
+    #[test]
+    fn late_upload_after_unload_and_stale_revision_are_rejected() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "skipping late_upload_after_unload_and_stale_revision_are_rejected: no adapter"
+            );
+            return;
+        };
+        let tex_id = AssetId::new();
+        let tex_handle =
+            phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([1, 2, 3, 255]), 1);
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        registry.register_upload(
+            tex_id,
+            1,
+            crate::assets::GpuResourceKind::Texture,
+            tex_handle.id(),
+            4,
+        );
+        registry.record_uploaded_texture();
+        let mut mesh_assets: AssetManager<MeshAsset> = AssetManager::default();
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mut cache = RenderableResolutionCache::default();
+        let mut pending_model = HashMap::new();
+        let mut transforms = HashMap::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        let mut unloaded = UnloadedAssetTombstones::default();
+        unload_asset_state(
+            tex_id,
+            &mut mesh_assets,
+            &mut material_assets,
+            &mut ctx.textures,
+            &mut registry,
+            &mut cache,
+            &mut pending_model,
+            &mut transforms,
+            &mut pending_rebinds,
+            &mut unloaded,
+        );
+
+        // A late completion for the deleted id/revision is rejected before it
+        // can create any GPU resource or registry/manager entry.
+        assert!(!upload_result_accepted(&unloaded, &registry, tex_id, 1));
+        let stats_before = registry.stats();
+        let manager_len_before = ctx.textures.len();
+        if upload_result_accepted(&unloaded, &registry, tex_id, 1) {
+            let _ =
+                phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([9, 9, 9, 255]), 1);
+            registry.register_upload(tex_id, 1, crate::assets::GpuResourceKind::Texture, 0, 4);
+        }
+        assert!(ctx.textures.get_by_asset_id(tex_id).is_none());
+        assert!(registry.get(tex_id).is_none());
+        assert_eq!(ctx.textures.len(), manager_len_before);
+        assert_eq!(
+            registry.stats(),
+            stats_before,
+            "rejected upload must not grow counters"
+        );
+
+        // Stale revision after a newer revision is rejected; equal/newer
+        // replacement revisions stay accepted.
+        let live_id = AssetId::new();
+        registry.register_upload(live_id, 2, crate::assets::GpuResourceKind::Mesh, 77, 64);
+        assert!(!upload_result_accepted(&unloaded, &registry, live_id, 1));
+        assert!(upload_result_accepted(&unloaded, &registry, live_id, 2));
+        assert!(upload_result_accepted(&unloaded, &registry, live_id, 3));
+        assert!(registry.accepts_upload_revision(live_id, 3));
+        // A brand-new asset id after deletion is not blocked.
+        assert!(upload_result_accepted(
+            &unloaded,
+            &registry,
+            AssetId::new(),
+            1
+        ));
+    }
+
+    #[test]
+    fn deleted_asset_ref_resolves_to_fallback_without_reupload_after_cache_invalidation() {
+        let Phase3Fixture {
+            mut registry,
+            mesh_id,
+            mat_id,
+            tex_id: _tex_id,
+        } = phase3_fixture();
+        let source = "assets/models/car.glb";
+        let mesh_ref = CanonicalAssetRef::mesh_ref(source, 0, 0);
+        let material_ref = CanonicalAssetRef::material_ref(source, 0);
+        let mut world = World::new();
+        let mut cache = RenderableResolutionCache::default();
+        let mut uploader = FakeUploader::default();
+        let entity = world
+            .spawn((
+                crate::core::components::MeshFilter {
+                    mesh_path: mesh_ref.clone(),
+                },
+                MeshRenderer {
+                    material_path: material_ref.clone(),
+                    ..Default::default()
+                },
+            ))
+            .id();
+        assert_eq!(
+            sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader),
+            1
+        );
+        assert_eq!(uploader.uploaded_mesh.get(&mesh_id), Some(&3));
+        assert_eq!(uploader.uploaded_material.get(&mat_id), Some(&5));
+        let uploads_before = uploader.log.len();
+
+        // Confirmed delete: registry entries removed, cache invalidated,
+        // lifecycle tombstone recorded.
+        registry.remove(mesh_id);
+        registry.remove(mat_id);
+        let invalidated = cache.invalidate_asset(mesh_id) + cache.invalidate_asset(mat_id);
+        assert!(invalidated >= 1);
+        assert!(cache.entry(entity).is_none());
+        let mut unloaded = UnloadedAssetTombstones::default();
+        unloaded.insert(mesh_id);
+        unloaded.insert(mat_id);
+
+        let inserted = sync_renderables_with(&mut world, &registry, &mut cache, &mut uploader);
+        assert!(inserted >= 1);
+        let renderable = world
+            .get::<Renderable>(entity)
+            .copied()
+            .expect("renderable");
+        assert_eq!(
+            renderable.mesh.asset_id(),
+            uploader.fallback_mesh().asset_id()
+        );
+        assert_eq!(
+            renderable.material.asset_id(),
+            uploader.fallback_material().asset_id()
+        );
+        assert_eq!(
+            uploader.log.len(),
+            uploads_before,
+            "deleted assets must not be uploaded again: {:?}",
+            uploader.log
+        );
+        assert!(!upload_result_accepted(
+            &unloaded,
+            &crate::assets::GpuResourceRegistry::new(),
+            mesh_id,
+            3
+        ));
+    }
+
+    #[test]
+    fn repeated_gpu_asset_lifecycle_1000_cycles_keep_state_at_baseline() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "skipping repeated_gpu_asset_lifecycle_1000_cycles_keep_state_at_baseline: no adapter"
+            );
+            return;
+        };
+        let mut mesh_manager: AssetManager<MeshAsset> = AssetManager::default();
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        let mut cache = RenderableResolutionCache::default();
+        let mut pending: PendingMap = HashMap::new();
+        let mut transforms: HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)> = HashMap::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        let mut unloaded = UnloadedAssetTombstones::default();
+        let mut world = World::new();
+
+        for cycle in 0..1000u32 {
+            let entity = world.spawn_empty().id();
+            let base = 0x5700_0000u64 + u64::from(cycle) * 3;
+            let mesh_id = AssetId::from_u64(base + 1);
+            let mat_id = AssetId::from_u64(base + 2);
+            let tex_id = AssetId::from_u64(base + 3);
+
+            let mesh_handle = mesh_manager.insert_with_id(
+                format!("cycle-mesh-{cycle}"),
+                mesh_id,
+                lifecycle_mesh_for_test(&ctx.device),
+            );
+            mesh_manager.insert_key(format!("cycle-alias-{cycle}"), mesh_handle);
+            {
+                let mesh_mut = mesh_manager.get_mut(mesh_handle).expect("unique mesh");
+                let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("cycle model"),
+                    size: 64,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                });
+                let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &mesh_mut.model_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                });
+                mesh_mut.model_buffers.insert((mesh_handle.id(), 1), buffer);
+                mesh_mut
+                    .model_bind_groups
+                    .insert((mesh_handle.id(), 1), bind_group);
+            }
+            pending.insert(
+                (mesh_handle, (mesh_handle.id(), 1)),
+                pending_entry(
+                    &ctx.device,
+                    &mesh_manager,
+                    mesh_handle,
+                    (mesh_handle.id(), 1),
+                    "cycle pending",
+                ),
+            );
+            transforms.insert(
+                (mesh_handle, (mesh_handle.id(), 1)),
+                (Mat4::IDENTITY, false),
+            );
+
+            let tex_handle =
+                phase2_insert_texture(&mut ctx, tex_id, &phase2_rgba_texture([1, 2, 3, 255]), 1);
+            let mut data = phase2_material_data();
+            data.base_color_texture = Some(TextureRef {
+                texture_id: tex_id,
+                tex_coord: 0,
+            });
+            let material = phase2_create_material(&ctx, &data);
+            let mat_handle =
+                material_assets.insert_with_id(format!("cycle-mat-{cycle}"), mat_id, material);
+            pending_rebinds.insert(mat_handle);
+
+            registry.register_upload(
+                mesh_id,
+                1,
+                crate::assets::GpuResourceKind::Mesh,
+                mesh_handle.id(),
+                64,
+            );
+            registry.register_upload(
+                mat_id,
+                1,
+                crate::assets::GpuResourceKind::Material,
+                mat_handle.id(),
+                16,
+            );
+            registry.register_upload(
+                tex_id,
+                1,
+                crate::assets::GpuResourceKind::Texture,
+                tex_handle.id(),
+                4,
+            );
+            cache.entries.insert(
+                entity,
+                ResolutionCacheEntry {
+                    mesh_id: Some(mesh_id),
+                    mat_id: Some(mat_id),
+                    mesh_handle: Some(mesh_handle),
+                    mat_handle: Some(mat_handle),
+                    resolved_mesh: true,
+                    resolved_mat: true,
+                    ..Default::default()
+                },
+            );
+
+            for id in [mesh_id, mat_id, tex_id] {
+                let outcome = unload_asset_state(
+                    id,
+                    &mut mesh_manager,
+                    &mut material_assets,
+                    &mut ctx.textures,
+                    &mut registry,
+                    &mut cache,
+                    &mut pending,
+                    &mut transforms,
+                    &mut pending_rebinds,
+                    &mut unloaded,
+                );
+                assert!(
+                    outcome.removed_mesh || outcome.removed_material || outcome.removed_texture,
+                    "cycle {cycle}: unload must remove an entry"
+                );
+            }
+            assert_eq!(mesh_manager.len(), 0, "cycle {cycle}");
+            assert_eq!(material_assets.len(), 0, "cycle {cycle}");
+            assert_eq!(ctx.textures.len(), 0, "cycle {cycle}");
+            assert_eq!(registry.entries().count(), 0, "cycle {cycle}");
+            assert_eq!(cache.len(), 0, "cycle {cycle}");
+            assert_eq!(cache.negative_len(), 0, "cycle {cycle}");
+            assert!(pending.is_empty(), "cycle {cycle}");
+            assert!(transforms.is_empty(), "cycle {cycle}");
+            assert!(pending_rebinds.is_empty(), "cycle {cycle}");
+            world.despawn(entity);
+        }
+        assert_eq!(
+            unloaded.len(),
+            3000,
+            "all 3000 tombstones fit under the 4096 cap"
+        );
+    }
+
+    #[test]
+    fn ten_thousand_distinct_gpu_unloads_keep_tombstones_bounded() {
+        let Some(mut ctx) = phase2_upload_ctx() else {
+            eprintln!(
+                "skipping ten_thousand_distinct_gpu_unloads_keep_tombstones_bounded: no adapter"
+            );
+            return;
+        };
+        let data = phase2_rgba_texture([1, 2, 3, 255]);
+        let mut mesh_manager: AssetManager<MeshAsset> = AssetManager::default();
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        let mut cache = RenderableResolutionCache::default();
+        let mut pending: PendingMap = HashMap::new();
+        let mut transforms: HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)> = HashMap::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        let mut unloaded = UnloadedAssetTombstones::default();
+
+        const CYCLES: u32 = 10_000;
+        let first_id = AssetId::from_u64(0x5800_0000);
+        let last_id = AssetId::from_u64(0x5800_0000 + u64::from(CYCLES - 1));
+        for cycle in 0..CYCLES {
+            let id = AssetId::from_u64(0x5800_0000 + u64::from(cycle));
+            let asset =
+                create_texture_asset(&ctx.device, &ctx.queue, &data, 1).expect("texture creation");
+            let handle = ctx.textures.insert_with_id(id.to_string(), id, asset);
+            registry.register_upload(
+                id,
+                1,
+                crate::assets::GpuResourceKind::Texture,
+                handle.id(),
+                4,
+            );
+            let outcome = unload_asset_state(
+                id,
+                &mut mesh_manager,
+                &mut material_assets,
+                &mut ctx.textures,
+                &mut registry,
+                &mut cache,
+                &mut pending,
+                &mut transforms,
+                &mut pending_rebinds,
+                &mut unloaded,
+            );
+            assert!(
+                outcome.removed_texture,
+                "cycle {cycle}: texture must unload"
+            );
+            assert!(
+                unloaded.len() <= MAX_UNLOADED_ASSET_TOMBSTONES,
+                "cycle {cycle}: tombstones must stay bounded"
+            );
+        }
+        // All lifecycle structures return to baseline; tombstones stay capped.
+        assert_eq!(unloaded.len(), MAX_UNLOADED_ASSET_TOMBSTONES);
+        assert_eq!(ctx.textures.len(), 0);
+        assert_eq!(mesh_manager.len(), 0);
+        assert_eq!(material_assets.len(), 0);
+        assert_eq!(registry.entries().count(), 0);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.negative_len(), 0);
+        assert!(pending.is_empty());
+        assert!(transforms.is_empty());
+        assert!(pending_rebinds.is_empty());
+        assert!(unloaded.contains(&last_id));
+        assert!(
+            !unloaded.contains(&first_id),
+            "the oldest tombstone is evicted once the cap is reached"
+        );
+        assert!(!upload_result_accepted(&unloaded, &registry, last_id, 1));
+        assert!(upload_result_accepted(
+            &unloaded,
+            &registry,
+            AssetId::new(),
+            1
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -15246,6 +16021,11 @@ pub struct Renderer {
     pub material_assets: AssetManager<MaterialAsset>,
     pub texture_assets: AssetManager<TextureAsset>,
     pub gpu_registry: crate::assets::GpuResourceRegistry,
+    /// Recent asset ids confirmed deleted and unloaded from GPU ownership.
+    /// Upload results for these ids are rejected so a late completion
+    /// cannot recreate a removed resource (P5.7.1 contract section 3.8).
+    /// The set is bounded to `MAX_UNLOADED_ASSET_TOMBSTONES` entries.
+    unloaded_asset_ids: UnloadedAssetTombstones,
     pub cube_mesh: Handle<MeshAsset>,
     pub cube_material: Handle<MaterialAsset>,
     pub red_material: Handle<MaterialAsset>,
@@ -15569,6 +16349,235 @@ pub(crate) fn reconcile_pending_model_uploads(
         applied += 1;
     }
     applied
+}
+
+/// Outcome of the event-driven GPU asset unload core (P5.7.1).
+/// `dependent_materials` lists surviving materials that referenced the
+/// removed texture asset and must be rebound (or queued for rebind) by
+/// the caller.
+pub(crate) struct UnloadAssetOutcome {
+    pub removed_mesh: bool,
+    pub removed_material: bool,
+    pub removed_texture: bool,
+    pub dropped_pending_model_uploads: usize,
+    pub dropped_model_transforms: usize,
+    pub invalidated_resolution_entries: usize,
+    pub dependent_materials: Vec<Handle<MaterialAsset>>,
+}
+
+/// Upper bound for retained unload tombstones. Uploads are synchronous in
+/// the current pipeline and unload clears all pending work for the id, so
+/// only recent deletions need protection from a late upload result. The
+/// bound keeps memory constant across unlimited load/unload cycles.
+pub(crate) const MAX_UNLOADED_ASSET_TOMBSTONES: usize = 4096;
+
+/// Bounded recent-unload tombstone set. Evicts the oldest id once the cap
+/// is reached; a live upload for an evicted id would mean work older than
+/// `MAX_UNLOADED_ASSET_TOMBSTONES` further deletions, which no current
+/// pending queue can hold.
+#[derive(Default)]
+pub(crate) struct UnloadedAssetTombstones {
+    order: std::collections::VecDeque<crate::asset_database::AssetId>,
+    ids: HashSet<crate::asset_database::AssetId>,
+}
+
+impl UnloadedAssetTombstones {
+    pub(crate) fn insert(&mut self, asset_id: crate::asset_database::AssetId) {
+        if self.ids.insert(asset_id) {
+            self.order.push_back(asset_id);
+        }
+        while self.order.len() > MAX_UNLOADED_ASSET_TOMBSTONES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, asset_id: &crate::asset_database::AssetId) -> bool {
+        self.ids.contains(asset_id)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
+/// Single source of truth for GPU asset unload state cleanup (P5.7.1).
+/// Removes the asset from all managers by full `AssetId` (detaching path
+/// aliases through the manager removal logic), clears pending model work
+/// and pending material rebinds for it, invalidates matching
+/// `resolution_cache` entries, removes the `GpuResourceRegistry` entry and
+/// records the bounded lifecycle tombstone that rejects late upload results.
+/// `Renderer::unload_asset` calls this and then performs the GPU-side
+/// dependent rebind / shadow invalidation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unload_asset_state(
+    asset_id: crate::asset_database::AssetId,
+    mesh_assets: &mut AssetManager<MeshAsset>,
+    material_assets: &mut AssetManager<MaterialAsset>,
+    texture_assets: &mut AssetManager<TextureAsset>,
+    gpu_registry: &mut crate::assets::GpuResourceRegistry,
+    resolution_cache: &mut RenderableResolutionCache,
+    pending_model_uploads: &mut HashMap<
+        (Handle<MeshAsset>, ModelKey),
+        (wgpu::Buffer, wgpu::BindGroup),
+    >,
+    model_transforms: &mut HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)>,
+    pending_material_rebinds: &mut HashSet<Handle<MaterialAsset>>,
+    unloaded_asset_ids: &mut UnloadedAssetTombstones,
+) -> UnloadAssetOutcome {
+    // Only a removed texture can leave dependent materials sampling a
+    // stale view; skip the scan for mesh/material/model ids.
+    let dependent_materials: Vec<Handle<MaterialAsset>> =
+        if texture_assets.get_by_asset_id(asset_id).is_some() {
+            material_assets
+                .iter()
+                .filter(|(_, material)| material.texture_asset_ids.contains(&Some(asset_id)))
+                .map(|(handle, _)| *handle)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    // A pending rebind for the removed material itself is dead work.
+    pending_material_rebinds.retain(|handle| handle.asset_id() != asset_id);
+
+    let removed_mesh = mesh_assets.remove_by_asset_id(asset_id).is_some();
+    let removed_material = material_assets.remove_by_asset_id(asset_id).is_some();
+    let removed_texture = texture_assets.remove_by_asset_id(asset_id).is_some();
+
+    let pending_before = pending_model_uploads.len();
+    pending_model_uploads.retain(|(mesh_handle, _), _| mesh_handle.asset_id() != asset_id);
+    let dropped_pending_model_uploads = pending_before - pending_model_uploads.len();
+
+    let transforms_before = model_transforms.len();
+    model_transforms.retain(|(mesh_handle, _), _| mesh_handle.asset_id() != asset_id);
+    let dropped_model_transforms = transforms_before - model_transforms.len();
+
+    let invalidated_resolution_entries = resolution_cache.invalidate_asset(asset_id);
+
+    // Remove (not mark Unloaded): deleted assets must not accumulate in the
+    // GpuResourceRegistry. Cumulative statistics are intentionally kept.
+    let had_registry_entry = gpu_registry.get(asset_id).is_some();
+    gpu_registry.remove(asset_id);
+    // Only ids that actually owned GPU state need a late-upload tombstone.
+    if removed_mesh || removed_material || removed_texture || had_registry_entry {
+        unloaded_asset_ids.insert(asset_id);
+    }
+
+    let dependent_materials = dependent_materials
+        .into_iter()
+        .filter(|handle| material_assets.get_ref(*handle).is_some())
+        .collect();
+
+    UnloadAssetOutcome {
+        removed_mesh,
+        removed_material,
+        removed_texture,
+        dropped_pending_model_uploads,
+        dropped_model_transforms,
+        invalidated_resolution_entries,
+        dependent_materials,
+    }
+}
+
+/// Gate used by both render paths, the shadow pass and the preview pass:
+/// a material is drawable only while it exists and is not waiting for a
+/// fallback rebind after its texture was removed (P5.7.1 section 3.9).
+pub(crate) fn material_drawable(
+    material_assets: &AssetManager<MaterialAsset>,
+    pending_material_rebinds: &HashSet<Handle<MaterialAsset>>,
+    handle: Handle<MaterialAsset>,
+) -> bool {
+    material_assets.get_ref(handle).is_some() && !pending_material_rebinds.contains(&handle)
+}
+
+/// Late/stale upload acceptance check (P5.7.1 section 3.8): reject results
+/// for deleted/unloaded asset ids and for revisions older than the
+/// registered one. Synchronous uploads have no async completion path; this
+/// guard protects the real pending/retry paths and any late caller.
+pub(crate) fn upload_result_accepted(
+    unloaded_asset_ids: &UnloadedAssetTombstones,
+    registry: &crate::assets::GpuResourceRegistry,
+    asset_id: crate::asset_database::AssetId,
+    revision: u64,
+) -> bool {
+    !unloaded_asset_ids.contains(&asset_id) && registry.accepts_upload_revision(asset_id, revision)
+}
+
+/// Rebuild a material bind group from the current texture managers state,
+/// resolving missing slots to the fallback views and scene sampler.
+/// Returns `false` without touching the material when it is missing or its
+/// `Arc<MaterialAsset>` is shared (`get_mut` fails). Single source of truth
+/// for `Renderer::try_rebind_material` and the lifecycle tests.
+pub(crate) fn rebind_material_against_textures(
+    device: &wgpu::Device,
+    material_assets: &mut AssetManager<MaterialAsset>,
+    texture_assets: &AssetManager<TextureAsset>,
+    fallbacks: &FallbackTextureViews,
+    scene_sampler: &wgpu::Sampler,
+    handle: Handle<MaterialAsset>,
+) -> bool {
+    let Some(texture_asset_ids) = material_assets
+        .get_ref(handle)
+        .map(|material| material.texture_asset_ids)
+    else {
+        return false;
+    };
+    let resolved = resolve_material_textures_from_ids(
+        texture_asset_ids,
+        texture_assets,
+        fallbacks,
+        scene_sampler,
+    );
+    let Some(material) = material_assets.get_mut(handle) else {
+        return false;
+    };
+    material.texture_revisions = resolved.revisions;
+    rebuild_material_bind_group(
+        device,
+        material,
+        resolved.views,
+        resolved.samplers,
+        resolved.revisions,
+    );
+    true
+}
+
+/// Apply immediate dependent-material fallback rebinds after a texture
+/// unload; shared materials whose `Arc` is still held are queued in
+/// `pending_material_rebinds` and stay suppressed by `material_drawable`
+/// until `retry_pending_material_rebinds` succeeds. Single source of truth
+/// for `Renderer::unload_asset` and the lifecycle tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_dependent_material_rebinds(
+    device: &wgpu::Device,
+    material_assets: &mut AssetManager<MaterialAsset>,
+    texture_assets: &AssetManager<TextureAsset>,
+    fallbacks: &FallbackTextureViews,
+    scene_sampler: &wgpu::Sampler,
+    pending_material_rebinds: &mut HashSet<Handle<MaterialAsset>>,
+    dependent_materials: impl IntoIterator<Item = Handle<MaterialAsset>>,
+) -> usize {
+    let mut queued = 0;
+    for handle in dependent_materials {
+        if !rebind_material_against_textures(
+            device,
+            material_assets,
+            texture_assets,
+            fallbacks,
+            scene_sampler,
+            handle,
+        ) {
+            pending_material_rebinds.insert(handle);
+            queued += 1;
+        }
+    }
+    queued
 }
 
 /// Check whether `(mesh_handle, key)` is already pending; if not, invoke `create_fn`
@@ -16083,6 +17092,29 @@ impl RenderableResolutionCache {
         let alive: HashSet<Entity> = entities.iter().copied().collect();
         self.entries.retain(|entity, _| alive.contains(entity));
     }
+
+    /// Invalidate every cached resolution entry that refers to
+    /// `asset_id` (resolved id or handle in the mesh or material slot).
+    /// The bounded negative cache is cleared too so no negative outcome
+    /// from the deleted asset survives. Returns how many entity entries
+    /// were invalidated. Event-driven: called from `unload_asset`, never
+    /// per frame.
+    pub(crate) fn invalidate_asset(&mut self, asset_id: crate::asset_database::AssetId) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            let mesh_matches = entry.mesh_id == Some(asset_id)
+                || entry
+                    .mesh_handle
+                    .is_some_and(|handle| handle.asset_id() == asset_id);
+            let mat_matches = entry.mat_id == Some(asset_id)
+                || entry
+                    .mat_handle
+                    .is_some_and(|handle| handle.asset_id() == asset_id);
+            !(mesh_matches || mat_matches)
+        });
+        self.negative.clear();
+        before - self.entries.len()
+    }
 }
 
 /// Upload every effective (`tex_coord == 0`) texture of `material`
@@ -16471,6 +17503,11 @@ impl RenderableUploader for Renderer {
         revision: u64,
         error: &str,
     ) {
+        // A rejected late upload for an unloaded/deleted texture must not
+        // leave a Failed registry entry behind (P5.7.1 section 3.8).
+        if self.unloaded_asset_ids.contains(&id) {
+            return;
+        }
         let key = TextureFailureDiagnosticKey(format!("{id}:{revision}:{error}"));
         if self.texture_failure_diagnostics.record(key) {
             eprintln!("[texture] asset {id} revision {revision} upload failed: {error}");
@@ -17716,6 +18753,7 @@ impl Renderer {
             model_transforms: HashMap::new(),
             resolution_cache: RenderableResolutionCache::default(),
             active_gpu_keys: Vec::new(),
+            unloaded_asset_ids: UnloadedAssetTombstones::default(),
         };
         // Register the Phase-3 builtins (sphere mesh, checker/flat
         // textures, nine `builtin/pbr_*` materials) through the
@@ -18542,6 +19580,19 @@ impl Renderer {
         revision: u64,
         mesh_data: &crate::gltf_importer::MeshData,
     ) -> Handle<MeshAsset> {
+        if !upload_result_accepted(
+            &self.unloaded_asset_ids,
+            &self.gpu_registry,
+            asset_id,
+            revision,
+        ) {
+            tracing::warn!(
+                asset_id = %asset_id,
+                revision,
+                "rejected late or stale mesh upload"
+            );
+            return self.cube_mesh;
+        }
         if self.gpu_registry.is_up_to_date(asset_id, revision) {
             if let Some(handle) = self.mesh_assets.get_by_asset_id(asset_id) {
                 self.gpu_registry.record_cache_hit();
@@ -18581,6 +19632,19 @@ impl Renderer {
         revision: u64,
         material_data: &crate::gltf_importer::MaterialData,
     ) -> Handle<MaterialAsset> {
+        if !upload_result_accepted(
+            &self.unloaded_asset_ids,
+            &self.gpu_registry,
+            asset_id,
+            revision,
+        ) {
+            tracing::warn!(
+                asset_id = %asset_id,
+                revision,
+                "rejected late or stale material upload"
+            );
+            return self.cube_material;
+        }
         if self.gpu_registry.is_up_to_date(asset_id, revision) {
             if let Some(handle) = self.material_assets.get_by_asset_id(asset_id) {
                 // A texture may have arrived (or been unloaded) while
@@ -18641,6 +19705,21 @@ impl Renderer {
         revision: u64,
         texture_data: &crate::gltf_importer::TextureData,
     ) -> Result<Handle<TextureAsset>, String> {
+        if !upload_result_accepted(
+            &self.unloaded_asset_ids,
+            &self.gpu_registry,
+            asset_id,
+            revision,
+        ) {
+            tracing::warn!(
+                asset_id = %asset_id,
+                revision,
+                "rejected late or stale texture upload"
+            );
+            return Err(format!(
+                "asset {asset_id} was unloaded or the revision {revision} is stale"
+            ));
+        }
         if self.gpu_registry.is_up_to_date(asset_id, revision) {
             if let Some(handle) = self.texture_assets.get_by_asset_id(asset_id) {
                 self.gpu_registry.record_cache_hit();
@@ -18732,32 +19811,34 @@ impl Renderer {
         self.invalidate_shadow_map();
     }
 
-    /// Completely unload an asset from GPU buffers, texture views, and asset managers.
+    /// Completely unload a confirmed deleted asset from GPU buffers, texture
+    /// views, asset managers, pending work, resolution cache and registry.
     pub fn unload_asset(&mut self, asset_id: crate::asset_database::AssetId) {
-        // Prune any pending rebind for the material being unloaded
-        // (when this id is a material); other dependents are unchanged.
-        if let Some(material_handle) = self.material_assets.get_by_asset_id(asset_id) {
-            self.pending_material_rebinds.remove(&material_handle);
-        }
-        // Materials referencing this texture (when this id is a
-        // texture) must fall back to the placeholder views. Queue
-        // their rebinds; applying one resolves missing slots to the
-        // fallbacks. (One-time scan on unload, not per frame.)
-        let dependents: Vec<Handle<MaterialAsset>> = self
-            .material_assets
-            .iter()
-            .filter(|(_, material)| material.texture_asset_ids.contains(&Some(asset_id)))
-            .map(|(material_handle, _)| *material_handle)
-            .collect();
-        self.mesh_assets.remove_by_asset_id(asset_id);
-        self.material_assets.remove_by_asset_id(asset_id);
-        self.texture_assets.remove_by_asset_id(asset_id);
-        self.gpu_registry.mark_unloaded(asset_id);
-        for material_handle in dependents {
-            if self.material_assets.get_ref(material_handle).is_some() {
-                self.pending_material_rebinds.insert(material_handle);
-            }
-        }
+        let outcome = unload_asset_state(
+            asset_id,
+            &mut self.mesh_assets,
+            &mut self.material_assets,
+            &mut self.texture_assets,
+            &mut self.gpu_registry,
+            &mut self.resolution_cache,
+            &mut self.pending_model_uploads,
+            &mut self.model_transforms,
+            &mut self.pending_material_rebinds,
+            &mut self.unloaded_asset_ids,
+        );
+        // Dependent materials must not keep sampling the removed texture.
+        // Rebind immediately when the Arc is unique; otherwise queue the
+        // fallback rebind and suppress draws until it completes (section 3.9).
+        let fallbacks = self.fallback_texture_views();
+        apply_dependent_material_rebinds(
+            &self.device,
+            &mut self.material_assets,
+            &self.texture_assets,
+            &fallbacks,
+            &self.scene_sampler,
+            &mut self.pending_material_rebinds,
+            outcome.dependent_materials,
+        );
         self.invalidate_shadow_map();
     }
 
@@ -18777,33 +19858,15 @@ impl Renderer {
     /// `Arc<MaterialAsset>` is shared (`get_mut` fails); callers
     /// queue such handles in `pending_material_rebinds`.
     pub(crate) fn try_rebind_material(&mut self, handle: Handle<MaterialAsset>) -> bool {
-        let Some(texture_asset_ids) = self
-            .material_assets
-            .get_ref(handle)
-            .map(|material| material.texture_asset_ids)
-        else {
-            return false;
-        };
         let fallbacks = self.fallback_texture_views();
-        let resolved = resolve_material_textures_from_ids(
-            texture_asset_ids,
+        rebind_material_against_textures(
+            &self.device,
+            &mut self.material_assets,
             &self.texture_assets,
             &fallbacks,
             &self.scene_sampler,
-        );
-        let device = self.device.clone();
-        let Some(material) = self.material_assets.get_mut(handle) else {
-            return false;
-        };
-        material.texture_revisions = resolved.revisions;
-        rebuild_material_bind_group(
-            &device,
-            material,
-            resolved.views,
-            resolved.samplers,
-            resolved.revisions,
-        );
-        true
+            handle,
+        )
     }
 
     /// Retry queued material rebinds, dropping entries whose
@@ -18947,7 +20010,11 @@ impl Renderer {
             });
 
             let key = (mesh_handle.id(), 0u64);
-            if let (Some(mesh), Some(material)) = (
+            if material_drawable(
+                &self.material_assets,
+                &self.pending_material_rebinds,
+                material_handle,
+            ) && let (Some(mesh), Some(material)) = (
                 self.mesh_assets.get(mesh_handle),
                 self.material_assets.get(material_handle),
             ) {
@@ -19257,6 +20324,13 @@ impl Renderer {
         msaa4: bool,
     ) -> Option<(u32, u32)> {
         let renderable = instance.renderable;
+        if !material_drawable(
+            &self.material_assets,
+            &self.pending_material_rebinds,
+            renderable.material,
+        ) {
+            return None;
+        }
         let (Some(mesh), Some(material)) = (
             self.mesh_assets.get(renderable.mesh),
             self.material_assets.get(renderable.material),
@@ -19295,6 +20369,13 @@ impl Renderer {
         instance: &RenderableInstance,
     ) -> bool {
         let renderable = instance.renderable;
+        if !material_drawable(
+            &self.material_assets,
+            &self.pending_material_rebinds,
+            renderable.material,
+        ) {
+            return false;
+        }
         let (Some(mesh), Some(material)) = (
             self.mesh_assets.get(renderable.mesh),
             self.material_assets.get(renderable.material),
@@ -19640,11 +20721,19 @@ impl Renderer {
                 {
                     Some((_, exists)) => *exists,
                     None if material_cache.len() < 16 => {
-                        let exists = self.material_assets.get(renderable.material).is_some();
+                        let exists = material_drawable(
+                            &self.material_assets,
+                            &self.pending_material_rebinds,
+                            renderable.material,
+                        );
                         material_cache.push((renderable.material, exists));
                         exists
                     }
-                    None => self.material_assets.get(renderable.material).is_some(),
+                    None => material_drawable(
+                        &self.material_assets,
+                        &self.pending_material_rebinds,
+                        renderable.material,
+                    ),
                 };
                 if !material_exists {
                     continue;
@@ -20171,6 +21260,11 @@ impl Renderer {
         let mut shadow_material_cache: Vec<(Handle<MaterialAsset>, ShadowPipeKind)> = Vec::new();
         for inst in shadow_casters(&snapshot.renderables) {
             let renderable = inst.renderable;
+            // A material waiting for a fallback rebind must not be drawn
+            // with its old bind group in the shadow pass either.
+            if self.pending_material_rebinds.contains(&renderable.material) {
+                continue;
+            }
             let kind = match shadow_material_cache
                 .iter()
                 .find(|(known, _)| *known == renderable.material)
@@ -20564,11 +21658,19 @@ impl Renderer {
             {
                 Some((_, exists)) => *exists,
                 None if material_cache.len() < 16 => {
-                    let exists = self.material_assets.get(renderable.material).is_some();
+                    let exists = material_drawable(
+                        &self.material_assets,
+                        &self.pending_material_rebinds,
+                        renderable.material,
+                    );
                     material_cache.push((renderable.material, exists));
                     exists
                 }
-                None => self.material_assets.get(renderable.material).is_some(),
+                None => material_drawable(
+                    &self.material_assets,
+                    &self.pending_material_rebinds,
+                    renderable.material,
+                ),
             };
             if !material_exists {
                 continue;
