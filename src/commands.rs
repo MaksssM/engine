@@ -1384,6 +1384,119 @@ impl Command for SetMeshRendererMaterialCommand {
     }
 }
 
+/// One of the two [`MeshRenderer`] shadow flags edited by
+/// [`SetMeshRendererShadowFlagCommand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshRendererShadowFlag {
+    CastShadows,
+    ReceiveShadows,
+}
+
+/// Command to flip one [`MeshRenderer`] shadow flag, preserving the
+/// material path and the other flag across execute/undo/redo.
+pub struct SetMeshRendererShadowFlagCommand {
+    entity: Entity,
+    flag: MeshRendererShadowFlag,
+    old: MeshRenderer,
+    new: MeshRenderer,
+}
+
+impl SetMeshRendererShadowFlagCommand {
+    /// `None` when the entity has no `MeshRenderer` or the target flag
+    /// already equals `value`.
+    pub fn new(
+        world: &World,
+        entity: Entity,
+        flag: MeshRendererShadowFlag,
+        value: bool,
+    ) -> Option<Self> {
+        let old = world.get::<MeshRenderer>(entity)?.clone();
+        let mut new = old.clone();
+        match flag {
+            MeshRendererShadowFlag::CastShadows => new.cast_shadows = value,
+            MeshRendererShadowFlag::ReceiveShadows => new.receive_shadows = value,
+        }
+        if new == old {
+            return None;
+        }
+        Some(Self {
+            entity,
+            flag,
+            old,
+            new,
+        })
+    }
+
+    pub fn entity(&self) -> Entity {
+        self.entity
+    }
+
+    pub fn flag(&self) -> MeshRendererShadowFlag {
+        self.flag
+    }
+
+    pub fn old_value(&self) -> bool {
+        match self.flag {
+            MeshRendererShadowFlag::CastShadows => self.old.cast_shadows,
+            MeshRendererShadowFlag::ReceiveShadows => self.old.receive_shadows,
+        }
+    }
+
+    pub fn new_value(&self) -> bool {
+        match self.flag {
+            MeshRendererShadowFlag::CastShadows => self.new.cast_shadows,
+            MeshRendererShadowFlag::ReceiveShadows => self.new.receive_shadows,
+        }
+    }
+}
+
+impl Command for SetMeshRendererShadowFlagCommand {
+    fn name(&self) -> &str {
+        match self.flag {
+            MeshRendererShadowFlag::CastShadows => "Set Cast Shadows",
+            MeshRendererShadowFlag::ReceiveShadows => "Set Receive Shadows",
+        }
+    }
+
+    fn description(&self) -> &str {
+        "Change a MeshRenderer shadow flag"
+    }
+
+    fn validate(&self, world: &World) -> Result<(), String> {
+        if world.get::<MeshRenderer>(self.entity).is_some() {
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no MeshRenderer", self.entity))
+        }
+    }
+
+    fn execute(&mut self, world: &mut World) -> Result<(), String> {
+        if let Some(mut renderer) = world.get_mut::<MeshRenderer>(self.entity) {
+            *renderer = self.new.clone();
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no MeshRenderer", self.entity))
+        }
+    }
+
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        if let Some(mut renderer) = world.get_mut::<MeshRenderer>(self.entity) {
+            *renderer = self.old.clone();
+            Ok(())
+        } else {
+            Err(format!("entity {:?} has no MeshRenderer", self.entity))
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 /// Materials assignable in the inspector, anchored to `project_paths`
 /// (never reads CWD).
 pub(crate) fn list_assignable_materials_in_project(
@@ -3182,6 +3295,144 @@ mod tests {
             mr.cast_shadows && !mr.receive_shadows,
             "flags preserved on redo"
         );
+    }
+
+    #[test]
+    fn shadow_flag_commands_toggle_undo_redo_and_preserve_other_fields() {
+        let mut world = World::new();
+        let entity = world
+            .spawn(crate::core::components::MeshRenderer {
+                material_path: "builtin/color".to_string(),
+                cast_shadows: true,
+                receive_shadows: true,
+            })
+            .id();
+        let other = world
+            .spawn(crate::core::components::MeshRenderer {
+                material_path: "builtin/red".to_string(),
+                cast_shadows: true,
+                receive_shadows: true,
+            })
+            .id();
+        let mut history = HistoryManager::default();
+
+        // No-op values create no command.
+        assert!(
+            SetMeshRendererShadowFlagCommand::new(
+                &world,
+                entity,
+                MeshRendererShadowFlag::CastShadows,
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            SetMeshRendererShadowFlagCommand::new(
+                &world,
+                entity,
+                MeshRendererShadowFlag::ReceiveShadows,
+                true
+            )
+            .is_none()
+        );
+
+        // Cast shadows: true -> false, undo, redo.
+        let cast_cmd = SetMeshRendererShadowFlagCommand::new(
+            &world,
+            entity,
+            MeshRendererShadowFlag::CastShadows,
+            false,
+        )
+        .expect("cast command");
+        assert_eq!(cast_cmd.name(), "Set Cast Shadows");
+        assert_eq!(cast_cmd.old_value(), true);
+        assert_eq!(cast_cmd.new_value(), false);
+        history.push(Box::new(cast_cmd), &mut world).unwrap();
+        let mr = world.get::<MeshRenderer>(entity).unwrap();
+        assert!(!mr.cast_shadows);
+        assert!(mr.receive_shadows, "receive flag must not change");
+        assert_eq!(mr.material_path, "builtin/color");
+        let other_mr = world.get::<MeshRenderer>(other).unwrap();
+        assert!(other_mr.cast_shadows && other_mr.receive_shadows);
+
+        history.undo(&mut world).unwrap();
+        let mr = world.get::<MeshRenderer>(entity).unwrap();
+        assert!(mr.cast_shadows, "undo restores cast");
+        assert!(mr.receive_shadows);
+        history.redo(&mut world).unwrap();
+        let mr = world.get::<MeshRenderer>(entity).unwrap();
+        assert!(!mr.cast_shadows, "redo reapplies cast");
+        assert!(mr.receive_shadows);
+
+        // Receive shadows: true -> false, undo, redo.
+        let receive_cmd = SetMeshRendererShadowFlagCommand::new(
+            &world,
+            entity,
+            MeshRendererShadowFlag::ReceiveShadows,
+            false,
+        )
+        .expect("receive command");
+        assert_eq!(receive_cmd.name(), "Set Receive Shadows");
+        history.push(Box::new(receive_cmd), &mut world).unwrap();
+        let mr = world.get::<MeshRenderer>(entity).unwrap();
+        assert!(!mr.receive_shadows);
+        assert!(!mr.cast_shadows, "cast flag must stay as it was");
+        assert_eq!(mr.material_path, "builtin/color");
+        history.undo(&mut world).unwrap();
+        let mr = world.get::<MeshRenderer>(entity).unwrap();
+        assert!(mr.receive_shadows, "undo restores receive");
+        assert!(!mr.cast_shadows);
+        history.redo(&mut world).unwrap();
+        let mr = world.get::<MeshRenderer>(entity).unwrap();
+        assert!(!mr.receive_shadows, "redo reapplies receive");
+        assert!(!mr.cast_shadows);
+    }
+
+    #[test]
+    fn shadow_flag_command_handles_missing_renderer_and_despawned_entity() {
+        let mut world = World::new();
+        let without_renderer = world.spawn_empty().id();
+        assert!(
+            SetMeshRendererShadowFlagCommand::new(
+                &world,
+                without_renderer,
+                MeshRendererShadowFlag::CastShadows,
+                false
+            )
+            .is_none()
+        );
+
+        let entity = world
+            .spawn(crate::core::components::MeshRenderer::default())
+            .id();
+        let mut cmd = SetMeshRendererShadowFlagCommand::new(
+            &world,
+            entity,
+            MeshRendererShadowFlag::CastShadows,
+            false,
+        )
+        .expect("command");
+        world.despawn(entity);
+        assert!(cmd.validate(&world).is_err());
+        assert!(cmd.execute(&mut world).is_err());
+        assert!(cmd.redo(&mut world).is_err());
+        assert!(cmd.undo(&mut world).is_err());
+
+        // History push of a command whose entity vanished is refused and
+        // recorded nowhere.
+        let live = world
+            .spawn(crate::core::components::MeshRenderer::default())
+            .id();
+        let mut history = HistoryManager::default();
+        let stale = SetMeshRendererShadowFlagCommand::new(
+            &world,
+            live,
+            MeshRendererShadowFlag::ReceiveShadows,
+            false,
+        )
+        .expect("command");
+        world.despawn(live);
+        assert!(history.push(Box::new(stale), &mut world).is_err());
     }
 
     #[test]

@@ -237,10 +237,16 @@ pub enum GpuBenchScenario {
     MixedReceive1000,
     ChunkBoundary,
     Culled10000,
+    /// P5.6.2 transparent-path scenarios (real Blend materials).
+    Blend100,
+    Blend1000,
+    /// Stress scenario; bounded benchmark override applies by default.
+    Blend10000,
+    OpaqueBlend1000,
 }
 
 impl GpuBenchScenario {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::Shared100,
         Self::Shared1000,
         Self::Shared10000,
@@ -252,6 +258,10 @@ impl GpuBenchScenario {
         Self::MixedReceive1000,
         Self::ChunkBoundary,
         Self::Culled10000,
+        Self::Blend100,
+        Self::Blend1000,
+        Self::Blend10000,
+        Self::OpaqueBlend1000,
     ];
 
     /// The five historical P5.5.0-P5.5.4 scenarios (surface validation run).
@@ -262,6 +272,21 @@ impl GpuBenchScenario {
         Self::Diversity1000,
         Self::Culled1000,
     ];
+
+    /// P5.6.2 transparent benchmark scenarios.
+    pub const P56_BLEND: [Self; 4] = [
+        Self::Blend100,
+        Self::Blend1000,
+        Self::Blend10000,
+        Self::OpaqueBlend1000,
+    ];
+
+    pub fn is_blend_scenario(self) -> bool {
+        matches!(
+            self,
+            Self::Blend100 | Self::Blend1000 | Self::Blend10000 | Self::OpaqueBlend1000
+        )
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -276,6 +301,10 @@ impl GpuBenchScenario {
             Self::MixedReceive1000 => "mixed_receive1000",
             Self::ChunkBoundary => "chunk_boundary",
             Self::Culled10000 => "culled10000",
+            Self::Blend100 => "blend100",
+            Self::Blend1000 => "blend1000",
+            Self::Blend10000 => "blend10000",
+            Self::OpaqueBlend1000 => "opaque_blend1000",
         }
     }
 
@@ -289,9 +318,11 @@ impl GpuBenchScenario {
             | Self::ManyMaterials1000
             | Self::MixedCast1000
             | Self::MixedReceive1000 => 1000,
-            Self::Shared10000 | Self::Culled10000 => 10000,
+            Self::Shared10000 | Self::Culled10000 | Self::Blend10000 => 10000,
             // INSTANCE_BATCH_CHUNK + 1 forces a two-chunk batch.
             Self::ChunkBoundary => crate::renderer::INSTANCE_BATCH_CHUNK + 1,
+            Self::Blend100 => 100,
+            Self::Blend1000 | Self::OpaqueBlend1000 => 1000,
         }
     }
 
@@ -314,6 +345,9 @@ impl GpuBenchScenario {
             Self::Culled1000 => 80.0,
             Self::ChunkBoundary => 760.0,
             Self::Culled10000 => 280.0,
+            Self::Blend100 => 40.0,
+            Self::Blend1000 | Self::OpaqueBlend1000 => 90.0,
+            Self::Blend10000 => 280.0,
         };
         ViewportCamera {
             position: Vec3::new(0.0, 0.0, distance),
@@ -478,6 +512,16 @@ pub struct GpuBenchFrameSample {
     /// Total frame wall time where measurable (surface: render + present;
     /// viewport: submission call, same as CPU submit).
     pub frame_total_ms: Option<f64>,
+    /// P5.6.2 transparent-path metrics for the measured call:
+    /// `transparent_visible_items` = visible Blend items routed to the sorted
+    /// queue; `transparent_sort_items` = items passed through the shared sort;
+    /// `transparent_draw_calls` = successful Blend individual draws;
+    /// `transparent_sort_ns` = CPU key-prep + sort time (gated by
+    /// `perf_instrumentation`).
+    pub transparent_visible_items: u32,
+    pub transparent_sort_items: u32,
+    pub transparent_draw_calls: u32,
+    pub transparent_sort_ns: u64,
 }
 
 fn fill_renderer_perf(sample: &mut GpuBenchFrameSample, renderer: &Renderer) {
@@ -492,6 +536,7 @@ fn fill_renderer_perf(sample: &mut GpuBenchFrameSample, renderer: &Renderer) {
     sample.shadow_collect_ns = renderer.perf_shadow_collect_ns;
     sample.shadow_encode_ns = renderer.perf_shadow_encode_ns;
     sample.draw_encode_ns = renderer.perf_draw_encode_ns;
+    sample.transparent_sort_ns = renderer.perf_transparent_sort_ns;
     let report = renderer.instance_buffer_report();
     sample.main_instance_capacity_bytes = report.main.capacity_bytes;
     sample.main_instance_active_bytes = report.main.active_bytes;
@@ -574,6 +619,12 @@ pub struct GpuBenchScenarioResult {
     pub median_shadow_instance_active_bytes: Option<u64>,
     pub shadow_instance_peak_bytes: Option<u64>,
     pub shadow_instance_reallocations: Option<u64>,
+    /// P5.6.2 transparent-path aggregates.
+    pub median_transparent_visible_items: Option<u32>,
+    pub median_transparent_sort_items: Option<u32>,
+    pub median_transparent_draw_calls: Option<u32>,
+    pub cpu_transparent_sort_p50_ms: Option<f64>,
+    pub cpu_transparent_sort_p95_ms: Option<f64>,
 }
 
 fn median_option_u32(values: Vec<Option<u32>>) -> Option<u32> {
@@ -891,6 +942,38 @@ pub fn summarize_gpu_samples(
                 .map(|s| Some(s.shadow_instance_reallocations))
                 .collect(),
         ),
+        median_transparent_visible_items: sorted_median_u32(
+            &mut samples
+                .iter()
+                .map(|s| s.transparent_visible_items)
+                .collect::<Vec<_>>(),
+        ),
+        median_transparent_sort_items: sorted_median_u32(
+            &mut samples
+                .iter()
+                .map(|s| s.transparent_sort_items)
+                .collect::<Vec<_>>(),
+        ),
+        median_transparent_draw_calls: sorted_median_u32(
+            &mut samples
+                .iter()
+                .map(|s| s.transparent_draw_calls)
+                .collect::<Vec<_>>(),
+        ),
+        cpu_transparent_sort_p50_ms: percentile_ns_ms(
+            &samples
+                .iter()
+                .map(|s| s.transparent_sort_ns)
+                .collect::<Vec<_>>(),
+        )
+        .0,
+        cpu_transparent_sort_p95_ms: percentile_ns_ms(
+            &samples
+                .iter()
+                .map(|s| s.transparent_sort_ns)
+                .collect::<Vec<_>>(),
+        )
+        .1,
     }
 }
 
@@ -944,10 +1027,82 @@ fn benchmark_many_materials(renderer: &mut Renderer, count: usize) -> Vec<Handle
     materials
 }
 
+/// P5.6.2 real Blend benchmark material: alpha 0.5, uploaded through the
+/// production upload path so the sorted transparent pipeline is used.
+fn benchmark_blend_material(renderer: &mut Renderer) -> Handle<MaterialAsset> {
+    use crate::gltf_importer::{AlphaMode, MaterialData};
+    let data = MaterialData {
+        name: "bench_blend".to_string(),
+        base_color_factor: [0.2, 0.45, 0.9, 0.5],
+        metallic_factor: 0.0,
+        roughness_factor: 0.8,
+        base_color_texture: None,
+        metallic_roughness_texture: None,
+        normal_texture: None,
+        occlusion_texture: None,
+        emissive_texture: None,
+        emissive_factor: [0.0; 3],
+        alpha_mode: AlphaMode::Blend,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        normal_scale: 1.0,
+        occlusion_strength: 1.0,
+    };
+    let id = crate::asset_database::AssetId::from_u64_pair(0x5056_0000_0000_0001, 1);
+    renderer.upload_material(id, 1, &data)
+}
+
+/// Scenario-specific repetition bounds. `chunk_boundary` keeps its existing
+/// P5.5.5 env override; P5.6.2 `blend10000` is a stress scenario (10k
+/// individual Blend draws per frame) with a bounded default (20 warmup / 100
+/// measured / 1 rep), overridable via `P56_BLEND10000_BENCH_*`. All other
+/// scenarios use the global values.
+fn scenario_bounded_frames(
+    scenario: GpuBenchScenario,
+    warmup: u32,
+    frames: u32,
+    reps: u32,
+) -> (u32, u32, u32) {
+    match scenario {
+        GpuBenchScenario::ChunkBoundary => (
+            p55_env_u32("P55_CHUNK_BENCH_WARMUP", warmup),
+            p55_env_u32("P55_CHUNK_BENCH_FRAMES", frames),
+            p55_env_u32("P55_CHUNK_BENCH_REPS", reps),
+        ),
+        GpuBenchScenario::Blend10000 => (
+            p55_env_u32("P56_BLEND10000_BENCH_WARMUP", 20),
+            p55_env_u32("P56_BLEND10000_BENCH_FRAMES", 100),
+            p55_env_u32("P56_BLEND10000_BENCH_REPS", 1),
+        ),
+        _ => (warmup, frames, reps),
+    }
+}
+
 /// Extra P5.5.5 per-scenario JSON keys shared by the viewport and surface
 /// writers. Historical baseline files are never modified by this path.
+/// P5.6.2 appends transparent-path counters and the gated sort timer.
 fn p55_extra_scenario_json(result: &GpuBenchScenarioResult) -> String {
     let mut json = String::new();
+    json.push_str(&format!(
+        "      \"transparent_visible_items\": {},\n",
+        p55_opt_u32(result.median_transparent_visible_items)
+    ));
+    json.push_str(&format!(
+        "      \"transparent_sort_items\": {},\n",
+        p55_opt_u32(result.median_transparent_sort_items)
+    ));
+    json.push_str(&format!(
+        "      \"transparent_draw_calls\": {},\n",
+        p55_opt_u32(result.median_transparent_draw_calls)
+    ));
+    json.push_str(&format!(
+        "      \"cpu_transparent_sort_p50_ms\": {},\n",
+        p55_opt_f64(result.cpu_transparent_sort_p50_ms)
+    ));
+    json.push_str(&format!(
+        "      \"cpu_transparent_sort_p95_ms\": {},\n",
+        p55_opt_f64(result.cpu_transparent_sort_p95_ms)
+    ));
     json.push_str(&format!(
         "      \"median_main_draw_calls\": {},\n",
         p55_opt_u32(result.median_main_draw_calls)
@@ -1084,19 +1239,10 @@ pub fn run_gpu_benchmark_scenario(
 ) -> GpuBenchScenarioResult {
     let camera = scenario.camera();
     let force_shadow = p55_force_shadow_enabled();
-    // P5.5.5: the 65537-object chunk-boundary scenario is very expensive in
-    // the individual reference mode (65537 draw calls per pass per frame).
-    // Optional bounded overrides apply only to that scenario and are recorded
-    // in the JSON methodology; production defaults remain 60/300/3.
-    let (warmup, frames, reps) = if scenario == GpuBenchScenario::ChunkBoundary {
-        (
-            p55_env_u32("P55_CHUNK_BENCH_WARMUP", warmup),
-            p55_env_u32("P55_CHUNK_BENCH_FRAMES", frames),
-            p55_env_u32("P55_CHUNK_BENCH_REPS", reps),
-        )
-    } else {
-        (warmup, frames, reps)
-    };
+    // P5.5.5/P5.6.2: expensive stress scenarios (chunk_boundary, blend10000)
+    // have bounded env overrides recorded in the JSON methodology; default
+    // production values remain 60/300/3 except blend10000's bounded default.
+    let (warmup, frames, reps) = scenario_bounded_frames(scenario, warmup, frames, reps);
     let mut timings: HashMap<u64, GpuPassTimings> = HashMap::new();
     let mut raw: Vec<(u64, GpuBenchFrameSample)> = Vec::new();
     let mut next_frame_id: u64 = 1;
@@ -1164,6 +1310,10 @@ pub fn run_gpu_benchmark_scenario(
                 shadow_instance_reallocations: 0,
                 shadow_instance_peak_bytes: 0,
                 frame_total_ms: Some(cpu_submit_ms),
+                transparent_visible_items: renderer.viewport_transparent_visible_items,
+                transparent_sort_items: renderer.viewport_transparent_sort_items,
+                transparent_draw_calls: renderer.viewport_transparent_draw_calls,
+                transparent_sort_ns: 0,
             };
             fill_renderer_perf(&mut sample, renderer);
             if frame >= warmup {
@@ -1222,6 +1372,7 @@ pub fn run_gpu_surface_benchmark_scenario(
     frames: u32,
     reps: u32,
 ) -> Result<GpuBenchScenarioResult, String> {
+    let (warmup, frames, reps) = scenario_bounded_frames(scenario, warmup, frames, reps);
     let viewport_camera = scenario.camera();
     let camera = crate::camera::Camera3D {
         fov: viewport_camera.fov_y,
@@ -1312,6 +1463,10 @@ pub fn run_gpu_surface_benchmark_scenario(
                 shadow_instance_reallocations: 0,
                 shadow_instance_peak_bytes: 0,
                 frame_total_ms: None,
+                transparent_visible_items: renderer.frame_transparent_visible_items,
+                transparent_sort_items: renderer.frame_transparent_sort_items,
+                transparent_draw_calls: renderer.frame_transparent_draw_calls,
+                transparent_sort_ns: 0,
             };
             fill_renderer_perf(&mut sample, renderer);
             surface_frame.present();
@@ -1405,16 +1560,27 @@ pub fn run_p55_surface_validation_cli() -> i32 {
         renderer.blue_material(),
     ];
     let many = benchmark_many_materials(&mut renderer, 32);
+    let blend = benchmark_blend_material(&mut renderer);
+    let blend_materials = [blend];
+    let opaque_blend_materials = [renderer.cube_material(), blend];
     let warmup = p55_env_u32("P55_BENCH_WARMUP", 60);
     let frames = p55_env_u32("P55_BENCH_FRAMES", 300);
     let reps = p55_env_u32("P55_BENCH_REPS", 3);
     let mut scenario_results: Vec<(GpuBenchScenario, GpuBenchScenarioResult)> = Vec::new();
-    // Surface validation keeps the five historical core scenarios (the
-    // offscreen viewport harness covers all eleven stress scenarios).
-    for scenario in GpuBenchScenario::CORE {
+    // Surface validation runs the five historical core scenarios plus the
+    // P5.6.2 transparent scenarios (the offscreen viewport harness covers all
+    // fifteen scenarios).
+    for scenario in GpuBenchScenario::CORE
+        .into_iter()
+        .chain(GpuBenchScenario::P56_BLEND)
+    {
         let materials: &[Handle<MaterialAsset>] = match scenario {
             GpuBenchScenario::Diversity1000 => &diversity,
             GpuBenchScenario::ManyMaterials1000 => &many,
+            GpuBenchScenario::Blend100
+            | GpuBenchScenario::Blend1000
+            | GpuBenchScenario::Blend10000 => &blend_materials,
+            GpuBenchScenario::OpaqueBlend1000 => &opaque_blend_materials,
             _ => &shared,
         };
         match run_gpu_surface_benchmark_scenario(
@@ -1441,7 +1607,7 @@ pub fn run_p55_surface_validation_cli() -> i32 {
     let out_path = match std::env::var_os("P55_BASELINE_OUT") {
         Some(value) if !value.is_empty() => std::path::PathBuf::from(value),
         _ => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "docs/performance/baselines/p5.5.5-surface-{}.json",
+            "docs/performance/baselines/p5.6.2-surface-{}.json",
             if reference {
                 "reference-individual"
             } else {
@@ -1789,7 +1955,7 @@ fn p55_env_u32(name: &str, default: u32) -> u32 {
 
 fn p55_result_summary_line(result: &GpuBenchScenarioResult) -> String {
     format!(
-        "{} frames={} cpu_p50={:?} cpu_p95={:?} draws={:?} instanced_batches={:?} instanced_objects={:?} instanced_draws={:?} fallback_batches={:?} fallback_objects={:?} shadow_draws={:?} shadow_instanced_batches={:?} shadow_instanced_draws={:?} shadow_instanced_instances={:?} shadow_fallback_casters={:?} shadow_individual_draws={:?} visible={:?} culled={:?} gpu_viewport_samples={} gpu_surface_samples={} gpu_shadow_samples={}",
+        "{} frames={} cpu_p50={:?} cpu_p95={:?} draws={:?} instanced_batches={:?} instanced_objects={:?} instanced_draws={:?} fallback_batches={:?} fallback_objects={:?} shadow_draws={:?} shadow_instanced_batches={:?} shadow_instanced_draws={:?} shadow_instanced_instances={:?} shadow_fallback_casters={:?} shadow_individual_draws={:?} visible={:?} culled={:?} transparent_visible={:?} transparent_sorted={:?} transparent_draws={:?} transparent_sort_p50_ms={:?} gpu_viewport_samples={} gpu_surface_samples={} gpu_shadow_samples={}",
         result.scenario,
         result.frames,
         result.cpu_p50_ms,
@@ -1808,6 +1974,10 @@ fn p55_result_summary_line(result: &GpuBenchScenarioResult) -> String {
         result.median_shadow_individual_draws,
         result.median_visible,
         result.median_culled,
+        result.median_transparent_visible_items,
+        result.median_transparent_sort_items,
+        result.median_transparent_draw_calls,
+        result.cpu_transparent_sort_p50_ms,
         result.gpu_viewport_samples,
         result.gpu_surface_samples,
         result.gpu_shadow_samples
@@ -1825,7 +1995,7 @@ fn p55_gpu_json(
     json.push_str("  \"schema_version\": 1,\n");
     match path {
         GpuBenchPath::Surface => {
-            json.push_str("  \"phase\": \"P5.5.5 main-surface performance (production render_scene surface path, core 5 scenarios)\",\n");
+            json.push_str("  \"phase\": \"P5.6.2 main-surface performance (production render_scene surface path, core 5 + 4 P5.6 blend scenarios)\",\n");
             json.push_str(&format!(
                 "  \"renderer\": \"{} ({} main surface submission path)\",\n",
                 if renderer.reference_individual {
@@ -1841,7 +2011,7 @@ fn p55_gpu_json(
             ));
         }
         GpuBenchPath::Viewport => {
-            json.push_str("  \"phase\": \"P5.5.5 viewport performance (offscreen render_scene_to_viewport path, all 11 scenarios)\",\n");
+            json.push_str("  \"phase\": \"P5.6.2 viewport performance (offscreen render_scene_to_viewport path, all 15 scenarios incl. P5.6 blend)\",\n");
             json.push_str(&format!(
                 "  \"renderer\": \"{} ({} viewport submission path)\",\n",
                 if renderer.reference_individual {
@@ -1873,7 +2043,7 @@ fn p55_gpu_json(
         "  \"forced_shadow_refresh\": {},\n",
         p55_force_shadow_enabled()
     ));
-    json.push_str("  \"baseline_commit\": \"master f8493856cb11aacfb14313b64f33027e14a53837 (measurements taken on feature/p55-gpu-instancing P5.5.5)\",\n");
+    json.push_str("  \"baseline_commit\": \"master c232de219b80aa600ad92d996b52c6998644c992 + P5.6.0-P5.6.2 uncommitted on feature/p56-transparency\",\n");
     json.push_str("  \"environment\": {\n");
     let (adapter_name, adapter_backend, adapter_driver) = match &renderer.adapter_info {
         Some(info) => (
@@ -1948,6 +2118,13 @@ fn p55_gpu_json(
         p55_env_u32("P55_CHUNK_BENCH_FRAMES", frames),
         p55_env_u32("P55_CHUNK_BENCH_REPS", reps)
     ));
+    json.push_str(&format!(
+        "    \"blend10000_override\": \"warmup={} frames={} reps={} (bounded stress default; override with P56_BLEND10000_BENCH_*)\",\n",
+        p55_env_u32("P56_BLEND10000_BENCH_WARMUP", 20),
+        p55_env_u32("P56_BLEND10000_BENCH_FRAMES", 100),
+        p55_env_u32("P56_BLEND10000_BENCH_REPS", 1)
+    ));
+    json.push_str("    \"transparent_metric\": \"transparent counters describe the sorted Blend queue (visible items, items passed to sort, successful Blend individual draws); cpu_transparent_sort_* is key-prep + sort CPU time under perf_instrumentation only, separate from cpu_submit and GPU time; Blend color draws are individual sorted draws, not instanced\",\n");
     json.push_str("    \"pooling\": \"all repetitions pooled per scenario\",\n");
     json.push_str(&format!(
         "    \"shadow_refresh\": \"{}\",\n",
@@ -2163,6 +2340,9 @@ pub fn run_p55_baseline_cli() -> i32 {
         renderer.blue_material(),
     ];
     let many = benchmark_many_materials(&mut renderer, 32);
+    let blend = benchmark_blend_material(&mut renderer);
+    let blend_materials = [blend];
+    let opaque_blend_materials = [renderer.cube_material(), blend];
     let warmup = p55_env_u32("P55_BENCH_WARMUP", 60);
     let frames = p55_env_u32("P55_BENCH_FRAMES", 300);
     let reps = p55_env_u32("P55_BENCH_REPS", 3);
@@ -2171,6 +2351,10 @@ pub fn run_p55_baseline_cli() -> i32 {
         let materials: &[Handle<MaterialAsset>] = match scenario {
             GpuBenchScenario::Diversity1000 => &diversity,
             GpuBenchScenario::ManyMaterials1000 => &many,
+            GpuBenchScenario::Blend100
+            | GpuBenchScenario::Blend1000
+            | GpuBenchScenario::Blend10000 => &blend_materials,
+            GpuBenchScenario::OpaqueBlend1000 => &opaque_blend_materials,
             _ => &shared,
         };
         scenario_results.push((
@@ -2202,11 +2386,11 @@ pub fn run_p55_baseline_cli() -> i32 {
     json.push_str("{\n");
     json.push_str("  \"schema_version\": 1,\n");
     json.push_str(&format!(
-        "  \"phase\": \"{} (P5.5.5 harness, same scenarios/config; all 11 scenarios)\",\n",
+        "  \"phase\": \"{} (P5.6.2 harness, same scenarios/config; all 15 scenarios incl. P5.6 blend)\",\n",
         if p55_force_shadow_enabled() {
-            "P5.5.5 viewport performance, forced shadow refresh"
+            "P5.6.2 viewport performance, forced shadow refresh"
         } else {
-            "P5.5.5 viewport performance, steady cached shadow"
+            "P5.6.2 viewport performance, steady cached shadow"
         }
     ));
     json.push_str(&format!(
@@ -2234,7 +2418,7 @@ pub fn run_p55_baseline_cli() -> i32 {
         "  \"forced_shadow_refresh\": {},\n",
         p55_force_shadow_enabled()
     ));
-    json.push_str("  \"baseline_commit\": \"master f8493856cb11aacfb14313b64f33027e14a53837 (measurements taken on feature/p55-gpu-instancing P5.5.5)\",\n");
+    json.push_str("  \"baseline_commit\": \"master c232de219b80aa600ad92d996b52c6998644c992 + P5.6.0-P5.6.2 uncommitted on feature/p56-transparency\",\n");
     json.push_str("  \"environment\": {\n");
     // Adapter identity comes from Renderer.adapter_info (adapter.get_info()
     // at creation, P5.5.1); fall back to an explicit unavailable marker.
@@ -2294,6 +2478,20 @@ pub fn run_p55_baseline_cli() -> i32 {
         p55_env_u32("P55_CHUNK_BENCH_FRAMES", frames),
         p55_env_u32("P55_CHUNK_BENCH_REPS", reps)
     ));
+    json.push_str(&format!(
+        "    \"blend10000_override\": \"warmup={} frames={} reps={} (bounded stress default; override with P56_BLEND10000_BENCH_*)\",\n",
+        p55_env_u32("P56_BLEND10000_BENCH_WARMUP", 20),
+        p55_env_u32("P56_BLEND10000_BENCH_FRAMES", 100),
+        p55_env_u32("P56_BLEND10000_BENCH_REPS", 1)
+    ));
+    json.push_str("    \"transparent_metric\": \"transparent counters describe the sorted Blend queue (visible items, items passed to sort, successful Blend individual draws); cpu_transparent_sort_* is key-prep + sort CPU time under perf_instrumentation only, separate from cpu_submit and GPU time; Blend color draws are individual snapshot-independent sorted draws, not instanced\",\n");
+    json.push_str(&format!(
+        "    \"blend10000_override\": \"warmup={} frames={} reps={} (bounded stress default; override with P56_BLEND10000_BENCH_*)\",\n",
+        p55_env_u32("P56_BLEND10000_BENCH_WARMUP", 20),
+        p55_env_u32("P56_BLEND10000_BENCH_FRAMES", 100),
+        p55_env_u32("P56_BLEND10000_BENCH_REPS", 1)
+    ));
+    json.push_str("    \"transparent_metric\": \"transparent counters describe the sorted Blend queue (visible items, items passed to sort, successful Blend individual draws); cpu_transparent_sort_* is key-prep + sort CPU time under perf_instrumentation only, separate from cpu_submit and GPU time; Blend color draws are individual sorted draws, not instanced\",\n");
     json.push_str("    \"pooling\": \"all repetitions pooled per scenario\",\n");
     json.push_str(
         "    \"cpu_metric\": \"Instant around render_scene_to_viewport submission call only\",\n",
@@ -2442,7 +2640,7 @@ pub fn run_p55_baseline_cli() -> i32 {
     let out_path = match std::env::var_os("P55_BASELINE_OUT") {
         Some(value) if !value.is_empty() => std::path::PathBuf::from(value),
         _ => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "docs/performance/baselines/p5.5.5-viewport-{}-{}.json",
+            "docs/performance/baselines/p5.6.2-viewport-{}-{}.json",
             if reference {
                 "reference-individual"
             } else {
@@ -2711,6 +2909,39 @@ mod tests {
     }
 
     #[test]
+    fn p56_blend_scenarios_have_expected_names_sizes_and_cameras() {
+        assert_eq!(GpuBenchScenario::ALL.len(), 15);
+        let expected = [
+            (GpuBenchScenario::Blend100, "blend100", 100usize, 40.0f32),
+            (GpuBenchScenario::Blend1000, "blend1000", 1000, 90.0),
+            (GpuBenchScenario::Blend10000, "blend10000", 10000, 280.0),
+            (
+                GpuBenchScenario::OpaqueBlend1000,
+                "opaque_blend1000",
+                1000,
+                90.0,
+            ),
+        ];
+        for (scenario, name, entities, camera_z) in expected {
+            assert!(scenario.is_blend_scenario());
+            assert_eq!(scenario.name(), name);
+            assert_eq!(scenario.entity_count(), entities);
+            assert_eq!(scenario.camera().position.z, camera_z);
+            assert!(GpuBenchScenario::P56_BLEND.contains(&scenario));
+            assert!(GpuBenchScenario::ALL.contains(&scenario));
+            // Transparent scenarios are not part of the historical core 5.
+            assert!(!GpuBenchScenario::CORE.contains(&scenario));
+        }
+        assert!(
+            GpuBenchScenario::ALL
+                .iter()
+                .filter(|scenario| scenario.is_blend_scenario())
+                .count()
+                == 4
+        );
+    }
+
+    #[test]
     fn culled_scenario_places_entities_behind_camera() {
         let (mesh, materials) = fabricated_handles();
         let (_world, positions) =
@@ -2770,6 +3001,10 @@ mod tests {
             shadow_instance_reallocations: 0,
             shadow_instance_peak_bytes: 0,
             frame_total_ms: Some(cpu),
+            transparent_visible_items: 0,
+            transparent_sort_items: 0,
+            transparent_draw_calls: 0,
+            transparent_sort_ns: 0,
         }
     }
 
