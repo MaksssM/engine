@@ -1506,13 +1506,13 @@ pub fn run_gpu_surface_benchmark_scenario(
     Ok(summarize_gpu_samples(scenario.name(), &samples))
 }
 
-/// Shared hidden-window benchmark/validation context. The window is 640x480,
-/// hidden, and backed by the same production `Renderer::new` path as the app.
-fn create_p55_hidden_renderer() -> Result<
+/// Creates the single hidden 640x480 window used by the benchmark CLIs.
+/// winit allows only one `EventLoop` per process, so multi-rep CLIs create
+/// the window once and build a fresh `Renderer` per rep from it.
+fn create_p55_hidden_window() -> Result<
     (
         winit::event_loop::EventLoop<()>,
         std::sync::Arc<winit::window::Window>,
-        Renderer,
     ),
     String,
 > {
@@ -1525,7 +1525,20 @@ fn create_p55_hidden_renderer() -> Result<
                 .with_visible(false),
         )
         .map_err(|error| format!("window unavailable: {error:?}"))?;
-    let window = std::sync::Arc::new(window);
+    Ok((event_loop, std::sync::Arc::new(window)))
+}
+
+/// Shared hidden-window benchmark/validation context. The window is 640x480,
+/// hidden, and backed by the same production `Renderer::new` path as the app.
+fn create_p55_hidden_renderer() -> Result<
+    (
+        winit::event_loop::EventLoop<()>,
+        std::sync::Arc<winit::window::Window>,
+        Renderer,
+    ),
+    String,
+> {
+    let (event_loop, window) = create_p55_hidden_window()?;
     let renderer = pollster::block_on(Renderer::new(
         std::sync::Arc::clone(&window),
         crate::quality::QualityPreset::High,
@@ -2694,6 +2707,2213 @@ pub fn run_p55_baseline_cli() -> i32 {
     0
 }
 
+// ---------------------------------------------------------------------------
+// P5.7.3 `gpu_asset_churn` benchmark (P55_BASELINE=churn)
+//
+// Drives the PRODUCTION lifecycle entrypoints on a real hidden-window
+// Renderer: upload_mesh/upload_material/upload_texture (replace = higher
+// revision upload), invalidate_asset + re-upload (production reimport), and
+// unload_asset (the exact call Editor::drain_gpu_unloads_to makes per queued
+// id) followed by process_gpu_cleanup(&[]) as the next-frame equivalent.
+// The App/Editor queue itself is not instantiated because this harness owns
+// the Renderer directly, exactly like the P5.5 surface/fallback CLIs.
+// Restoration is asserted against production GpuMemorySnapshot/live totals:
+// logical tracked sizes only — 'Logical tracked sizes; not physical GPU
+// allocation.' CPU time is per-cycle lifecycle overhead, not FPS.
+// ---------------------------------------------------------------------------
+
+const CHURN_KIND_MESH: usize = 0;
+const CHURN_KIND_TEXTURE: usize = 1;
+const CHURN_KIND_MATERIAL: usize = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChurnKindOps {
+    upload: u32,
+    replace: u32,
+    reimport: u32,
+    delete: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChurnOp {
+    Upload,
+    Replace,
+    Reimport,
+}
+
+fn churn_count_op(ops: &mut [ChurnKindOps; 3], kind: usize, op: ChurnOp) {
+    match op {
+        ChurnOp::Upload => ops[kind].upload += 1,
+        ChurnOp::Replace => ops[kind].replace += 1,
+        ChurnOp::Reimport => ops[kind].reimport += 1,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChurnChecks {
+    passed: u32,
+    failed: u32,
+    skipped: u32,
+    failures: Vec<String>,
+}
+
+impl ChurnChecks {
+    fn expect(&mut self, condition: bool, label: String) {
+        if condition {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+            if self.failures.len() < 64 {
+                self.failures.push(label);
+            }
+        }
+    }
+
+    fn expect_eq_usize(&mut self, actual: usize, expected: usize, label: &str) {
+        self.expect(
+            actual == expected,
+            format!("{label}: expected {expected}, got {actual}"),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChurnConfig {
+    seed: u32,
+    cycles: u32,
+    reps: u32,
+    focused: u32,
+}
+
+fn churn_config_from_env() -> ChurnConfig {
+    ChurnConfig {
+        seed: p55_env_u32("P55_CHURN_SEED", 0x5733),
+        cycles: p55_env_u32("P55_CHURN_CYCLES", 1000).max(1),
+        reps: p55_env_u32("P55_CHURN_REPS", 3).max(1),
+        focused: p55_env_u32("P55_CHURN_FOCUSED", 25),
+    }
+}
+
+/// Deterministic churn asset id. Two FNV-1a streams (as in
+/// `derive_sub_asset_id`) over seed/rep/cycle/slot, xor-masked with a fixed
+/// P5.7.3 marker so ids cannot collide with builtin ids.
+fn churn_asset_id(seed: u32, rep: u32, cycle: u32, slot: u32) -> crate::asset_database::AssetId {
+    const PRIME: u64 = 0x1000_0000_01b3;
+    fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash
+    }
+    let mut lo: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hi: u64 = 0x9e37_79b9_7f4a_7c15;
+    for value in [seed, rep, cycle, slot, 0x5057_3303_u32] {
+        let bytes = value.to_le_bytes();
+        lo = mix(lo, &bytes);
+        hi = mix(hi, &bytes);
+    }
+    crate::asset_database::AssetId::from_u64_pair(hi ^ 0x5057_3300_0000_0000, lo ^ u64::from(seed))
+}
+
+fn churn_mesh_data(cycle: u32, revision: u64) -> crate::gltf_importer::MeshData {
+    use crate::gltf_importer::{MeshBounds, MeshData, MeshVertex, PrimitiveType};
+    let z = revision as f32 * 0.01;
+    let positions = [
+        [-1.0, -1.0, z],
+        [1.0, -1.0, z],
+        [1.0, 1.0, z],
+        [-1.0, 1.0, z],
+    ];
+    let vertices: Vec<MeshVertex> = positions
+        .iter()
+        .enumerate()
+        .map(|(index, position)| MeshVertex {
+            position: *position,
+            normal: [0.0, 0.0, 1.0],
+            tex_coords: [(index % 2) as f32, (index / 2) as f32],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+        })
+        .collect();
+    let points: Vec<Vec3> = positions.iter().map(|pos| Vec3::from(*pos)).collect();
+    MeshData {
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        primitive_type: PrimitiveType::Triangles,
+        bounds: MeshBounds::from_finite_points(&points).unwrap_or(MeshBounds::EMPTY),
+        name: format!("churn_mesh_{cycle}_r{revision}"),
+        material: None,
+    }
+}
+
+fn churn_texture_data(cycle: u32, revision: u64) -> crate::gltf_importer::TextureData {
+    use crate::gltf_importer::{TextureData, TextureFormat, TextureSemantic};
+    let base = cycle
+        .wrapping_mul(31)
+        .wrapping_add((revision as u32).wrapping_mul(17));
+    let data: Vec<u8> = (0..64u32)
+        .map(|index| ((base.wrapping_add(index.wrapping_mul(7))) % 256) as u8)
+        .collect();
+    TextureData {
+        name: format!("churn_texture_{cycle}_r{revision}"),
+        width: 4,
+        height: 4,
+        format: TextureFormat::Rgba8,
+        data,
+        is_srgb: true,
+        sampler: crate::gltf_importer::TextureSamplerSettings::default(),
+        semantic: Some(TextureSemantic::Color),
+    }
+}
+
+fn churn_material_data(
+    tex_id: crate::asset_database::AssetId,
+    cycle: u32,
+    revision: u64,
+) -> crate::gltf_importer::MaterialData {
+    use crate::gltf_importer::{AlphaMode, MaterialData, TextureRef};
+    MaterialData {
+        name: format!("churn_material_{cycle}_r{revision}"),
+        base_color_factor: [0.8 + 0.05 * (revision as f32 % 3.0), 0.8, 0.7, 1.0],
+        metallic_factor: 0.0,
+        roughness_factor: 0.8,
+        base_color_texture: Some(TextureRef {
+            texture_id: tex_id,
+            tex_coord: 0,
+        }),
+        metallic_roughness_texture: None,
+        normal_texture: None,
+        occlusion_texture: None,
+        emissive_texture: None,
+        emissive_factor: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        normal_scale: 1.0,
+        occlusion_strength: 1.0,
+    }
+}
+
+/// Live-state snapshot used for restoration assertions. Cumulative counters
+/// are kept for delta reporting and monotonicity only; instance-buffer
+/// retained capacity/peak/reallocations are observational (no shrink
+/// policy exists or is added here).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ChurnLiveSnapshot {
+    ready_mesh_count: usize,
+    ready_material_count: usize,
+    ready_texture_count: usize,
+    ready_mesh_bytes: usize,
+    ready_material_bytes: usize,
+    ready_texture_bytes: usize,
+    stale_mesh_count: usize,
+    stale_material_count: usize,
+    stale_texture_count: usize,
+    stale_mesh_bytes: usize,
+    stale_material_bytes: usize,
+    stale_texture_bytes: usize,
+    ready_mesh_vertex_bytes: Option<usize>,
+    ready_mesh_index_bytes: Option<usize>,
+    stale_mesh_vertex_bytes: Option<usize>,
+    stale_mesh_index_bytes: Option<usize>,
+    pending_count: usize,
+    failed_count: usize,
+    unloaded_count: usize,
+    entries_total: usize,
+    manager_meshes: usize,
+    manager_materials: usize,
+    manager_textures: usize,
+    pending_model_uploads: usize,
+    pending_material_rebinds: usize,
+    model_transforms: usize,
+    resolution_cache_len: usize,
+    resolution_cache_negative_len: usize,
+    tombstone_count: usize,
+    model_buffer_count: usize,
+    model_buffer_bytes: usize,
+    cum_uploaded_meshes: usize,
+    cum_uploaded_materials: usize,
+    cum_uploaded_textures: usize,
+    cum_reimports: usize,
+    cum_cache_hits: usize,
+    cum_cache_misses: usize,
+    cum_failures: usize,
+    inst_main_active: usize,
+    inst_main_capacity: usize,
+    inst_main_peak_bytes: u64,
+    inst_main_reallocations: u64,
+    inst_viewport_active: usize,
+    inst_viewport_capacity: usize,
+    inst_viewport_peak_bytes: u64,
+    inst_viewport_reallocations: u64,
+    inst_shadow_active: usize,
+    inst_shadow_capacity: usize,
+    inst_shadow_peak_bytes: u64,
+    inst_shadow_reallocations: u64,
+}
+
+fn capture_churn_snapshot(renderer: &Renderer) -> ChurnLiveSnapshot {
+    let snap = renderer.gpu_memory_snapshot();
+    let reg = snap.registry;
+    ChurnLiveSnapshot {
+        ready_mesh_count: reg.ready_mesh_count,
+        ready_material_count: reg.ready_material_count,
+        ready_texture_count: reg.ready_texture_count,
+        ready_mesh_bytes: reg.ready_mesh_bytes,
+        ready_material_bytes: reg.ready_material_bytes,
+        ready_texture_bytes: reg.ready_texture_bytes,
+        stale_mesh_count: reg.stale_mesh_count,
+        stale_material_count: reg.stale_material_count,
+        stale_texture_count: reg.stale_texture_count,
+        stale_mesh_bytes: reg.stale_mesh_bytes,
+        stale_material_bytes: reg.stale_material_bytes,
+        stale_texture_bytes: reg.stale_texture_bytes,
+        ready_mesh_vertex_bytes: reg.ready_mesh_vertex_bytes,
+        ready_mesh_index_bytes: reg.ready_mesh_index_bytes,
+        stale_mesh_vertex_bytes: reg.stale_mesh_vertex_bytes,
+        stale_mesh_index_bytes: reg.stale_mesh_index_bytes,
+        pending_count: reg.pending_count,
+        failed_count: reg.failed_count,
+        unloaded_count: reg.unloaded_count,
+        entries_total: reg.ready_total_count()
+            + reg.stale_total_count()
+            + reg.pending_count
+            + reg.failed_count
+            + reg.unloaded_count,
+        manager_meshes: renderer.mesh_assets.len(),
+        manager_materials: renderer.material_assets.len(),
+        manager_textures: renderer.texture_assets.len(),
+        pending_model_uploads: renderer.pending_model_uploads.len(),
+        pending_material_rebinds: renderer.pending_material_rebinds.len(),
+        model_transforms: renderer.diagnostic_model_transforms_len(),
+        resolution_cache_len: renderer.diagnostic_resolution_cache_len(),
+        resolution_cache_negative_len: renderer.diagnostic_resolution_cache_negative_len(),
+        tombstone_count: renderer.diagnostic_unloaded_tombstone_count(),
+        model_buffer_count: snap.model_buffers.count,
+        model_buffer_bytes: snap.model_buffers.bytes,
+        cum_uploaded_meshes: snap.uploaded_meshes,
+        cum_uploaded_materials: snap.uploaded_materials,
+        cum_uploaded_textures: snap.uploaded_textures,
+        cum_reimports: snap.reimport_count,
+        cum_cache_hits: snap.cache_hits,
+        cum_cache_misses: snap.cache_misses,
+        cum_failures: snap.failure_count,
+        inst_main_active: snap.instances.main.active_instances,
+        inst_main_capacity: snap.instances.main.capacity_instances,
+        inst_main_peak_bytes: snap.instances.main.peak_bytes,
+        inst_main_reallocations: snap.instances.main.reallocations,
+        inst_viewport_active: snap.instances.viewport.active_instances,
+        inst_viewport_capacity: snap.instances.viewport.capacity_instances,
+        inst_viewport_peak_bytes: snap.instances.viewport.peak_bytes,
+        inst_viewport_reallocations: snap.instances.viewport.reallocations,
+        inst_shadow_active: snap.instances.shadow.active_instances,
+        inst_shadow_capacity: snap.instances.shadow.capacity_instances,
+        inst_shadow_peak_bytes: snap.instances.shadow.peak_bytes,
+        inst_shadow_reallocations: snap.instances.shadow.reallocations,
+    }
+}
+
+fn churn_push_diff(diffs: &mut Vec<String>, label: &str, expected: usize, actual: usize) {
+    if expected != actual {
+        diffs.push(format!("{label}: expected {expected}, got {actual}"));
+    }
+}
+
+fn churn_push_opt_diff(
+    diffs: &mut Vec<String>,
+    label: &str,
+    expected: Option<usize>,
+    actual: Option<usize>,
+) {
+    if expected != actual {
+        diffs.push(format!("{label}: expected {expected:?}, got {actual:?}"));
+    }
+}
+
+/// Live-field restoration diff. Cumulative counters are checked for
+/// monotonicity only. Tombstones are bounded (never required to shrink,
+/// they evict at the cap) and instance retained capacity is observational.
+fn churn_restoration_diff(baseline: &ChurnLiveSnapshot, after: &ChurnLiveSnapshot) -> Vec<String> {
+    let mut diffs = Vec::new();
+    churn_push_diff(
+        &mut diffs,
+        "ready_mesh_count",
+        baseline.ready_mesh_count,
+        after.ready_mesh_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "ready_material_count",
+        baseline.ready_material_count,
+        after.ready_material_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "ready_texture_count",
+        baseline.ready_texture_count,
+        after.ready_texture_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "ready_mesh_bytes",
+        baseline.ready_mesh_bytes,
+        after.ready_mesh_bytes,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "ready_material_bytes",
+        baseline.ready_material_bytes,
+        after.ready_material_bytes,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "ready_texture_bytes",
+        baseline.ready_texture_bytes,
+        after.ready_texture_bytes,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "stale_mesh_count",
+        baseline.stale_mesh_count,
+        after.stale_mesh_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "stale_material_count",
+        baseline.stale_material_count,
+        after.stale_material_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "stale_texture_count",
+        baseline.stale_texture_count,
+        after.stale_texture_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "stale_mesh_bytes",
+        baseline.stale_mesh_bytes,
+        after.stale_mesh_bytes,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "stale_material_bytes",
+        baseline.stale_material_bytes,
+        after.stale_material_bytes,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "stale_texture_bytes",
+        baseline.stale_texture_bytes,
+        after.stale_texture_bytes,
+    );
+    churn_push_opt_diff(
+        &mut diffs,
+        "ready_mesh_vertex_bytes",
+        baseline.ready_mesh_vertex_bytes,
+        after.ready_mesh_vertex_bytes,
+    );
+    churn_push_opt_diff(
+        &mut diffs,
+        "ready_mesh_index_bytes",
+        baseline.ready_mesh_index_bytes,
+        after.ready_mesh_index_bytes,
+    );
+    churn_push_opt_diff(
+        &mut diffs,
+        "stale_mesh_vertex_bytes",
+        baseline.stale_mesh_vertex_bytes,
+        after.stale_mesh_vertex_bytes,
+    );
+    churn_push_opt_diff(
+        &mut diffs,
+        "stale_mesh_index_bytes",
+        baseline.stale_mesh_index_bytes,
+        after.stale_mesh_index_bytes,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "pending_count",
+        baseline.pending_count,
+        after.pending_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "failed_count",
+        baseline.failed_count,
+        after.failed_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "unloaded_count",
+        baseline.unloaded_count,
+        after.unloaded_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "entries_total",
+        baseline.entries_total,
+        after.entries_total,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "manager_meshes",
+        baseline.manager_meshes,
+        after.manager_meshes,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "manager_materials",
+        baseline.manager_materials,
+        after.manager_materials,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "manager_textures",
+        baseline.manager_textures,
+        after.manager_textures,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "pending_model_uploads",
+        baseline.pending_model_uploads,
+        after.pending_model_uploads,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "pending_material_rebinds",
+        baseline.pending_material_rebinds,
+        after.pending_material_rebinds,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "model_transforms",
+        baseline.model_transforms,
+        after.model_transforms,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "resolution_cache_len",
+        baseline.resolution_cache_len,
+        after.resolution_cache_len,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "resolution_cache_negative_len",
+        baseline.resolution_cache_negative_len,
+        after.resolution_cache_negative_len,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "model_buffer_count",
+        baseline.model_buffer_count,
+        after.model_buffer_count,
+    );
+    churn_push_diff(
+        &mut diffs,
+        "model_buffer_bytes",
+        baseline.model_buffer_bytes,
+        after.model_buffer_bytes,
+    );
+    if after.tombstone_count > crate::renderer::MAX_UNLOADED_ASSET_TOMBSTONES {
+        diffs.push(format!(
+            "tombstone_count: got {}, bound {}",
+            after.tombstone_count,
+            crate::renderer::MAX_UNLOADED_ASSET_TOMBSTONES
+        ));
+    }
+    for (label, before_v, after_v) in [
+        (
+            "cum_uploaded_meshes",
+            baseline.cum_uploaded_meshes,
+            after.cum_uploaded_meshes,
+        ),
+        (
+            "cum_uploaded_materials",
+            baseline.cum_uploaded_materials,
+            after.cum_uploaded_materials,
+        ),
+        (
+            "cum_uploaded_textures",
+            baseline.cum_uploaded_textures,
+            after.cum_uploaded_textures,
+        ),
+        ("cum_reimports", baseline.cum_reimports, after.cum_reimports),
+        (
+            "cum_cache_hits",
+            baseline.cum_cache_hits,
+            after.cum_cache_hits,
+        ),
+        (
+            "cum_cache_misses",
+            baseline.cum_cache_misses,
+            after.cum_cache_misses,
+        ),
+        ("cum_failures", baseline.cum_failures, after.cum_failures),
+    ] {
+        if after_v < before_v {
+            diffs.push(format!(
+                "{label}: cumulative decreased {before_v} -> {after_v}"
+            ));
+        }
+    }
+    diffs
+}
+
+fn churn_opt_usize_json(value: Option<usize>) -> String {
+    value.map_or_else(|| "null".to_string(), |v| v.to_string())
+}
+
+fn churn_snapshot_json(snap: &ChurnLiveSnapshot) -> String {
+    format!(
+        concat!(
+            "{{",
+            "\"ready_mesh_count\":{},\"ready_material_count\":{},\"ready_texture_count\":{},",
+            "\"ready_mesh_bytes\":{},\"ready_material_bytes\":{},\"ready_texture_bytes\":{},",
+            "\"stale_mesh_count\":{},\"stale_material_count\":{},\"stale_texture_count\":{},",
+            "\"stale_mesh_bytes\":{},\"stale_material_bytes\":{},\"stale_texture_bytes\":{},",
+            "\"ready_mesh_vertex_bytes\":{},\"ready_mesh_index_bytes\":{},",
+            "\"stale_mesh_vertex_bytes\":{},\"stale_mesh_index_bytes\":{},",
+            "\"pending_count\":{},\"failed_count\":{},\"unloaded_count\":{},\"entries_total\":{},",
+            "\"manager_meshes\":{},\"manager_materials\":{},\"manager_textures\":{},",
+            "\"pending_model_uploads\":{},\"pending_material_rebinds\":{},\"model_transforms\":{},",
+            "\"resolution_cache_len\":{},\"resolution_cache_negative_len\":{},\"tombstone_count\":{},",
+            "\"model_buffer_count\":{},\"model_buffer_bytes\":{},",
+            "\"cum_uploaded_meshes\":{},\"cum_uploaded_materials\":{},\"cum_uploaded_textures\":{},",
+            "\"cum_reimports\":{},\"cum_cache_hits\":{},\"cum_cache_misses\":{},\"cum_failures\":{},",
+            "\"instances\":{{",
+            "\"main\":{{\"active_instances\":{},\"capacity_instances\":{},\"peak_bytes\":{},\"reallocations\":{}}},",
+            "\"viewport\":{{\"active_instances\":{},\"capacity_instances\":{},\"peak_bytes\":{},\"reallocations\":{}}},",
+            "\"shadow\":{{\"active_instances\":{},\"capacity_instances\":{},\"peak_bytes\":{},\"reallocations\":{}}}",
+            "}}",
+            "}}"
+        ),
+        snap.ready_mesh_count,
+        snap.ready_material_count,
+        snap.ready_texture_count,
+        snap.ready_mesh_bytes,
+        snap.ready_material_bytes,
+        snap.ready_texture_bytes,
+        snap.stale_mesh_count,
+        snap.stale_material_count,
+        snap.stale_texture_count,
+        snap.stale_mesh_bytes,
+        snap.stale_material_bytes,
+        snap.stale_texture_bytes,
+        churn_opt_usize_json(snap.ready_mesh_vertex_bytes),
+        churn_opt_usize_json(snap.ready_mesh_index_bytes),
+        churn_opt_usize_json(snap.stale_mesh_vertex_bytes),
+        churn_opt_usize_json(snap.stale_mesh_index_bytes),
+        snap.pending_count,
+        snap.failed_count,
+        snap.unloaded_count,
+        snap.entries_total,
+        snap.manager_meshes,
+        snap.manager_materials,
+        snap.manager_textures,
+        snap.pending_model_uploads,
+        snap.pending_material_rebinds,
+        snap.model_transforms,
+        snap.resolution_cache_len,
+        snap.resolution_cache_negative_len,
+        snap.tombstone_count,
+        snap.model_buffer_count,
+        snap.model_buffer_bytes,
+        snap.cum_uploaded_meshes,
+        snap.cum_uploaded_materials,
+        snap.cum_uploaded_textures,
+        snap.cum_reimports,
+        snap.cum_cache_hits,
+        snap.cum_cache_misses,
+        snap.cum_failures,
+        snap.inst_main_active,
+        snap.inst_main_capacity,
+        snap.inst_main_peak_bytes,
+        snap.inst_main_reallocations,
+        snap.inst_viewport_active,
+        snap.inst_viewport_capacity,
+        snap.inst_viewport_peak_bytes,
+        snap.inst_viewport_reallocations,
+        snap.inst_shadow_active,
+        snap.inst_shadow_capacity,
+        snap.inst_shadow_peak_bytes,
+        snap.inst_shadow_reallocations,
+    )
+}
+
+fn churn_json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Historical P5.5/P5.6 baseline outputs must never be overwritten by churn.
+fn churn_is_historical_baseline_path(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with("p5.5") || name.starts_with("p5.6")
+}
+
+fn churn_percentile(times_ms: &[f64], fraction: f64) -> Option<f64> {
+    if times_ms.is_empty() {
+        return None;
+    }
+    let mut sorted = times_ms.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(crate::performance::calculate_percentile(&sorted, fraction))
+}
+
+fn churn_fmt_opt_ms(value: Option<f64>) -> String {
+    value.map_or_else(|| "null".to_string(), |v| format!("{v:.3}"))
+}
+
+fn churn_registry_revision(renderer: &Renderer, id: crate::asset_database::AssetId) -> Option<u64> {
+    renderer.gpu_registry.get(id).map(|entry| entry.revision)
+}
+
+fn churn_upload_mesh(
+    renderer: &mut Renderer,
+    checks: &mut ChurnChecks,
+    ops: &mut [ChurnKindOps; 3],
+    id: crate::asset_database::AssetId,
+    revision: u64,
+    cycle: u32,
+    op: ChurnOp,
+    label: &str,
+) {
+    churn_count_op(ops, CHURN_KIND_MESH, op);
+    let data = churn_mesh_data(cycle, revision);
+    let handle = renderer.upload_mesh(id, revision, &data);
+    checks.expect(
+        handle.asset_id() == id,
+        format!(
+            "{label}: upload_mesh did not register {id} (got {})",
+            handle.asset_id()
+        ),
+    );
+    checks.expect(
+        renderer.gpu_registry.is_up_to_date(id, revision),
+        format!("{label}: registry not Ready at rev {revision} for {id}"),
+    );
+    checks.expect(
+        renderer.mesh_assets.get_by_asset_id(id).is_some(),
+        format!("{label}: mesh manager missing {id}"),
+    );
+}
+
+fn churn_upload_texture(
+    renderer: &mut Renderer,
+    checks: &mut ChurnChecks,
+    ops: &mut [ChurnKindOps; 3],
+    id: crate::asset_database::AssetId,
+    revision: u64,
+    cycle: u32,
+    op: ChurnOp,
+    label: &str,
+) -> bool {
+    churn_count_op(ops, CHURN_KIND_TEXTURE, op);
+    let data = churn_texture_data(cycle, revision);
+    match renderer.upload_texture(id, revision, &data) {
+        Ok(_) => {
+            checks.expect(
+                renderer.gpu_registry.is_up_to_date(id, revision),
+                format!("{label}: registry not Ready at rev {revision} for {id}"),
+            );
+            checks.expect(
+                renderer.texture_assets.get_by_asset_id(id).is_some(),
+                format!("{label}: texture manager missing {id}"),
+            );
+            true
+        }
+        Err(error) => {
+            checks.expect(
+                false,
+                format!("{label}: upload_texture({id}, rev {revision}) failed: {error}"),
+            );
+            false
+        }
+    }
+}
+
+fn churn_upload_material(
+    renderer: &mut Renderer,
+    checks: &mut ChurnChecks,
+    ops: &mut [ChurnKindOps; 3],
+    id: crate::asset_database::AssetId,
+    tex_id: crate::asset_database::AssetId,
+    revision: u64,
+    cycle: u32,
+    op: ChurnOp,
+    label: &str,
+) {
+    churn_count_op(ops, CHURN_KIND_MATERIAL, op);
+    let data = churn_material_data(tex_id, cycle, revision);
+    let handle = renderer.upload_material(id, revision, &data);
+    checks.expect(
+        handle.asset_id() == id,
+        format!(
+            "{label}: upload_material did not register {id} (got {})",
+            handle.asset_id()
+        ),
+    );
+    checks.expect(
+        renderer.gpu_registry.is_up_to_date(id, revision),
+        format!("{label}: registry not Ready at rev {revision} for {id}"),
+    );
+    checks.expect(
+        renderer.material_assets.get_by_asset_id(id).is_some(),
+        format!("{label}: material manager missing {id}"),
+    );
+}
+
+fn churn_delete(
+    renderer: &mut Renderer,
+    ops: &mut [ChurnKindOps; 3],
+    kind: usize,
+    id: crate::asset_database::AssetId,
+) {
+    match kind {
+        CHURN_KIND_MESH => ops[CHURN_KIND_MESH].delete += 1,
+        CHURN_KIND_TEXTURE => ops[CHURN_KIND_TEXTURE].delete += 1,
+        _ => ops[CHURN_KIND_MATERIAL].delete += 1,
+    }
+    renderer.unload_asset(id);
+}
+
+fn churn_expect_restored(
+    renderer: &Renderer,
+    checks: &mut ChurnChecks,
+    baseline: &ChurnLiveSnapshot,
+    label: &str,
+) {
+    let after = capture_churn_snapshot(renderer);
+    let diffs = churn_restoration_diff(baseline, &after);
+    checks.expect(
+        diffs.is_empty(),
+        format!("{label}: baseline restoration diff: {}", diffs.join("; ")),
+    );
+}
+
+fn churn_expect_gone(
+    renderer: &Renderer,
+    checks: &mut ChurnChecks,
+    mesh_id: Option<crate::asset_database::AssetId>,
+    tex_id: Option<crate::asset_database::AssetId>,
+    mat_ids: &[crate::asset_database::AssetId],
+    label: &str,
+) {
+    if let Some(id) = mesh_id {
+        checks.expect(
+            renderer.mesh_assets.get_by_asset_id(id).is_none()
+                && churn_registry_revision(renderer, id).is_none(),
+            format!("{label}: mesh {id} still present after unload"),
+        );
+    }
+    if let Some(id) = tex_id {
+        checks.expect(
+            renderer.texture_assets.get_by_asset_id(id).is_none()
+                && churn_registry_revision(renderer, id).is_none(),
+            format!("{label}: texture {id} still present after unload"),
+        );
+    }
+    for id in mat_ids {
+        checks.expect(
+            renderer.material_assets.get_by_asset_id(*id).is_none()
+                && churn_registry_revision(renderer, *id).is_none(),
+            format!("{label}: material {id} still present after unload"),
+        );
+    }
+}
+
+fn run_churn_mixed_cycle(
+    renderer: &mut Renderer,
+    checks: &mut ChurnChecks,
+    ops: &mut [ChurnKindOps; 3],
+    seed: u32,
+    rep: u32,
+    cycle: u32,
+    baseline: &ChurnLiveSnapshot,
+) -> Result<(), String> {
+    let mesh_id = churn_asset_id(seed, rep, cycle, 0);
+    let tex_id = churn_asset_id(seed, rep, cycle, 1);
+    let mat_a = churn_asset_id(seed, rep, cycle, 2);
+    let mat_b = churn_asset_id(seed, rep, cycle, 3);
+    let label = format!("mixed cycle {cycle}");
+    // Upload (rev 1). Texture first so both materials bind the real texture.
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    ) {
+        return Err(format!("{label}: texture upload failed"));
+    }
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_a,
+        tex_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    );
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_b,
+        tex_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    );
+    churn_upload_mesh(
+        renderer,
+        checks,
+        ops,
+        mesh_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    );
+    // Replace (rev 2) through the same production entrypoints.
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    ) {
+        return Err(format!("{label}: texture replacement failed"));
+    }
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_a,
+        tex_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    );
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_b,
+        tex_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    );
+    churn_upload_mesh(
+        renderer,
+        checks,
+        ops,
+        mesh_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    );
+    for (id, kind_label) in [
+        (mesh_id, "mesh"),
+        (tex_id, "texture"),
+        (mat_a, "material_a"),
+        (mat_b, "material_b"),
+    ] {
+        checks.expect_eq_usize(
+            churn_registry_revision(renderer, id).unwrap_or(0) as usize,
+            2,
+            &format!("{label}: {kind_label} revision after replace"),
+        );
+    }
+    // Stale-revision rejection: rev 1 must be refused for every kind.
+    let rejected_mesh = renderer.upload_mesh(mesh_id, 1, &churn_mesh_data(cycle, 1));
+    checks.expect(
+        rejected_mesh.asset_id() != mesh_id
+            && churn_registry_revision(renderer, mesh_id) == Some(2),
+        format!("{label}: stale mesh rev1 was not rejected"),
+    );
+    let rejected_mat = renderer.upload_material(mat_a, 1, &churn_material_data(tex_id, cycle, 1));
+    checks.expect(
+        rejected_mat.asset_id() != mat_a && churn_registry_revision(renderer, mat_a) == Some(2),
+        format!("{label}: stale material rev1 was not rejected"),
+    );
+    let stale_tex = renderer.upload_texture(tex_id, 1, &churn_texture_data(cycle, 1));
+    checks.expect(
+        stale_tex.is_err() && churn_registry_revision(renderer, tex_id) == Some(2),
+        format!("{label}: stale texture rev1 was not rejected with Err"),
+    );
+    // Reimport: production invalidate (Ready -> Stale) then re-upload rev 3.
+    for id in [tex_id, mat_a, mat_b, mesh_id] {
+        renderer.invalidate_asset(id);
+    }
+    {
+        let stale = capture_churn_snapshot(renderer);
+        checks.expect_eq_usize(
+            stale.stale_texture_count,
+            baseline.stale_texture_count + 1,
+            &format!("{label}: stale texture after invalidate"),
+        );
+        checks.expect_eq_usize(
+            stale.stale_material_count,
+            baseline.stale_material_count + 2,
+            &format!("{label}: stale material after invalidate"),
+        );
+        checks.expect_eq_usize(
+            stale.stale_mesh_count,
+            baseline.stale_mesh_count + 1,
+            &format!("{label}: stale mesh after invalidate"),
+        );
+    }
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    ) {
+        return Err(format!("{label}: texture reimport failed"));
+    }
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_a,
+        tex_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    );
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_b,
+        tex_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    );
+    churn_upload_mesh(
+        renderer,
+        checks,
+        ops,
+        mesh_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    );
+    {
+        let ready = capture_churn_snapshot(renderer);
+        checks.expect_eq_usize(
+            ready.stale_texture_count,
+            baseline.stale_texture_count,
+            &format!("{label}: stale texture after reimport"),
+        );
+        checks.expect_eq_usize(
+            ready.stale_material_count,
+            baseline.stale_material_count,
+            &format!("{label}: stale material after reimport"),
+        );
+        checks.expect_eq_usize(
+            ready.stale_mesh_count,
+            baseline.stale_mesh_count,
+            &format!("{label}: stale mesh after reimport"),
+        );
+    }
+    // Delete via the production queue-drain sequence (unload_asset per id).
+    // Texture first: both dependent materials must survive on fallback views.
+    churn_delete(renderer, ops, CHURN_KIND_TEXTURE, tex_id);
+    checks.expect(
+        renderer.material_assets.get_by_asset_id(mat_a).is_some()
+            && renderer.material_assets.get_by_asset_id(mat_b).is_some(),
+        format!("{label}: shared-texture delete removed dependent materials"),
+    );
+    churn_delete(renderer, ops, CHURN_KIND_MATERIAL, mat_a);
+    churn_delete(renderer, ops, CHURN_KIND_MATERIAL, mat_b);
+    churn_delete(renderer, ops, CHURN_KIND_MESH, mesh_id);
+    renderer.process_gpu_cleanup(&[]);
+    churn_expect_gone(
+        renderer,
+        checks,
+        Some(mesh_id),
+        Some(tex_id),
+        &[mat_a, mat_b],
+        &label,
+    );
+    churn_expect_restored(renderer, checks, baseline, &label);
+    Ok(())
+}
+
+fn run_churn_focused_mesh_cycle(
+    renderer: &mut Renderer,
+    checks: &mut ChurnChecks,
+    ops: &mut [ChurnKindOps; 3],
+    seed: u32,
+    rep: u32,
+    cycle: u32,
+    baseline: &ChurnLiveSnapshot,
+) {
+    let mesh_id = churn_asset_id(seed, rep, cycle, 10);
+    let label = format!("focused mesh cycle {cycle}");
+    churn_upload_mesh(
+        renderer,
+        checks,
+        ops,
+        mesh_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    );
+    churn_upload_mesh(
+        renderer,
+        checks,
+        ops,
+        mesh_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    );
+    let rejected = renderer.upload_mesh(mesh_id, 1, &churn_mesh_data(cycle, 1));
+    checks.expect(
+        rejected.asset_id() != mesh_id && churn_registry_revision(renderer, mesh_id) == Some(2),
+        format!("{label}: stale rev1 was not rejected"),
+    );
+    renderer.invalidate_asset(mesh_id);
+    churn_expect_pub_stale_mesh(renderer, checks, baseline, &label);
+    churn_upload_mesh(
+        renderer,
+        checks,
+        ops,
+        mesh_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    );
+    churn_delete(renderer, ops, CHURN_KIND_MESH, mesh_id);
+    renderer.process_gpu_cleanup(&[]);
+    churn_expect_gone(renderer, checks, Some(mesh_id), None, &[], &label);
+    churn_expect_restored(renderer, checks, baseline, &label);
+}
+
+fn churn_expect_pub_stale_mesh(
+    renderer: &Renderer,
+    checks: &mut ChurnChecks,
+    baseline: &ChurnLiveSnapshot,
+    label: &str,
+) {
+    let snap = capture_churn_snapshot(renderer);
+    checks.expect_eq_usize(
+        snap.stale_mesh_count,
+        baseline.stale_mesh_count + 1,
+        &format!("{label}: stale mesh after invalidate"),
+    );
+}
+
+fn run_churn_focused_texture_cycle(
+    renderer: &mut Renderer,
+    checks: &mut ChurnChecks,
+    ops: &mut [ChurnKindOps; 3],
+    seed: u32,
+    rep: u32,
+    cycle: u32,
+    baseline: &ChurnLiveSnapshot,
+) -> Result<(), String> {
+    let tex_id = churn_asset_id(seed, rep, cycle, 11);
+    let label = format!("focused texture cycle {cycle}");
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    ) {
+        return Err(format!("{label}: texture upload failed"));
+    }
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    ) {
+        return Err(format!("{label}: texture replacement failed"));
+    }
+    let stale = renderer.upload_texture(tex_id, 1, &churn_texture_data(cycle, 1));
+    checks.expect(
+        stale.is_err() && churn_registry_revision(renderer, tex_id) == Some(2),
+        format!("{label}: stale rev1 was not rejected with Err"),
+    );
+    renderer.invalidate_asset(tex_id);
+    let snap = capture_churn_snapshot(renderer);
+    checks.expect_eq_usize(
+        snap.stale_texture_count,
+        baseline.stale_texture_count + 1,
+        &format!("{label}: stale texture after invalidate"),
+    );
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    ) {
+        return Err(format!("{label}: texture reimport failed"));
+    }
+    churn_delete(renderer, ops, CHURN_KIND_TEXTURE, tex_id);
+    renderer.process_gpu_cleanup(&[]);
+    churn_expect_gone(renderer, checks, None, Some(tex_id), &[], &label);
+    churn_expect_restored(renderer, checks, baseline, &label);
+    Ok(())
+}
+
+fn run_churn_focused_material_cycle(
+    renderer: &mut Renderer,
+    checks: &mut ChurnChecks,
+    ops: &mut [ChurnKindOps; 3],
+    seed: u32,
+    rep: u32,
+    cycle: u32,
+    baseline: &ChurnLiveSnapshot,
+) -> Result<(), String> {
+    let tex_id = churn_asset_id(seed, rep, cycle, 12);
+    let mat_id = churn_asset_id(seed, rep, cycle, 13);
+    let label = format!("focused material cycle {cycle}");
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    ) {
+        return Err(format!("{label}: texture upload failed"));
+    }
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_id,
+        tex_id,
+        1,
+        cycle,
+        ChurnOp::Upload,
+        &label,
+    );
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    ) {
+        return Err(format!("{label}: texture replacement failed"));
+    }
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_id,
+        tex_id,
+        2,
+        cycle,
+        ChurnOp::Replace,
+        &label,
+    );
+    renderer.invalidate_asset(tex_id);
+    renderer.invalidate_asset(mat_id);
+    if !churn_upload_texture(
+        renderer,
+        checks,
+        ops,
+        tex_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    ) {
+        return Err(format!("{label}: texture reimport failed"));
+    }
+    churn_upload_material(
+        renderer,
+        checks,
+        ops,
+        mat_id,
+        tex_id,
+        3,
+        cycle,
+        ChurnOp::Reimport,
+        &label,
+    );
+    churn_delete(renderer, ops, CHURN_KIND_TEXTURE, tex_id);
+    checks.expect(
+        renderer.material_assets.get_by_asset_id(mat_id).is_some(),
+        format!("{label}: texture delete removed dependent material"),
+    );
+    churn_delete(renderer, ops, CHURN_KIND_MATERIAL, mat_id);
+    renderer.process_gpu_cleanup(&[]);
+    churn_expect_gone(renderer, checks, None, Some(tex_id), &[mat_id], &label);
+    churn_expect_restored(renderer, checks, baseline, &label);
+    Ok(())
+}
+
+struct ChurnRepRecord {
+    rep: u32,
+    ops: [ChurnKindOps; 3],
+    mixed_cpu_p50_ms: Option<f64>,
+    mixed_cpu_p95_ms: Option<f64>,
+    focused_cpu_p50_ms: Option<f64>,
+    focused_cpu_p95_ms: Option<f64>,
+    checks_passed_delta: u32,
+    checks_failed_delta: u32,
+    restoration_ok: bool,
+    diffs: Vec<String>,
+    before: ChurnLiveSnapshot,
+    after: ChurnLiveSnapshot,
+}
+
+/// P5.7.3 GPU asset churn CLI (`P55_BASELINE=churn`). Returns 0 only when a
+/// real adapter-backed Renderer ran every check and every rep restored the
+/// live baseline exactly; returns 2 otherwise (including no adapter).
+pub fn run_p55_churn_cli() -> i32 {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
+    let config = churn_config_from_env();
+    let (_event_loop, _window, mut renderer) = match create_p55_hidden_renderer() {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!(
+                "[gpu-churn] status=FAILED adapter=unavailable checks passed=0 failed=0 skipped=1 error={error}"
+            );
+            eprintln!("P5.7.3 gpu_asset_churn unavailable: {error}");
+            return 2;
+        }
+    };
+    let adapter_line = match &renderer.adapter_info {
+        Some(info) => format!(
+            "adapter=\"{}\" backend={:?} device_type={:?} vendor=0x{:x} device=0x{:x}",
+            churn_json_escape(&info.name),
+            info.backend,
+            info.device_type,
+            info.vendor,
+            info.device
+        ),
+        None => "adapter=unavailable backend=unavailable device_type=unavailable vendor=unavailable device=unavailable".to_string(),
+    };
+    let mut checks = ChurnChecks::default();
+    let global_baseline = capture_churn_snapshot(&renderer);
+    let mut rep_records: Vec<ChurnRepRecord> = Vec::new();
+    let mut hard_error: Option<String> = None;
+
+    for rep in 0..config.reps {
+        if hard_error.is_some() {
+            break;
+        }
+        let before = capture_churn_snapshot(&renderer);
+        let start_diffs = churn_restoration_diff(&global_baseline, &before);
+        checks.expect(
+            start_diffs.is_empty(),
+            format!(
+                "rep {rep} start state differs from startup baseline: {}",
+                start_diffs.join("; ")
+            ),
+        );
+        let passed_start = checks.passed;
+        let failed_start = checks.failed;
+        let mut ops: [ChurnKindOps; 3] = [ChurnKindOps::default(); 3];
+        let mut mixed_times: Vec<f64> = Vec::new();
+        let mut focused_times: Vec<f64> = Vec::new();
+
+        for cycle in 0..config.focused {
+            let started = Instant::now();
+            run_churn_focused_mesh_cycle(
+                &mut renderer,
+                &mut checks,
+                &mut ops,
+                config.seed,
+                rep,
+                cycle,
+                &global_baseline,
+            );
+            focused_times.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = Instant::now();
+            match run_churn_focused_texture_cycle(
+                &mut renderer,
+                &mut checks,
+                &mut ops,
+                config.seed,
+                rep,
+                cycle,
+                &global_baseline,
+            ) {
+                Ok(()) => {}
+                Err(error) => {
+                    hard_error = Some(error);
+                    break;
+                }
+            }
+            focused_times.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = Instant::now();
+            match run_churn_focused_material_cycle(
+                &mut renderer,
+                &mut checks,
+                &mut ops,
+                config.seed,
+                rep,
+                cycle,
+                &global_baseline,
+            ) {
+                Ok(()) => {}
+                Err(error) => {
+                    hard_error = Some(error);
+                    break;
+                }
+            }
+            focused_times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        if hard_error.is_none() {
+            for cycle in 0..config.cycles {
+                let started = Instant::now();
+                match run_churn_mixed_cycle(
+                    &mut renderer,
+                    &mut checks,
+                    &mut ops,
+                    config.seed,
+                    rep,
+                    cycle,
+                    &global_baseline,
+                ) {
+                    Ok(()) => mixed_times.push(started.elapsed().as_secs_f64() * 1000.0),
+                    Err(error) => {
+                        hard_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        let after = capture_churn_snapshot(&renderer);
+        let diffs = churn_restoration_diff(&global_baseline, &after);
+        let restoration_ok = diffs.is_empty();
+        checks.expect(
+            restoration_ok,
+            format!(
+                "rep {rep} end state differs from startup baseline: {}",
+                diffs.join("; ")
+            ),
+        );
+        rep_records.push(ChurnRepRecord {
+            rep,
+            ops,
+            mixed_cpu_p50_ms: churn_percentile(&mixed_times, 0.50),
+            mixed_cpu_p95_ms: churn_percentile(&mixed_times, 0.95),
+            focused_cpu_p50_ms: churn_percentile(&focused_times, 0.50),
+            focused_cpu_p95_ms: churn_percentile(&focused_times, 0.95),
+            checks_passed_delta: checks.passed - passed_start,
+            checks_failed_delta: checks.failed - failed_start,
+            restoration_ok,
+            diffs,
+            before,
+            after,
+        });
+        if checks.failed > 0 && failed_start == 0 {
+            // Recorded check failures already fail the run; stop here rather
+            // than cascading further reps on a polluted lifecycle state.
+            if hard_error.is_none() && rep + 1 < config.reps {
+                hard_error = Some(format!(
+                    "rep {rep} recorded failed checks; aborting remaining reps"
+                ));
+            }
+        }
+    }
+
+    let all_restored = rep_records.iter().all(|record| record.restoration_ok)
+        && rep_records.len() == config.reps as usize;
+    let success = checks.failed == 0 && checks.skipped == 0 && all_restored && hard_error.is_none();
+
+    let (adapter_name, adapter_backend, adapter_type, adapter_vendor, adapter_device) =
+        match &renderer.adapter_info {
+            Some(info) => (
+                churn_json_escape(&info.name),
+                format!("{:?}", info.backend),
+                format!("{:?}", info.device_type),
+                format!("0x{:x}", info.vendor),
+                format!("0x{:x}", info.device),
+            ),
+            None => (
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+            ),
+        };
+    let cpu_name =
+        std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unavailable".to_string());
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str(&format!(
+        "\"schema_version\":1,\"benchmark\":\"gpu_asset_churn\",\"phase\":\"P5.7.3\",\
+         \"terminology\":\"Logical tracked sizes; not physical GPU allocation.\",\
+         \"build_profile\":\"{}\",\"cpu\":\"{}\",\n",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        churn_json_escape(&cpu_name)
+    ));
+    json.push_str(&format!(
+        "\"adapter\":{{\"name\":\"{adapter_name}\",\"backend\":\"{adapter_backend}\",\"device_type\":\"{adapter_type}\",\"vendor\":\"{adapter_vendor}\",\"device\":\"{adapter_device}\"}},\n"
+    ));
+    json.push_str(&format!(
+        "\"settings\":{{\"seed\":{},\"cycles\":{},\"reps\":{},\"focused_per_kind_per_rep\":{},\"shared_texture_materials\":2,\"fixture\":{{\"mesh_vertices\":4,\"mesh_indices\":6,\"texture\":[4,4,\"Rgba8\"]}}}},\n",
+        config.seed, config.cycles, config.reps, config.focused
+    ));
+    json.push_str(&format!(
+        "\"methodology\":{{\"delete_path\":\"queue ids drained via Renderer::unload_asset (same call Editor::drain_gpu_unloads_to makes) then process_gpu_cleanup next-frame equivalent; App/Editor queue not instantiated (harness owns Renderer directly, as P5.5 CLIs)\",\"cpu_metric\":\"per-cycle Instant around production lifecycle calls; lifecycle overhead, not FPS or GPU frame performance\",\"restoration\":\"live Registry/manager/pending/resolution-cache/model-buffer fields must equal the startup baseline exactly; cumulative counters monotonic; tombstones bounded at 4096 and excluded from equality\"}},\n",
+    ));
+    json.push_str(&format!(
+        "\"checks\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"restoration_ok\":{},\n",
+        checks.passed, checks.failed, checks.skipped, all_restored
+    ));
+    if let Some(error) = &hard_error {
+        json.push_str(&format!(
+            "\"hard_error\":\"{}\",\n",
+            churn_json_escape(error)
+        ));
+    }
+    json.push_str(&format!(
+        "\"baseline_snapshot\":{},\n",
+        churn_snapshot_json(&global_baseline)
+    ));
+    json.push_str("\"reps\":[");
+    for (index, record) in rep_records.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let deltas = format!(
+            "\"cum_uploaded_meshes_delta\":{},\"cum_uploaded_materials_delta\":{},\"cum_uploaded_textures_delta\":{},\"cum_reimports_delta\":{},\"cum_cache_hits_delta\":{},\"cum_cache_misses_delta\":{},\"cum_failures_delta\":{}",
+            record
+                .after
+                .cum_uploaded_meshes
+                .saturating_sub(record.before.cum_uploaded_meshes),
+            record
+                .after
+                .cum_uploaded_materials
+                .saturating_sub(record.before.cum_uploaded_materials),
+            record
+                .after
+                .cum_uploaded_textures
+                .saturating_sub(record.before.cum_uploaded_textures),
+            record
+                .after
+                .cum_reimports
+                .saturating_sub(record.before.cum_reimports),
+            record
+                .after
+                .cum_cache_hits
+                .saturating_sub(record.before.cum_cache_hits),
+            record
+                .after
+                .cum_cache_misses
+                .saturating_sub(record.before.cum_cache_misses),
+            record
+                .after
+                .cum_failures
+                .saturating_sub(record.before.cum_failures),
+        );
+        json.push_str(&format!(
+            concat!(
+                "{{\"rep\":{},\"ops\":{{",
+                "\"mesh\":{{\"upload\":{},\"replace\":{},\"reimport\":{},\"delete\":{}}},",
+                "\"texture\":{{\"upload\":{},\"replace\":{},\"reimport\":{},\"delete\":{}}},",
+                "\"material\":{{\"upload\":{},\"replace\":{},\"reimport\":{},\"delete\":{}}}}},",
+                "\"cpu_ms\":{{\"mixed_p50\":{},\"mixed_p95\":{},\"focused_p50\":{},\"focused_p95\":{}}},",
+                "\"checks_delta\":{{\"passed\":{},\"failed\":{}}},\"restoration_ok\":{},\"diffs\":[{}],",
+                "\"cumulative_deltas\":{{{}}},\"before\":{},\"after\":{}}}"
+            ),
+            record.rep,
+            record.ops[CHURN_KIND_MESH].upload,
+            record.ops[CHURN_KIND_MESH].replace,
+            record.ops[CHURN_KIND_MESH].reimport,
+            record.ops[CHURN_KIND_MESH].delete,
+            record.ops[CHURN_KIND_TEXTURE].upload,
+            record.ops[CHURN_KIND_TEXTURE].replace,
+            record.ops[CHURN_KIND_TEXTURE].reimport,
+            record.ops[CHURN_KIND_TEXTURE].delete,
+            record.ops[CHURN_KIND_MATERIAL].upload,
+            record.ops[CHURN_KIND_MATERIAL].replace,
+            record.ops[CHURN_KIND_MATERIAL].reimport,
+            record.ops[CHURN_KIND_MATERIAL].delete,
+            churn_fmt_opt_ms(record.mixed_cpu_p50_ms),
+            churn_fmt_opt_ms(record.mixed_cpu_p95_ms),
+            churn_fmt_opt_ms(record.focused_cpu_p50_ms),
+            churn_fmt_opt_ms(record.focused_cpu_p95_ms),
+            record.checks_passed_delta,
+            record.checks_failed_delta,
+            record.restoration_ok,
+            record.diffs.iter().map(|d| format!("\"{}\"", churn_json_escape(d))).collect::<Vec<_>>().join(","),
+            deltas,
+            churn_snapshot_json(&record.before),
+            churn_snapshot_json(&record.after),
+        ));
+    }
+    json.push_str("],\n");
+    json.push_str("\"limitations\":[\"Logical tracked sizes; not physical GPU allocation.\",\"Delete uses the Renderer::unload_asset drain-equivalent sequence; the Editor pending_gpu_unloads queue and App frame loop are not instantiated in this benchmark harness.\",\"The unloaded tombstone set is bounded (4096) and intentionally accumulates/evicts; it is bound-checked but excluded from equality restoration.\",\"Instance-buffer retained capacity and peak are observational; no shrink/hysteresis policy is implemented or exercised.\",\"CPU per-cycle time is lifecycle overhead (upload/replace/reimport/unload), never FPS or GPU frame performance.\",\"Single-run CPU timings are not a P5.6 regression claim; P5.6 scenarios and baselines are unchanged.\"]\n");
+    json.push_str("}\n");
+
+    let out_path = match std::env::var_os("P55_BASELINE_OUT") {
+        Some(value) if !value.is_empty() => std::path::PathBuf::from(value),
+        _ => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/performance/baselines/p5.7.3-gpu-asset-churn.json"),
+    };
+    eprintln!(
+        "[gpu-churn] {} checks passed={} failed={} skipped={} restoration={} {}",
+        if success {
+            "status=OK"
+        } else {
+            "status=FAILED"
+        },
+        checks.passed,
+        checks.failed,
+        checks.skipped,
+        if all_restored { "OK" } else { "FAILED" },
+        adapter_line
+    );
+    for failure in &checks.failures {
+        eprintln!("[gpu-churn] check-failed: {failure}");
+    }
+    if let Some(error) = &hard_error {
+        eprintln!("[gpu-churn] hard-error: {error}");
+    }
+    if churn_is_historical_baseline_path(&out_path) {
+        eprintln!(
+            "[gpu-churn] refusing to write into historical baseline path {}",
+            out_path.display()
+        );
+        return 2;
+    }
+    if let Some(parent) = out_path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!("[gpu-churn] cannot create {}: {error}", parent.display());
+            return 2;
+        }
+    }
+    if let Err(error) = std::fs::write(&out_path, &json) {
+        eprintln!("[gpu-churn] cannot write {}: {error}", out_path.display());
+        return 2;
+    }
+    eprintln!("[gpu-churn] written to {}", out_path.display());
+    if success { 0 } else { 2 }
+}
+
+// ---------------------------------------------------------------------------
+// P5.7.3 `instance_ramp_down` observational benchmark (P55_BASELINE=ramp-down)
+//
+// One Renderer per repetition drives the real production paths for every
+// stage: render_scene_to_viewport (Viewport), render_scene + present (Main
+// Surface); both encode the production shadow pass when stale (Shadow).
+// Statistics come only from Renderer::instance_buffer_report(). No
+// allocation-policy change of any kind: capacity retention after ramp-down
+// is recorded as observed, never corrected.
+// ---------------------------------------------------------------------------
+
+pub const RAMP_STAGES: [usize; 7] = [0, 100, 1000, 10000, 1000, 100, 0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RampConfig {
+    seed: u32,
+    reps: u32,
+    warmup: u32,
+    frames: u32,
+}
+
+fn ramp_config_from_env() -> RampConfig {
+    RampConfig {
+        seed: p55_env_u32("P55_RAMP_SEED", 0x5733),
+        reps: p55_env_u32("P55_RAMP_REPS", 3).max(1),
+        warmup: p55_env_u32("P55_RAMP_WARMUP", 10),
+        frames: p55_env_u32("P55_RAMP_FRAMES", 30).max(1),
+    }
+}
+
+fn ramp_scenario_for_target(target: usize) -> GpuBenchScenario {
+    match target {
+        0 | 100 => GpuBenchScenario::Shared100,
+        1000 => GpuBenchScenario::Shared1000,
+        _ => GpuBenchScenario::Shared10000,
+    }
+}
+
+/// Per-stage reallocations delta (computed from the cumulative production
+/// counters of consecutive stages; monotonicity is checked separately).
+fn ramp_realloc_delta(previous_cumulative: u64, current_cumulative: u64) -> u64 {
+    current_cumulative.saturating_sub(previous_cumulative)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RampStageRecord {
+    target: usize,
+    entities: usize,
+    main_processed: usize,
+    viewport_processed: usize,
+    shadow_casters: usize,
+    main: crate::renderer::InstanceBufferStats,
+    viewport: crate::renderer::InstanceBufferStats,
+    shadow: crate::renderer::InstanceBufferStats,
+    main_realloc_delta: u64,
+    viewport_realloc_delta: u64,
+    shadow_realloc_delta: u64,
+}
+
+/// Peak bytes are lifetime maxima in production stats: they must never
+/// decrease across a ramp (including ramp-down). No shrink is required
+/// or asserted for capacity.
+fn ramp_peak_preserved(records: &[RampStageRecord]) -> bool {
+    records.windows(2).all(|pair| {
+        let (prev, cur) = (&pair[0], &pair[1]);
+        cur.main.peak_bytes >= prev.main.peak_bytes
+            && cur.viewport.peak_bytes >= prev.viewport.peak_bytes
+            && cur.shadow.peak_bytes >= prev.shadow.peak_bytes
+    })
+}
+
+fn ramp_active_matches_baseline(
+    baseline: &crate::renderer::InstanceBufferReport,
+    final_report: &crate::renderer::InstanceBufferReport,
+) -> bool {
+    final_report.main.active_instances == baseline.main.active_instances
+        && final_report.viewport.active_instances == baseline.viewport.active_instances
+        && final_report.shadow.active_instances == baseline.shadow.active_instances
+}
+
+/// Aggregate (min, max) capacity bytes per buffer across repetitions for
+/// one stage index. Pure reporting; no allocator expectations encoded.
+fn ramp_aggregate_capacity_range(
+    reps: &[Vec<RampStageRecord>],
+    stage_index: usize,
+) -> Option<(u64, u64, u64, u64, u64, u64)> {
+    let mut values: Vec<(u64, u64, u64)> = Vec::new();
+    for rep in reps {
+        if let Some(record) = rep.get(stage_index) {
+            values.push((
+                record.main.capacity_bytes,
+                record.viewport.capacity_bytes,
+                record.shadow.capacity_bytes,
+            ));
+        }
+    }
+    if values.is_empty() {
+        return None;
+    }
+    let min3 = |index: usize| {
+        values
+            .iter()
+            .map(|v| match index {
+                0 => v.0,
+                1 => v.1,
+                _ => v.2,
+            })
+            .min()
+            .unwrap_or(0)
+    };
+    let max3 = |index: usize| {
+        values
+            .iter()
+            .map(|v| match index {
+                0 => v.0,
+                1 => v.1,
+                _ => v.2,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    Some((min3(0), max3(0), min3(1), max3(1), min3(2), max3(2)))
+}
+
+fn ramp_stats_json(stats: &crate::renderer::InstanceBufferStats, realloc_delta: u64) -> String {
+    format!(
+        "{{\"active_instances\":{},\"active_bytes\":{},\"capacity_instances\":{},\"capacity_bytes\":{},\"peak_bytes\":{},\"reallocations\":{},\"realloc_delta\":{}}}",
+        stats.active_instances,
+        stats.active_bytes,
+        stats.capacity_instances,
+        stats.capacity_bytes,
+        stats.peak_bytes,
+        stats.reallocations,
+        realloc_delta
+    )
+}
+
+fn ramp_stage_json(record: &RampStageRecord) -> String {
+    format!(
+        "{{\"target\":{},\"entities\":{},\"processed\":{{\"main\":{},\"viewport\":{},\"shadow_casters\":{}}},\"main\":{},\"viewport\":{},\"shadow\":{}}}",
+        record.target,
+        record.entities,
+        record.main_processed,
+        record.viewport_processed,
+        record.shadow_casters,
+        ramp_stats_json(&record.main, record.main_realloc_delta),
+        ramp_stats_json(&record.viewport, record.viewport_realloc_delta),
+        ramp_stats_json(&record.shadow, record.shadow_realloc_delta),
+    )
+}
+
+fn ramp_report_json(stats: &crate::renderer::InstanceBufferReport) -> String {
+    format!(
+        "{{\"main\":{},\"viewport\":{},\"shadow\":{}}}",
+        ramp_stats_json(&stats.main, 0),
+        ramp_stats_json(&stats.viewport, 0),
+        ramp_stats_json(&stats.shadow, 0),
+    )
+}
+
+/// P5.7.3 instance ramp-down CLI (`P55_BASELINE=ramp-down`). Observational
+/// only. Returns 0 only when a real adapter-backed Renderer executed every
+/// stage check and every repetition's final active state returned to its
+/// initial baseline; returns 2 otherwise (including no adapter).
+pub fn run_p55_ramp_down_cli() -> i32 {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
+    let config = ramp_config_from_env();
+    let mut checks = ChurnChecks::default();
+    let mut rep_records: Vec<Vec<RampStageRecord>> = Vec::new();
+    let mut rep_baselines: Vec<crate::renderer::InstanceBufferReport> = Vec::new();
+    let mut rep_final_matches: Vec<bool> = Vec::new();
+    let mut adapter_line = "adapter=unavailable".to_string();
+    let mut adapter_fields: Option<(String, String, String, String, String)> = None;
+    let mut hard_error: Option<String> = None;
+
+    // winit permits one EventLoop per process (a second creation fails with
+    // RecreationAttempt), so the hidden window is created once and each rep
+    // builds a fresh production Renderer from it.
+    let (_event_loop, window) = match create_p55_hidden_window() {
+        Ok(context) => context,
+        Err(error) => {
+            checks.skipped += 1;
+            eprintln!(
+                "[ramp-down] status=FAILED adapter=unavailable checks passed={} failed={} skipped={} error={error}",
+                checks.passed, checks.failed, checks.skipped
+            );
+            eprintln!("P5.7.3 instance_ramp_down unavailable: {error}");
+            return 2;
+        }
+    };
+
+    for rep in 0..config.reps {
+        let mut renderer = match pollster::block_on(Renderer::new(
+            std::sync::Arc::clone(&window),
+            crate::quality::QualityPreset::High,
+        )) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                checks.skipped += 1;
+                hard_error = Some(format!("rep {rep} renderer creation failed: {error:?}"));
+                break;
+            }
+        };
+        if let Some(info) = &renderer.adapter_info {
+            adapter_line = format!(
+                "adapter=\"{}\" backend={:?} device_type={:?} vendor=0x{:x} device=0x{:x}",
+                churn_json_escape(&info.name),
+                info.backend,
+                info.device_type,
+                info.vendor,
+                info.device
+            );
+            adapter_fields = Some((
+                churn_json_escape(&info.name),
+                format!("{:?}", info.backend),
+                format!("{:?}", info.device_type),
+                format!("0x{:x}", info.vendor),
+                format!("0x{:x}", info.device),
+            ));
+        }
+        let mesh = renderer.cube_mesh();
+        let materials = [renderer.cube_material()];
+        let baseline_report = renderer.instance_buffer_report();
+        rep_baselines.push(baseline_report);
+        let mut previous_reallocs = (
+            baseline_report.main.reallocations,
+            baseline_report.viewport.reallocations,
+            baseline_report.shadow.reallocations,
+        );
+        let mut records: Vec<RampStageRecord> = Vec::new();
+
+        for &target in &RAMP_STAGES {
+            if hard_error.is_some() {
+                break;
+            }
+            let scenario = ramp_scenario_for_target(target);
+            let viewport_camera = scenario.camera();
+            let camera = crate::camera::Camera3D {
+                fov: viewport_camera.fov_y,
+                near: viewport_camera.near,
+                far: viewport_camera.far,
+            };
+            let camera_transform = crate::transform::GlobalTransform(
+                glam::Mat4::look_at_rh(
+                    viewport_camera.position,
+                    viewport_camera.target,
+                    glam::Vec3::Y,
+                )
+                .inverse(),
+            );
+            let (mut world, _positions) = if target == 0 {
+                (World::new(), Vec::new())
+            } else {
+                build_benchmark_world(mesh, &materials, scenario)
+            };
+            let entities = world
+                .query::<&crate::renderer::Renderable>()
+                .iter(&world)
+                .count();
+            let mut snapshot = RenderSnapshot::default();
+            snapshot.collect_from(&mut world);
+            renderer.set_camera(&camera, &camera_transform);
+
+            let mut main_processed = 0usize;
+            let mut viewport_processed = 0usize;
+            let mut shadow_casters = 0usize;
+            let mut viewport_stats = renderer.instance_buffer_report().viewport;
+            let mut stage_error: Option<String> = None;
+            for frame in 0..(config.warmup + config.frames) {
+                renderer.update(&snapshot, 0.0);
+                let _ = renderer.render_scene_to_viewport(
+                    &snapshot,
+                    640,
+                    480,
+                    &viewport_camera,
+                    frame == 0,
+                );
+                viewport_processed = renderer.viewport_visible as usize;
+                // Capture viewport stats before the main render: production
+                // per-frame reset zeroes viewport/main active counters.
+                viewport_stats = renderer.instance_buffer_report().viewport;
+                match renderer.render_scene(&snapshot) {
+                    Ok((surface_frame, _view)) => {
+                        surface_frame.present();
+                    }
+                    Err(error) => {
+                        stage_error = Some(format!(
+                            "rep {rep} target {target} main surface render failed: {error:?}"
+                        ));
+                        break;
+                    }
+                }
+                main_processed = renderer.frame_visible as usize;
+                shadow_casters = renderer.shadow_caster_count as usize;
+            }
+            if let Some(error) = stage_error {
+                hard_error = Some(error);
+                break;
+            }
+            let report = renderer.instance_buffer_report();
+            let record = RampStageRecord {
+                target,
+                entities,
+                main_processed,
+                viewport_processed,
+                shadow_casters,
+                main: report.main,
+                viewport: viewport_stats,
+                shadow: report.shadow,
+                main_realloc_delta: ramp_realloc_delta(
+                    previous_reallocs.0,
+                    report.main.reallocations,
+                ),
+                viewport_realloc_delta: ramp_realloc_delta(
+                    previous_reallocs.1,
+                    viewport_stats.reallocations,
+                ),
+                shadow_realloc_delta: ramp_realloc_delta(
+                    previous_reallocs.2,
+                    report.shadow.reallocations,
+                ),
+            };
+            previous_reallocs = (
+                report.main.reallocations,
+                viewport_stats.reallocations,
+                report.shadow.reallocations,
+            );
+            let label = format!("rep {rep} target {target}");
+            checks.expect_eq_usize(entities, target, &format!("{label}: world entities"));
+            if target > 0 {
+                checks.expect_eq_usize(main_processed, target, &format!("{label}: main processed"));
+                checks.expect_eq_usize(
+                    viewport_processed,
+                    target,
+                    &format!("{label}: viewport processed"),
+                );
+                checks.expect_eq_usize(shadow_casters, target, &format!("{label}: shadow casters"));
+            } else {
+                checks.expect_eq_usize(
+                    main_processed,
+                    0,
+                    &format!("{label}: main processed at zero stage"),
+                );
+                checks.expect_eq_usize(
+                    viewport_processed,
+                    0,
+                    &format!("{label}: viewport processed at zero stage"),
+                );
+                checks.expect_eq_usize(
+                    shadow_casters,
+                    0,
+                    &format!("{label}: shadow casters at zero stage"),
+                );
+            }
+            if let Some(prev) = records.last() {
+                checks.expect(
+                    record.main.peak_bytes >= prev.main.peak_bytes,
+                    format!("{label}: main peak decreased"),
+                );
+                checks.expect(
+                    record.viewport.peak_bytes >= prev.viewport.peak_bytes,
+                    format!("{label}: viewport peak decreased"),
+                );
+                checks.expect(
+                    record.shadow.peak_bytes >= prev.shadow.peak_bytes,
+                    format!("{label}: shadow peak decreased"),
+                );
+                checks.expect(
+                    record.main.reallocations >= prev.main.reallocations
+                        && record.viewport.reallocations >= prev.viewport.reallocations
+                        && record.shadow.reallocations >= prev.shadow.reallocations,
+                    format!("{label}: cumulative reallocations decreased"),
+                );
+            }
+            records.push(record);
+        }
+
+        let final_matches = records.last().is_some_and(|last| {
+            let final_report = crate::renderer::InstanceBufferReport {
+                main: last.main,
+                viewport: last.viewport,
+                shadow: last.shadow,
+                bytes_written_last_frame: 0,
+            };
+            ramp_active_matches_baseline(&baseline_report, &final_report)
+        });
+        rep_final_matches.push(final_matches);
+        checks.expect(
+            final_matches,
+            format!("rep {rep}: final active instances do not match initial baseline"),
+        );
+        checks.expect(
+            ramp_peak_preserved(&records),
+            format!("rep {rep}: peak bytes were not preserved across ramp-down"),
+        );
+        rep_records.push(records);
+        if checks.failed > 0 {
+            hard_error = hard_error.or_else(|| {
+                Some(format!(
+                    "rep {rep} recorded failed checks; aborting remaining reps"
+                ))
+            });
+            break;
+        }
+    }
+
+    let all_baseline_ok = rep_final_matches.len() == config.reps as usize
+        && rep_final_matches.iter().all(|matches| *matches);
+    let success = checks.failed == 0
+        && checks.skipped == 0
+        && all_baseline_ok
+        && rep_records.len() == config.reps as usize
+        && rep_records
+            .iter()
+            .all(|records| records.len() == RAMP_STAGES.len())
+        && hard_error.is_none();
+
+    let (adapter_name, adapter_backend, adapter_type, adapter_vendor, adapter_device) =
+        match &adapter_fields {
+            Some(values) => values.clone(),
+            None => (
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+                "unavailable".to_string(),
+            ),
+        };
+    let cpu_name =
+        std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unavailable".to_string());
+    let timestamp_unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str(&format!(
+        "\"schema_version\":1,\"benchmark\":\"instance_ramp_down\",\"phase\":\"P5.7.3\",\
+         \"observational\":true,\"timestamp_unix_seconds\":{timestamp_unix_seconds},\
+         \"terminology\":\"Logical tracked sizes; not physical GPU allocation.\",\
+         \"build_profile\":\"{}\",\"cpu\":\"{}\",\n",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        churn_json_escape(&cpu_name)
+    ));
+    json.push_str(&format!(
+        "\"adapter\":{{\"name\":\"{adapter_name}\",\"backend\":\"{adapter_backend}\",\"device_type\":\"{adapter_type}\",\"vendor\":\"{adapter_vendor}\",\"device\":\"{adapter_device}\"}},\n"
+    ));
+    json.push_str(&format!(
+        "\"settings\":{{\"seed\":{},\"reps\":{},\"warmup_frames\":{},\"frames_per_stage\":{},\"stages\":[{}]}},\n",
+        config.seed,
+        config.reps,
+        config.warmup,
+        config.frames,
+        RAMP_STAGES.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",")
+    ));
+    json.push_str("\"methodology\":{\"paths\":\"per frame: update + render_scene_to_viewport (Viewport) then render_scene+present (Main Surface); shadow pass encoded by production paths when stale\",\"one_renderer_per_rep\":true,\"window_reused_across_reps\":true,\"report_source\":\"Renderer::instance_buffer_report() direct production counters\",\"computed_fields\":\"capacity_bytes=capacity_instances*144 and active_bytes=active_instances*144 are computed inside the production report fn (InstanceRaw stride 144); realloc_delta is computed by this benchmark as the difference of consecutive cumulative reallocations within a rep\",\"capacity_policy\":\"unchanged production policy observed as-is; no shrink/hysteresis/recreation is applied or required\"},\n");
+    json.push_str(&format!(
+        "\"checks\":{{\"passed\":{},\"failed\":{},\"skipped\":{}}},\"active_baseline_ok\":{},\n",
+        checks.passed, checks.failed, checks.skipped, all_baseline_ok
+    ));
+    if let Some(error) = &hard_error {
+        json.push_str(&format!(
+            "\"hard_error\":\"{}\",\n",
+            churn_json_escape(error)
+        ));
+    }
+    json.push_str("\"reps\":[");
+    for (index, records) in rep_records.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let stages = records
+            .iter()
+            .map(ramp_stage_json)
+            .collect::<Vec<_>>()
+            .join(",");
+        json.push_str(&format!(
+            "{{\"rep\":{index},\"initial_baseline\":{},\"stages\":[{}],\"final_active_matches_baseline\":{}}}",
+            ramp_report_json(&rep_baselines[index]),
+            stages,
+            rep_final_matches[index]
+        ));
+    }
+    json.push_str("],\n\"aggregate_per_stage\":[");
+    for (stage_index, &target) in RAMP_STAGES.iter().enumerate() {
+        if stage_index > 0 {
+            json.push(',');
+        }
+        match ramp_aggregate_capacity_range(&rep_records, stage_index) {
+            Some((main_min, main_max, vp_min, vp_max, sh_min, sh_max)) => {
+                json.push_str(&format!(
+                    "{{\"target\":{target},\"main_capacity_bytes_min\":{main_min},\"main_capacity_bytes_max\":{main_max},\"viewport_capacity_bytes_min\":{vp_min},\"viewport_capacity_bytes_max\":{vp_max},\"shadow_capacity_bytes_min\":{sh_min},\"shadow_capacity_bytes_max\":{sh_max}}}"
+                ));
+            }
+            None => {
+                json.push_str(&format!(
+                    "{{\"target\":{target},\"capacity\":\"unavailable\"}}"
+                ));
+            }
+        }
+    }
+    json.push_str("],\n");
+    json.push_str("\"limitations\":[\"Observational benchmark only: no allocation policy, shrink, hysteresis or renderer behavior is changed by this stage.\",\"Capacity retention after ramp-down is the observed production policy result, not a failure.\",\"capacity_bytes/active_bytes are computed in the production report as instances*144 (InstanceRaw stride); peak_bytes and reallocations are direct counters.\",\"realloc_delta per stage is computed by this benchmark from consecutive cumulative counters.\",\"Shadow active reflects the last executed shadow encode for the stage snapshot; steady frames reuse the persistent shadow map (production cache behavior).\",\"Processed instance counts may differ between Main/Viewport/Shadow due to production culling/visibility/shadow rules; this benchmark uses fully-visible grids and records actuals.\",\"CPU timing is not measured here; no FPS or P5.6 performance conclusion is drawn.\"]\n");
+    json.push_str("}\n");
+
+    let out_path = match std::env::var_os("P55_BASELINE_OUT") {
+        Some(value) if !value.is_empty() => std::path::PathBuf::from(value),
+        _ => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/performance/baselines/p5.7.3-instance-ramp-down.json"),
+    };
+    eprintln!(
+        "[ramp-down] {} checks passed={} failed={} skipped={} active_baseline={} {}",
+        if success {
+            "status=OK"
+        } else {
+            "status=FAILED"
+        },
+        checks.passed,
+        checks.failed,
+        checks.skipped,
+        if all_baseline_ok { "OK" } else { "FAILED" },
+        adapter_line
+    );
+    for failure in &checks.failures {
+        eprintln!("[ramp-down] check-failed: {failure}");
+    }
+    if let Some(error) = &hard_error {
+        eprintln!("[ramp-down] hard-error: {error}");
+    }
+    if churn_is_historical_baseline_path(&out_path) {
+        eprintln!(
+            "[ramp-down] refusing to write into historical baseline path {}",
+            out_path.display()
+        );
+        return 2;
+    }
+    if let Some(parent) = out_path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!("[ramp-down] cannot create {}: {error}", parent.display());
+            return 2;
+        }
+    }
+    if let Err(error) = std::fs::write(&out_path, &json) {
+        eprintln!("[ramp-down] cannot write {}: {error}", out_path.display());
+        return 2;
+    }
+    eprintln!("[ramp-down] written to {}", out_path.display());
+    if success { 0 } else { 2 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3141,5 +5361,285 @@ mod tests {
         }
         // fast and quality variants are byte-identical by project design.
         assert_eq!(fast, quality);
+    }
+
+    #[test]
+    fn churn_ids_are_deterministic_and_unique_per_slot() {
+        let a = churn_asset_id(0x5733, 0, 1, 0);
+        let b = churn_asset_id(0x5733, 0, 1, 0);
+        assert_eq!(a, b);
+        assert_ne!(a, churn_asset_id(0x5733, 0, 1, 1));
+        assert_ne!(a, churn_asset_id(0x5733, 0, 2, 0));
+        assert_ne!(a, churn_asset_id(0x5733, 1, 1, 0));
+        assert_ne!(a, churn_asset_id(0x5734, 0, 1, 0));
+        // Focused slots must never collide with mixed-cycle slots.
+        assert_ne!(a, churn_asset_id(0x5733, 0, 1, 10));
+        assert_ne!(a, churn_asset_id(0x5733, 0, 1, 11));
+    }
+
+    #[test]
+    fn churn_fixtures_are_deterministic_and_revision_sensitive() {
+        let mesh_a = churn_mesh_data(7, 1);
+        let mesh_b = churn_mesh_data(7, 1);
+        assert_eq!(mesh_a.indices, mesh_b.indices);
+        assert_eq!(mesh_a.vertices.len(), mesh_b.vertices.len());
+        assert!(mesh_a.bounds.is_valid());
+        let tex1 = churn_texture_data(7, 1);
+        let tex1_again = churn_texture_data(7, 1);
+        let tex2 = churn_texture_data(7, 2);
+        assert_eq!(tex1.data, tex1_again.data);
+        assert_eq!(tex1.data.len(), 4 * 4 * 4);
+        assert_ne!(tex1.data, tex2.data);
+        let tex_id = churn_asset_id(0x5733, 0, 7, 1);
+        let mat = churn_material_data(tex_id, 7, 1);
+        assert_eq!(mat.base_color_texture.unwrap().texture_id, tex_id);
+    }
+
+    #[test]
+    fn churn_restoration_diff_detects_mutated_snapshot() {
+        let mut baseline = ChurnLiveSnapshot::default();
+        baseline.ready_mesh_count = 1;
+        baseline.ready_mesh_bytes = 100;
+        baseline.manager_meshes = 2;
+        baseline.cum_uploaded_meshes = 5;
+        let same = baseline.clone();
+        assert!(churn_restoration_diff(&baseline, &same).is_empty());
+        let mut mutated = baseline.clone();
+        mutated.ready_mesh_count = 2;
+        mutated.ready_mesh_bytes = 260;
+        mutated.pending_model_uploads = 1;
+        mutated.cum_uploaded_meshes = 6; // monotonic increase is allowed
+        let diffs = churn_restoration_diff(&baseline, &mutated);
+        assert_eq!(diffs.len(), 3, "diffs: {diffs:?}");
+        assert!(diffs.iter().any(|d| d.contains("ready_mesh_count")));
+        assert!(diffs.iter().any(|d| d.contains("pending_model_uploads")));
+        let mut decreased = baseline.clone();
+        decreased.cum_uploaded_meshes = 4;
+        let diffs = churn_restoration_diff(&baseline, &decreased);
+        assert!(
+            diffs.iter().any(|d| d.contains("cum_uploaded_meshes")),
+            "diffs: {diffs:?}"
+        );
+        let mut over_bound = baseline.clone();
+        over_bound.tombstone_count = crate::renderer::MAX_UNLOADED_ASSET_TOMBSTONES + 1;
+        let diffs = churn_restoration_diff(&baseline, &over_bound);
+        assert!(
+            diffs.iter().any(|d| d.contains("tombstone_count")),
+            "diffs: {diffs:?}"
+        );
+    }
+
+    #[test]
+    fn churn_historical_baseline_guard() {
+        assert!(churn_is_historical_baseline_path(std::path::Path::new(
+            "docs/performance/baselines/p5.6.4-viewport-production-validation.json"
+        )));
+        assert!(churn_is_historical_baseline_path(std::path::Path::new(
+            "p5.5.0-pre-instancing.json"
+        )));
+        assert!(!churn_is_historical_baseline_path(std::path::Path::new(
+            "docs/performance/baselines/p5.7.3-gpu-asset-churn.json"
+        )));
+        assert!(!churn_is_historical_baseline_path(std::path::Path::new(
+            "C:/Temp/p573-stage-b/smoke.json"
+        )));
+    }
+
+    #[test]
+    fn churn_snapshot_json_contains_live_categories() {
+        let mut snap = ChurnLiveSnapshot::default();
+        snap.ready_mesh_count = 1;
+        snap.ready_mesh_vertex_bytes = Some(240);
+        snap.ready_mesh_index_bytes = Some(12);
+        let json = churn_snapshot_json(&snap);
+        for key in [
+            "\"ready_mesh_count\":1",
+            "\"ready_material_count\"",
+            "\"ready_texture_count\"",
+            "\"stale_mesh_bytes\"",
+            "\"ready_mesh_vertex_bytes\":240",
+            "\"ready_mesh_index_bytes\":12",
+            "\"stale_mesh_vertex_bytes\":null",
+            "\"pending_count\"",
+            "\"failed_count\"",
+            "\"unloaded_count\"",
+            "\"manager_meshes\"",
+            "\"pending_model_uploads\"",
+            "\"resolution_cache_len\"",
+            "\"tombstone_count\"",
+            "\"model_buffer_count\"",
+            "\"cum_uploaded_textures\"",
+            "\"instances\"",
+        ] {
+            assert!(json.contains(key), "missing {key} in {json}");
+        }
+    }
+
+    #[test]
+    fn churn_percentile_handles_empty_and_known_values() {
+        assert_eq!(churn_percentile(&[], 0.5), None);
+        let times = vec![10.0, 1.0, 3.0, 2.0];
+        assert!((churn_percentile(&times, 0.5).unwrap() - 2.5).abs() < 1e-9);
+        assert!((churn_percentile(&times, 0.95).unwrap() - 8.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn churn_config_defaults_are_stress_scale() {
+        // Env in the test process is unset for these names in practice; only
+        // pin the documented defaults when parsing falls back to them.
+        unsafe { std::env::remove_var("P55_CHURN_SEED") };
+        unsafe { std::env::remove_var("P55_CHURN_CYCLES") };
+        unsafe { std::env::remove_var("P55_CHURN_REPS") };
+        unsafe { std::env::remove_var("P55_CHURN_FOCUSED") };
+        let config = churn_config_from_env();
+        assert_eq!(config.seed, 0x5733);
+        assert_eq!(config.cycles, 1000);
+        assert_eq!(config.reps, 3);
+        assert_eq!(config.focused, 25);
+    }
+
+    fn ramp_test_stats(
+        active_instances: usize,
+        capacity_instances: usize,
+        peak_bytes: u64,
+        reallocations: u64,
+    ) -> crate::renderer::InstanceBufferStats {
+        crate::renderer::InstanceBufferStats {
+            active_instances,
+            active_bytes: u64::try_from(active_instances).unwrap_or(0) * 144,
+            capacity_instances,
+            capacity_bytes: u64::try_from(capacity_instances).unwrap_or(0) * 144,
+            peak_bytes,
+            reallocations,
+        }
+    }
+
+    fn ramp_test_record(
+        target: usize,
+        active: usize,
+        capacity: usize,
+        peak: u64,
+        reallocs: u64,
+    ) -> RampStageRecord {
+        let stats = ramp_test_stats(active, capacity, peak, reallocs);
+        RampStageRecord {
+            target,
+            entities: target,
+            main_processed: target,
+            viewport_processed: target,
+            shadow_casters: target,
+            main: stats,
+            viewport: stats,
+            shadow: stats,
+            main_realloc_delta: 0,
+            viewport_realloc_delta: 0,
+            shadow_realloc_delta: 0,
+        }
+    }
+
+    #[test]
+    fn ramp_stages_are_the_contract_sequence() {
+        assert_eq!(RAMP_STAGES, [0, 100, 1000, 10000, 1000, 100, 0]);
+        assert_eq!(ramp_scenario_for_target(0).entity_count(), 100);
+        assert_eq!(ramp_scenario_for_target(100).entity_count(), 100);
+        assert_eq!(ramp_scenario_for_target(1000).entity_count(), 1000);
+        assert_eq!(ramp_scenario_for_target(10000).entity_count(), 10000);
+        // Deterministic workload generation (pure grid positions).
+        assert_eq!(bench_grid_position(3, 100), bench_grid_position(3, 100));
+        assert_ne!(bench_grid_position(3, 100), bench_grid_position(4, 100));
+    }
+
+    #[test]
+    fn ramp_realloc_delta_and_aggregation() {
+        assert_eq!(ramp_realloc_delta(2, 5), 3);
+        assert_eq!(ramp_realloc_delta(5, 5), 0);
+        assert_eq!(ramp_realloc_delta(5, 4), 0);
+        let rep_a = vec![
+            ramp_test_record(0, 0, 0, 0, 0),
+            ramp_test_record(10000, 10000, 16384, 2_359_296, 5),
+        ];
+        let rep_b = vec![
+            ramp_test_record(0, 0, 0, 0, 0),
+            ramp_test_record(10000, 10000, 16384, 2_359_296, 4),
+        ];
+        let agg = ramp_aggregate_capacity_range(&[rep_a, rep_b], 1).unwrap();
+        let expected = 16384u64 * 144;
+        assert_eq!(
+            agg,
+            (expected, expected, expected, expected, expected, expected)
+        );
+        assert!(ramp_aggregate_capacity_range(&[], 0).is_none());
+    }
+
+    #[test]
+    fn ramp_peak_preserved_and_capacity_retention_is_observed_only() {
+        // Capacity stays at the grown maximum through ramp-down while
+        // active returns to zero: preservation is valid, no shrink required.
+        let records = vec![
+            ramp_test_record(0, 0, 0, 0, 0),
+            ramp_test_record(100, 100, 1024, 147_456, 1),
+            ramp_test_record(10000, 10000, 16384, 2_359_296, 5),
+            ramp_test_record(1000, 1000, 16384, 2_359_296, 5),
+            ramp_test_record(100, 100, 16384, 2_359_296, 5),
+            ramp_test_record(0, 0, 16384, 2_359_296, 5),
+        ];
+        assert!(ramp_peak_preserved(&records));
+        let mut decreased = records.clone();
+        decreased[5].main.peak_bytes = 100;
+        assert!(!ramp_peak_preserved(&decreased));
+    }
+
+    #[test]
+    fn ramp_active_baseline_comparison_detects_residual() {
+        let baseline = crate::renderer::InstanceBufferReport::default();
+        let mut restored = crate::renderer::InstanceBufferReport::default();
+        restored.main.capacity_instances = 16384;
+        restored.main.capacity_bytes = 16384 * 144;
+        restored.main.peak_bytes = 2_359_296;
+        assert!(ramp_active_matches_baseline(&baseline, &restored));
+        let mut residual = restored;
+        residual.viewport.active_instances = 100;
+        residual.viewport.active_bytes = 100 * 144;
+        assert!(!ramp_active_matches_baseline(&baseline, &residual));
+    }
+
+    #[test]
+    fn ramp_stage_json_keeps_active_capacity_peak_distinct() {
+        let record = RampStageRecord {
+            target: 1000,
+            entities: 1000,
+            main_processed: 1000,
+            viewport_processed: 1000,
+            shadow_casters: 1000,
+            main: ramp_test_stats(1000, 1024, 147_456, 3),
+            viewport: ramp_test_stats(1000, 2048, 294_912, 4),
+            shadow: ramp_test_stats(1000, 4096, 589_824, 5),
+            main_realloc_delta: 1,
+            viewport_realloc_delta: 2,
+            shadow_realloc_delta: 3,
+        };
+        let json = ramp_stage_json(&record);
+        for fragment in [
+            "\"target\":1000",
+            "\"entities\":1000",
+            "\"main\":{\"active_instances\":1000,\"active_bytes\":144000,\"capacity_instances\":1024,\"capacity_bytes\":147456,\"peak_bytes\":147456,\"reallocations\":3,\"realloc_delta\":1}",
+            "\"viewport\":{\"active_instances\":1000,\"active_bytes\":144000,\"capacity_instances\":2048,\"capacity_bytes\":294912,\"peak_bytes\":294912,\"reallocations\":4,\"realloc_delta\":2}",
+            "\"shadow\":{\"active_instances\":1000,\"active_bytes\":144000,\"capacity_instances\":4096,\"capacity_bytes\":589824,\"peak_bytes\":589824,\"reallocations\":5,\"realloc_delta\":3}",
+        ] {
+            assert!(json.contains(fragment), "missing {fragment} in {json}");
+        }
+    }
+
+    #[test]
+    fn ramp_output_guard_reuses_historical_protection() {
+        assert!(churn_is_historical_baseline_path(std::path::Path::new(
+            "p5.6.4-surface-production-validation.json"
+        )));
+        assert!(!churn_is_historical_baseline_path(std::path::Path::new(
+            "p5.7.3-instance-ramp-down.json"
+        )));
+        assert!(!churn_is_historical_baseline_path(std::path::Path::new(
+            "p5.7.3-instance-ramp-down-rerun.json"
+        )));
     }
 }
