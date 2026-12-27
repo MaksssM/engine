@@ -1037,8 +1037,11 @@ pub struct MeshAsset {
 /// Device-only GPU mesh creation from CPU `MeshData` (Phase 3
 /// extraction from `upload_mesh`): allocates the vertex/index
 /// buffers and computes bounds, with no manager/registry side
-/// effects. Returns the asset plus its approximate GPU byte size
-/// for registry accounting. Geometry with non-finite positions
+/// effects. Returns the asset plus the exact requested vertex-buffer and
+/// index-buffer logical byte sizes for registry accounting; their sum is
+/// the mesh aggregate `gpu_bytes` (including the non-finite placeholder
+/// path, which uploads one default vertex and the original indices). Geometry
+/// with non-finite positions
 /// becomes a non-drawable placeholder (one zero vertex, zero
 /// indices, `MeshBounds::EMPTY`) instead of reaching the GPU,
 /// where NaN clip coordinates are driver-dependent.
@@ -1047,7 +1050,7 @@ pub(crate) fn create_mesh_asset(
     model_layout: &wgpu::BindGroupLayout,
     asset_id: crate::asset_database::AssetId,
     mesh_data: &MeshData,
-) -> (MeshAsset, usize) {
+) -> (MeshAsset, usize, usize) {
     let has_non_finite_position = Renderer::mesh_data_has_non_finite_positions(mesh_data);
     if has_non_finite_position {
         eprintln!(
@@ -1120,8 +1123,11 @@ pub(crate) fn create_mesh_asset(
         model_buffers: HashMap::new(),
         model_bind_groups: HashMap::new(),
     };
-    let gpu_bytes = vertex_bytes.len() + index_bytes_len;
-    (mesh_asset, gpu_bytes)
+    // P5.7.2: report the split vertex/index logical sizes actually
+    // requested from the device alongside the aggregate. The invariant
+    // vertex_bytes + index_bytes == aggregate always holds, including
+    // the non-finite placeholder path (one default vertex).
+    (mesh_asset, vertex_bytes.len(), index_bytes_len)
 }
 
 pub struct MaterialAsset {
@@ -5352,7 +5358,7 @@ mod tests {
         pending: &mut PendingMap,
         active_keys: &[(u64, u64)],
     ) -> usize {
-        reconcile_pending_model_uploads(manager, pending, active_keys)
+        reconcile_pending_model_uploads(manager, pending, active_keys).0
     }
 
     /// Build a pending buffer/bind group pair for `mesh` at `key`.
@@ -5378,6 +5384,209 @@ mod tests {
             }],
         });
         (buffer, bind_group)
+    }
+
+    /// P5.7.2 pure accounting: add/remove keep bytes == count *
+    /// size_of::<ModelUniform>(), zero-adds are no-ops, and returning
+    /// to empty is exact. (Device-backed transitions are covered by
+    /// the lifecycle oracle test below.)
+    #[test]
+    fn model_buffer_totals_pure_transitions() {
+        let unit = std::mem::size_of::<ModelUniform>();
+        assert_eq!(unit, 144);
+        let mut totals = ModelBufferTotals::default();
+        assert_eq!(totals, ModelBufferTotals { count: 0, bytes: 0 });
+        assert!(!totals.add_new(0));
+        assert!(!totals.remove_existing(0));
+        assert!(totals.add_new(3));
+        assert_eq!(totals.count, 3);
+        assert_eq!(totals.bytes, 3 * unit);
+        assert!(totals.add_new(2));
+        assert_eq!(totals.bytes, 5 * unit);
+        assert!(totals.remove_existing(4));
+        assert_eq!(totals.count, 1);
+        assert_eq!(totals.bytes, unit);
+        assert!(totals.remove_existing(1));
+        assert_eq!(totals, ModelBufferTotals::default());
+    }
+
+    /// P5.7.2 oracle: the cached ModelBufferTotals, driven only by the
+    /// net counts returned from the production seams
+    /// (`reconcile_pending_model_uploads`, cleanup and direct manager
+    /// inserts), must equal a full scan of live `model_buffers` after
+    /// every step. Pending entries never count until adopted live.
+    #[test]
+    fn model_buffer_accounting_matches_scan_oracle() {
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping model accounting test: no GPU adapter/device available");
+            return;
+        };
+        let unit = std::mem::size_of::<ModelUniform>();
+        let scan = |manager: &AssetManager<MeshAsset>| -> usize {
+            manager
+                .iter()
+                .map(|(_, m)| m.model_buffers.len())
+                .sum::<usize>()
+        };
+        let mut totals = ModelBufferTotals::default();
+        let peb = |totals: &ModelBufferTotals, manager: &AssetManager<MeshAsset>| {
+            assert_eq!(totals.count, scan(manager), "cached count must match scan");
+            assert_eq!(totals.bytes, totals.count * unit);
+        };
+        peb(&totals, &manager);
+
+        // Direct live inserts (sync_mesh_transform path equivalent).
+        for i in 1..=3u64 {
+            cache_buffer(&device, &mut manager, mesh, (mesh.id(), i));
+            assert!(totals.add_new(1));
+            peb(&totals, &manager);
+        }
+        // Pending adoption: queued pending is not live yet.
+        let mut pending = PendingMap::new();
+        let (buf, bg) = pending_entry(&device, &manager, mesh, (mesh.id(), 4), "oracle-pend");
+        pending.insert((mesh, (mesh.id(), 4)), (buf, bg));
+        peb(&totals, &manager);
+        let (applied, newly) =
+            reconcile_pending_model_uploads(&mut manager, &mut pending, &[(mesh.id(), 4)]);
+        assert_eq!((applied, newly), (1, 1));
+        assert!(totals.add_new(newly));
+        peb(&totals, &manager);
+        // Re-adopting an already-live key (stale pending duplicate) must
+        // be net-zero: applied counts it, newly_inserted must not.
+        let (buf, bg) = pending_entry(&device, &manager, mesh, (mesh.id(), 4), "oracle-dup");
+        pending.insert((mesh, (mesh.id(), 4)), (buf, bg));
+        let (applied, newly) =
+            reconcile_pending_model_uploads(&mut manager, &mut pending, &[(mesh.id(), 4)]);
+        assert_eq!((applied, newly), (1, 0));
+        peb(&totals, &manager);
+        // Cleanup removes stale keys only; sentinel key 0 survives.
+        cache_buffer(&device, &mut manager, mesh, (mesh.id(), 0));
+        assert!(totals.add_new(1));
+        peb(&totals, &manager);
+        let active: HashSet<(u64, u64)> = [(mesh.id(), 0), (mesh.id(), 2)].into_iter().collect();
+        let removed = cleanup_stale_model_resources_with_set(&mut manager, &active);
+        assert_eq!(removed, 3);
+        assert!(totals.remove_existing(removed));
+        peb(&totals, &manager);
+        // Repeat cleanup is a no-op.
+        let removed = cleanup_stale_model_resources_with_set(&mut manager, &active);
+        assert_eq!(removed, 0);
+        assert!(!totals.remove_existing(removed));
+        peb(&totals, &manager);
+        // Whole-manager removal (upload replacement / unload) drops all.
+        let remaining = scan(&manager);
+        assert_eq!(remaining, 2);
+        let _ = manager.remove_by_asset_id(mesh.asset_id());
+        assert!(totals.remove_existing(remaining));
+        assert_eq!(totals, ModelBufferTotals::default());
+        assert_eq!(scan(&manager), 0);
+    }
+
+    /// P5.7.2: cancelled pending uploads never count, and unload of a
+    /// MeshAsset through the production `unload_asset_state` seam reports
+    /// its live model buffers so the aggregate returns to zero.
+    #[test]
+    fn model_buffer_unload_and_cancelled_pending_accounting() {
+        let Some((device, mut manager, mesh)) = lifecycle_manager() else {
+            eprintln!("skipping model unload accounting test: no GPU adapter/device available");
+            return;
+        };
+        let unit = std::mem::size_of::<ModelUniform>();
+        let scan = |manager: &AssetManager<MeshAsset>| -> usize {
+            manager.iter().map(|(_, m)| m.model_buffers.len()).sum()
+        };
+        let mut totals = ModelBufferTotals::default();
+        let peb = |totals: &ModelBufferTotals, manager: &AssetManager<MeshAsset>| {
+            assert_eq!(totals.count, scan(manager));
+            assert_eq!(totals.bytes, totals.count * unit);
+        };
+        peb(&totals, &manager);
+
+        // Two live buffers, accounted by the sync path.
+        for i in 1..=2u64 {
+            cache_buffer(&device, &mut manager, mesh, (mesh.id(), i));
+            assert!(totals.add_new(1));
+            peb(&totals, &manager);
+        }
+        // Pending entry for a despawned key is cancelled on reconcile:
+        // it never becomes live and never enters the totals.
+        let mut pending = PendingMap::new();
+        let (buf, bg) = pending_entry(&device, &manager, mesh, (mesh.id(), 77), "cancel-pend");
+        pending.insert((mesh, (mesh.id(), 77)), (buf, bg));
+        peb(&totals, &manager);
+        let (applied, newly) = reconcile_pending_model_uploads(&mut manager, &mut pending, &[]);
+        assert_eq!((applied, newly), (0, 0));
+        assert!(pending.is_empty());
+        peb(&totals, &manager);
+        assert!(!totals.add_new(newly));
+
+        // Production unload seam reports the live buffer count; removing
+        // it from the aggregate must match a fresh scan.
+        let mut material_assets: AssetManager<MaterialAsset> = AssetManager::default();
+        let mut texture_assets: AssetManager<TextureAsset> = AssetManager::default();
+        let mut registry = crate::assets::GpuResourceRegistry::new();
+        let mut resolution_cache = RenderableResolutionCache::default();
+        let mut transforms: HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)> = HashMap::new();
+        let mut pending_rebinds: HashSet<Handle<MaterialAsset>> = HashSet::new();
+        let mut unloaded = UnloadedAssetTombstones::default();
+        let outcome = unload_asset_state(
+            mesh.asset_id(),
+            &mut manager,
+            &mut material_assets,
+            &mut texture_assets,
+            &mut registry,
+            &mut resolution_cache,
+            &mut pending,
+            &mut transforms,
+            &mut pending_rebinds,
+            &mut unloaded,
+        );
+        assert!(outcome.removed_mesh);
+        assert_eq!(outcome.removed_model_buffers, 2);
+        assert!(totals.remove_existing(outcome.removed_model_buffers));
+        assert_eq!(totals, ModelBufferTotals::default());
+        assert_eq!(scan(&manager), 0);
+        peb(&totals, &manager);
+    }
+
+    /// P5.7.2: snapshot is Copy, zero-default, and carries the cached
+    /// counters/registry/model fields without cloning or allocation.
+    #[test]
+    fn gpu_memory_snapshot_is_copy_and_carries_cached_fields() {
+        fn assert_copy<T: Copy>(_: T) {}
+        let totals = crate::assets::GpuResourceLiveTotals {
+            ready_mesh_count: 1,
+            ready_mesh_bytes: 96,
+            ready_mesh_vertex_bytes: Some(64),
+            ready_mesh_index_bytes: Some(32),
+            ..Default::default()
+        };
+        let snapshot = GpuMemorySnapshot {
+            registry: totals,
+            cumulative_uploads_total: 3,
+            uploaded_meshes: 1,
+            uploaded_materials: 1,
+            uploaded_textures: 1,
+            reimport_count: 2,
+            cache_hits: 4,
+            cache_misses: 5,
+            failure_count: 1,
+            model_buffers: ModelBufferTotals {
+                count: 2,
+                bytes: 2 * std::mem::size_of::<ModelUniform>(),
+            },
+            instances: InstanceBufferReport::default(),
+        };
+        assert_copy(snapshot);
+        let copied = snapshot;
+        assert_eq!(copied, snapshot);
+        assert_eq!(copied.registry, totals);
+        assert_eq!(copied.cumulative_uploads_total, 3);
+        assert_eq!(copied.uploaded_meshes, 1);
+        assert_eq!(copied.uploaded_materials, 1);
+        assert_eq!(copied.uploaded_textures, 1);
+        assert_eq!(copied.model_buffers.count, 2);
+        assert_eq!(GpuMemorySnapshot::default().cumulative_uploads_total, 0);
     }
 
     #[test]
@@ -13856,7 +14065,7 @@ mod visual_tests {
             name: "plane".to_string(),
             material: None,
         };
-        let (mesh_asset, gpu_bytes) = create_mesh_asset(
+        let (mesh_asset, vertex_bytes, index_bytes) = create_mesh_asset(
             &ctx.device,
             &ctx.model_layout,
             crate::asset_database::AssetId::new(),
@@ -13864,7 +14073,8 @@ mod visual_tests {
         );
         assert_eq!(mesh_asset.vertex_count, 4);
         assert_eq!(mesh_asset.index_count, 6);
-        assert!(gpu_bytes > 0);
+        assert_eq!(vertex_bytes, 4 * std::mem::size_of::<Vertex>());
+        assert_eq!(index_bytes, 6 * std::mem::size_of::<u16>());
         assert!(mesh_asset.bounds.is_valid());
 
         let mut single_data = uploaded_material_data();
@@ -15348,11 +15558,12 @@ mod visual_tests {
         let material = uploaded_make_material(&ctx, &mat_data);
         assert_eq!(material.texture_asset_ids[0], Some(tex_id));
 
-        let (mesh_asset, gpu_bytes) =
+        let (mesh_asset, vertex_bytes, index_bytes) =
             create_mesh_asset(&ctx.device, &ctx.model_layout, mesh_id, &mesh_data);
         assert_eq!(mesh_asset.vertex_count, 3);
         assert_eq!(mesh_asset.index_count, 3);
-        assert!(gpu_bytes > 0);
+        assert_eq!(vertex_bytes, 3 * std::mem::size_of::<Vertex>());
+        assert_eq!(index_bytes, 3 * std::mem::size_of::<u16>());
         assert!(mesh_asset.bounds.is_valid());
 
         let px = center_pixel(&render_uploaded_material(
@@ -15366,6 +15577,129 @@ mod visual_tests {
         );
         // The imported mesh asset stays drawable-sized after the render.
         assert_eq!(mesh_asset.index_count, 3);
+    }
+
+    /// P5.7.2: create_mesh_asset split sizes must match the actual
+    /// requested buffers in both index branches and the non-finite
+    /// placeholder path, and register_upload_detailed must surface
+    /// them in the Ready split totals (then move to Stale on
+    /// mark_stale, and clear on remove).
+    #[test]
+    fn create_mesh_asset_split_sizes_match_buffers_and_registry() {
+        let Some((device, _queue)) = try_gpu_test_device() else {
+            eprintln!("skipping mesh split size test: no GPU adapter/device available");
+            return;
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let vtx = |x: f32| crate::gltf_importer::MeshVertex {
+            position: [x, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tex_coords: [0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+        };
+        let data = |vertices: Vec<crate::gltf_importer::MeshVertex>, indices: Vec<u32>| {
+            crate::gltf_importer::MeshData {
+                vertices,
+                indices,
+                primitive_type: crate::gltf_importer::PrimitiveType::Triangles,
+                bounds: crate::gltf_importer::MeshBounds {
+                    min: [-1.0, -1.0, 0.0],
+                    max: [1.0, 1.0, 0.0],
+                },
+                name: "split-probe".to_string(),
+                material: None,
+            }
+        };
+        let id = crate::asset_database::AssetId::new();
+        let mut registry = crate::assets::GpuResourceRegistry::default();
+        // u16 branch: 3 vertices, 3 indices <= u16::MAX.
+        let (_a, vb, ib) = create_mesh_asset(
+            &device,
+            &layout,
+            id,
+            &data(vec![vtx(0.0), vtx(1.0), vtx(0.5)], vec![0, 1, 2]),
+        );
+        assert_eq!(vb, 3 * std::mem::size_of::<Vertex>());
+        assert_eq!(ib, 3 * std::mem::size_of::<u16>());
+        registry.register_upload_detailed(
+            id,
+            1,
+            crate::assets::GpuResourceKind::Mesh,
+            7,
+            vb + ib,
+            Some(vb),
+            Some(ib),
+        );
+        let totals = registry.live_totals();
+        assert_eq!(totals.ready_mesh_count, 1);
+        assert_eq!(totals.ready_mesh_bytes, vb + ib);
+        assert_eq!(totals.ready_mesh_vertex_bytes, Some(vb));
+        assert_eq!(totals.ready_mesh_index_bytes, Some(ib));
+        // Split moves Ready -> Stale intact.
+        registry.mark_stale(id);
+        let totals = registry.live_totals();
+        assert_eq!(totals.ready_mesh_count, 0);
+        assert_eq!(totals.stale_mesh_count, 1);
+        assert_eq!(totals.stale_mesh_vertex_bytes, Some(vb));
+        assert_eq!(totals.stale_mesh_index_bytes, Some(ib));
+        // u32 branch: one index above u16::MAX forces 4-byte indices.
+        let (_b, vb32, ib32) = create_mesh_asset(
+            &device,
+            &layout,
+            crate::asset_database::AssetId::new(),
+            &data(vec![vtx(0.0), vtx(1.0), vtx(2.0)], vec![0, 1, 70000]),
+        );
+        assert_eq!(vb32, 3 * std::mem::size_of::<Vertex>());
+        assert_eq!(ib32, 3 * std::mem::size_of::<u32>());
+        // Non-finite positions: placeholder is exactly one default vertex.
+        let (_c, vbp, ibp) = create_mesh_asset(
+            &device,
+            &layout,
+            crate::asset_database::AssetId::new(),
+            &data(
+                vec![crate::gltf_importer::MeshVertex {
+                    position: [f32::NAN, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    tex_coords: [0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                }],
+                vec![0, 0, 0],
+            ),
+        );
+        assert_eq!(vbp, std::mem::size_of::<Vertex>());
+        assert_eq!(ibp, 3 * std::mem::size_of::<u16>());
+        // Replacement with new split, then remove clears everything.
+        registry.register_upload_detailed(
+            id,
+            2,
+            crate::assets::GpuResourceKind::Mesh,
+            7,
+            vb32 + ib32,
+            Some(vb32),
+            Some(ib32),
+        );
+        let totals = registry.live_totals();
+        assert_eq!(totals.ready_mesh_count, 1);
+        assert_eq!(totals.stale_mesh_count, 0);
+        assert_eq!(totals.ready_mesh_vertex_bytes, Some(vb32));
+        assert_eq!(totals.ready_mesh_index_bytes, Some(ib32));
+        assert!(registry.remove(id).is_some());
+        let totals = registry.live_totals();
+        assert_eq!(totals.ready_mesh_count, 0);
+        assert_eq!(totals.ready_mesh_vertex_bytes, Some(0));
+        assert_eq!(totals.ready_mesh_index_bytes, Some(0));
     }
 
     #[test]
@@ -15967,6 +16301,94 @@ impl TextureFailureDiagnosticKey {
     }
 }
 
+/// P5.7.2 cached accounting for live per-entity model buffers owned by
+/// mesh assets. `count` is the total number of buffers across all
+/// `MeshAsset::model_buffers` maps; `bytes` is
+/// `count * size_of::<ModelUniform>()` at all times. Pending uploads
+/// (buffers not yet adopted into a mesh asset) are never counted.
+/// Every adjustment is checked: an overflow or underflow here is an
+/// accounting invariant violation and panics loudly in tests rather
+/// than silently saturating.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelBufferTotals {
+    pub count: usize,
+    pub bytes: usize,
+}
+
+impl ModelBufferTotals {
+    /// Register `n` newly-live buffers. Returns true when applied.
+    pub fn add_new(&mut self, n: usize) -> bool {
+        if n == 0 {
+            return false;
+        }
+        let unit = std::mem::size_of::<ModelUniform>();
+        self.count = self
+            .count
+            .checked_add(n)
+            .expect("model buffer count overflow (accounting invariant)");
+        self.bytes = self
+            .bytes
+            .checked_add(
+                n.checked_mul(unit)
+                    .expect("model buffer bytes overflow (accounting invariant)"),
+            )
+            .expect("model buffer bytes overflow (accounting invariant)");
+        true
+    }
+
+    /// Remove `n` previously-live buffers. Returns true when applied.
+    /// Removing more than were ever added is an invariant violation.
+    pub fn remove_existing(&mut self, n: usize) -> bool {
+        if n == 0 {
+            return false;
+        }
+        let unit = std::mem::size_of::<ModelUniform>();
+        self.count = self
+            .count
+            .checked_sub(n)
+            .expect("model buffer count underflow (accounting invariant violated)");
+        self.bytes = self
+            .bytes
+            .checked_sub(
+                n.checked_mul(unit)
+                    .expect("model buffer bytes overflow (accounting invariant)"),
+            )
+            .expect("model buffer bytes underflow (accounting invariant violated)");
+        true
+    }
+}
+
+/// P5.7.2 O(1) logical GPU memory snapshot for Stage 3 (PerformanceMonitor)
+/// and Stage 4 (UI) consumption. Built only from cached registry totals,
+/// cached model-buffer totals and the existing instance report: no map
+/// scans, no allocations, no mutation. All byte values are logical
+/// tracked sizes (requested allocation sizes), never physical VRAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuMemorySnapshot {
+    /// Live registry totals (Ready and stale resident kept separate).
+    pub registry: crate::assets::GpuResourceLiveTotals,
+    /// Cumulative cached-library uploads for the whole session.
+    pub cumulative_uploads_total: usize,
+    /// Cumulative mesh uploads.
+    pub uploaded_meshes: usize,
+    /// Cumulative material uploads.
+    pub uploaded_materials: usize,
+    /// Cumulative texture uploads.
+    pub uploaded_textures: usize,
+    /// Cumulative material reimports (revision replacements).
+    pub reimport_count: usize,
+    /// Cumulative upload cache hits.
+    pub cache_hits: usize,
+    /// Cumulative upload cache misses.
+    pub cache_misses: usize,
+    /// Cumulative transitions into the Failed state (monotonic).
+    pub failure_count: usize,
+    /// Live per-entity model buffers across all mesh assets.
+    pub model_buffers: ModelBufferTotals,
+    /// Existing main/viewport/shadow instance buffer accounting.
+    pub instances: InstanceBufferReport,
+}
+
 /// P5.5.5 snapshot of one reusable instance buffer's accounting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InstanceBufferStats {
@@ -16021,6 +16443,11 @@ pub struct Renderer {
     pub material_assets: AssetManager<MaterialAsset>,
     pub texture_assets: AssetManager<TextureAsset>,
     pub gpu_registry: crate::assets::GpuResourceRegistry,
+    /// P5.7.2 cached live per-entity model-buffer totals across all
+    /// mesh assets. Maintained incrementally at every
+    /// `MeshAsset::model_buffers` mutation site; never recomputed by
+    /// scanning. Pending uploads are excluded until adopted live.
+    model_buffers_total: ModelBufferTotals,
     /// Recent asset ids confirmed deleted and unloaded from GPU ownership.
     /// Upload results for these ids are rejected so a late completion
     /// cannot recreate a removed resource (P5.7.1 contract section 3.8).
@@ -16325,13 +16752,14 @@ pub(crate) fn reconcile_pending_model_uploads(
     mesh_assets: &mut AssetManager<MeshAsset>,
     pending: &mut HashMap<(Handle<MeshAsset>, ModelKey), (wgpu::Buffer, wgpu::BindGroup)>,
     active_keys: &[(u64, u64)],
-) -> usize {
+) -> (usize, usize) {
     if pending.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let active: HashSet<(u64, u64)> = HashSet::from_iter(active_keys.iter().copied());
     let drained: Vec<_> = pending.drain().collect();
     let mut applied = 0;
+    let mut newly_inserted = 0;
     for ((mesh_handle, key), (buffer, bind_group)) in drained {
         // Drop pending uploads for unloaded meshes, despawned entities, or entities
         // that switched to another mesh. The sentinel (key.1 == 0) is always kept.
@@ -16344,11 +16772,19 @@ pub(crate) fn reconcile_pending_model_uploads(
             pending.insert((mesh_handle, key), (buffer, bind_group));
             continue;
         };
+        // P5.7.2: count only net-new live buffers. Production cannot
+        // reach adoption with the key already live (sync defers while
+        // pending and only creates pending for absent keys), but the
+        // replacement case must never double-count.
+        let is_new = !mesh_mut.model_buffers.contains_key(&key);
         mesh_mut.model_buffers.insert(key, buffer);
         mesh_mut.model_bind_groups.insert(key, bind_group);
         applied += 1;
+        if is_new {
+            newly_inserted += 1;
+        }
     }
-    applied
+    (applied, newly_inserted)
 }
 
 /// Outcome of the event-driven GPU asset unload core (P5.7.1).
@@ -16362,6 +16798,9 @@ pub(crate) struct UnloadAssetOutcome {
     pub dropped_pending_model_uploads: usize,
     pub dropped_model_transforms: usize,
     pub invalidated_resolution_entries: usize,
+    /// P5.7.2: live per-entity model buffers dropped together with the
+    /// removed mesh asset (captured before manager removal).
+    pub removed_model_buffers: usize,
     pub dependent_materials: Vec<Handle<MaterialAsset>>,
 }
 
@@ -16446,6 +16885,13 @@ pub(crate) fn unload_asset_state(
     // A pending rebind for the removed material itself is dead work.
     pending_material_rebinds.retain(|handle| handle.asset_id() != asset_id);
 
+    // P5.7.2: live model buffers owned by the mesh die with it; count
+    // them before removal so the caller can adjust its cached total.
+    let removed_model_buffers = mesh_assets
+        .get_by_asset_id(asset_id)
+        .and_then(|handle| mesh_assets.get_ref(handle))
+        .map(|mesh| mesh.model_buffers.len())
+        .unwrap_or(0);
     let removed_mesh = mesh_assets.remove_by_asset_id(asset_id).is_some();
     let removed_material = material_assets.remove_by_asset_id(asset_id).is_some();
     let removed_texture = texture_assets.remove_by_asset_id(asset_id).is_some();
@@ -16481,6 +16927,7 @@ pub(crate) fn unload_asset_state(
         dropped_pending_model_uploads,
         dropped_model_transforms,
         invalidated_resolution_entries,
+        removed_model_buffers,
         dependent_materials,
     }
 }
@@ -18750,6 +19197,7 @@ impl Renderer {
             gpu_pending_frame_id: None,
             gpu_shadow_persistent_reuse: false,
             pending_model_uploads: HashMap::new(),
+            model_buffers_total: ModelBufferTotals::default(),
             model_transforms: HashMap::new(),
             resolution_cache: RenderableResolutionCache::default(),
             active_gpu_keys: Vec::new(),
@@ -18777,6 +19225,36 @@ impl Renderer {
     /// Current GPU resource counters. Cheap to read; no allocations.
     pub fn gpu_resource_stats(&self) -> crate::assets::GpuResourceStats {
         self.gpu_registry.stats()
+    }
+
+    /// Cached live per-entity model-buffer totals across all mesh assets.
+    /// O(1): returns the incrementally maintained aggregate; never scans
+    /// `model_buffers`. Pending uploads are not included until adopted.
+    pub fn model_buffer_totals(&self) -> ModelBufferTotals {
+        self.model_buffers_total
+    }
+
+    /// P5.7.2 O(1) logical GPU memory snapshot: registry live totals,
+    /// cumulative counters, cached model-buffer totals and the existing
+    /// instance report. No manager or map scans, no allocations, no
+    /// mutation. Stage 3 copies this into the performance monitor.
+    pub fn gpu_memory_snapshot(&self) -> GpuMemorySnapshot {
+        let stats = self.gpu_registry.stats();
+        GpuMemorySnapshot {
+            registry: self.gpu_registry.live_totals(),
+            cumulative_uploads_total: stats.uploaded_meshes
+                + stats.uploaded_materials
+                + stats.uploaded_textures,
+            uploaded_meshes: stats.uploaded_meshes,
+            uploaded_materials: stats.uploaded_materials,
+            uploaded_textures: stats.uploaded_textures,
+            reimport_count: stats.reimport_count,
+            cache_hits: stats.cache_hits,
+            cache_misses: stats.cache_misses,
+            failure_count: stats.failure_count,
+            model_buffers: self.model_buffers_total,
+            instances: self.instance_buffer_report(),
+        }
     }
 
     /// Borrow the offscreen preview color target for egui registration.
@@ -19408,6 +19886,9 @@ impl Renderer {
                 });
                 mesh_mut.model_buffers.insert(key, buffer);
                 mesh_mut.model_bind_groups.insert(key, bind_group);
+                // P5.7.2: `needs_model_buffer` guarantees the key was
+                // absent, so this is always a new live buffer.
+                self.model_buffers_total.add_new(1);
                 created_model_buffer = true;
             } else {
                 // Another subsystem temporarily holds an `Arc<MeshAsset>` clone, so
@@ -19509,7 +19990,12 @@ impl Renderer {
     pub fn process_gpu_cleanup(&mut self, active_keys: &[(u64, u64)]) {
         // A completed pending upload can make a previously skipped caster
         // drawable. The shadow map was encoded without it, so rebuild it.
-        if self.retry_pending_model_uploads(active_keys) > 0 {
+        let (applied_pending, newly_live) = self.retry_pending_model_uploads(active_keys);
+        if newly_live > 0 {
+            // P5.7.2: adopted pending buffers become live model buffers.
+            self.model_buffers_total.add_new(newly_live);
+        }
+        if applied_pending > 0 {
             self.invalidate_shadow_map();
         }
         // A completed material rebind can change what a caster samples
@@ -19525,7 +20011,11 @@ impl Renderer {
         self.active_gpu_keys.clear();
         self.active_gpu_keys.extend_from_slice(active_keys);
         let active: HashSet<(u64, u64)> = HashSet::from_iter(active_keys.iter().copied());
-        cleanup_stale_model_resources_with_set(&mut self.mesh_assets, &active);
+        let removed_models = cleanup_stale_model_resources_with_set(&mut self.mesh_assets, &active);
+        if removed_models > 0 {
+            // P5.7.2: cleanup removed live per-entity model buffers.
+            self.model_buffers_total.remove_existing(removed_models);
+        }
         // Drop transform-cache entries together with their buffers so long
         // editor sessions do not accumulate state for despawned entities.
         self.model_transforms
@@ -19539,7 +20029,7 @@ impl Renderer {
     /// (or is the preview sentinel `entity_bits == 0`) AND the mesh asset exists.
     /// Because the key embeds the full `entity.to_bits()` (index + generation), a
     /// reused index with a bumped generation never matches an old pending entry.
-    fn retry_pending_model_uploads(&mut self, active_keys: &[(u64, u64)]) -> usize {
+    fn retry_pending_model_uploads(&mut self, active_keys: &[(u64, u64)]) -> (usize, usize) {
         reconcile_pending_model_uploads(
             &mut self.mesh_assets,
             &mut self.pending_model_uploads,
@@ -19604,18 +20094,33 @@ impl Renderer {
         // Device-only creation (buffers, non-finite placeholder,
         // bounds) lives in `create_mesh_asset`; the cache check
         // above and registry bookkeeping below stay here.
-        let (mesh_asset, gpu_bytes) =
+        let (mesh_asset, vertex_bytes, index_bytes) =
             create_mesh_asset(&self.device, &self.model_layout, asset_id, mesh_data);
 
+        // Replacing the MeshAsset drops the previous asset together with
+        // its live per-entity model buffers; leave the cached model
+        // totals before the swap (P5.7.2). A first upload has none.
+        let replaced_model_buffers = self
+            .mesh_assets
+            .get_by_asset_id(asset_id)
+            .and_then(|old| self.mesh_assets.get_ref(old))
+            .map(|old| old.model_buffers.len())
+            .unwrap_or(0);
         let handle = self
             .mesh_assets
             .insert_with_id(asset_id.to_string(), asset_id, mesh_asset);
-        self.gpu_registry.register_upload(
+        if replaced_model_buffers > 0 {
+            self.model_buffers_total
+                .remove_existing(replaced_model_buffers);
+        }
+        self.gpu_registry.register_upload_detailed(
             asset_id,
             revision,
             crate::assets::GpuResourceKind::Mesh,
             handle.id(),
-            gpu_bytes,
+            vertex_bytes + index_bytes,
+            Some(vertex_bytes),
+            Some(index_bytes),
         );
         self.gpu_registry.record_uploaded_mesh();
         // A re-upload replaces the mesh asset behind the same handle, so cached
@@ -19777,7 +20282,19 @@ impl Renderer {
     /// when the last `Arc` drops.
     pub fn forget_mesh_path(&mut self, key: &str) {
         if let Some(handle) = self.mesh_assets.remove_key(&key.to_string()) {
+            // P5.7.2: the dropped MeshAsset takes its live per-entity model
+            // buffers with it (P5.7.1 reimport/stale path). Count them
+            // before removal so the cached aggregate stays exact.
+            let removed_model_buffers = self
+                .mesh_assets
+                .get_ref(handle)
+                .map(|mesh| mesh.model_buffers.len())
+                .unwrap_or(0);
             self.mesh_assets.remove(handle);
+            if removed_model_buffers > 0 {
+                self.model_buffers_total
+                    .remove_existing(removed_model_buffers);
+            }
             self.gpu_registry.mark_stale(handle.asset_id());
             self.invalidate_shadow_map();
         }
@@ -19826,6 +20343,11 @@ impl Renderer {
             &mut self.pending_material_rebinds,
             &mut self.unloaded_asset_ids,
         );
+        if outcome.removed_model_buffers > 0 {
+            // P5.7.2: the removed mesh took its live model buffers along.
+            self.model_buffers_total
+                .remove_existing(outcome.removed_model_buffers);
+        }
         // Dependent materials must not keep sampling the removed texture.
         // Rebind immediately when the Arc is unique; otherwise queue the
         // fallback rebind and suppress draws until it completes (section 3.9).
