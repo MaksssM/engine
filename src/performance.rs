@@ -12,6 +12,8 @@ use std::{
 use bevy_ecs::world::World;
 use serde::{Deserialize, Serialize};
 
+use crate::renderer::GpuMemorySnapshot;
+
 pub const DEFAULT_HISTORY: usize = 240;
 
 /// What the engine was doing when a frame was recorded.
@@ -543,6 +545,9 @@ pub struct RendererStatistics {
 pub struct MemoryStatistics {
     pub process_working_set_bytes: Option<u64>,
     pub ecs_entities_count: u32,
+    /// Total live entries across the GPU asset managers (mesh + material +
+    /// texture). This is not `GpuResourceRegistry` entry count: direct-insert
+    /// builtins and fallback resources are not registered there.
     pub registered_assets_count: u32,
     pub mesh_assets_count: u32,
     pub material_assets_count: u32,
@@ -578,6 +583,11 @@ pub struct PerformanceMonitor {
     pub frame_stats: FrameStatistics,
     pub renderer_stats: RendererStatistics,
     pub memory_stats: MemoryStatistics,
+    /// Latest O(1) GPU memory snapshot (P5.7.2 Stage 3). `None` means no
+    /// current snapshot (for example, renderer unavailable); never a
+    /// fabricated zero snapshot. Updated by App only while the Performance
+    /// Monitor panel is visible.
+    pub gpu_memory: Option<GpuMemorySnapshot>,
     pub ecs_stats: EcsStatistics,
     pub fps_history: PerformanceHistory,
     pub frame_time_history: PerformanceHistory,
@@ -684,6 +694,7 @@ impl PerformanceMonitor {
             frame_stats: FrameStatistics::default(),
             renderer_stats: RendererStatistics::default(),
             memory_stats: MemoryStatistics::default(),
+            gpu_memory: None,
             ecs_stats: EcsStatistics::default(),
             fps_history: PerformanceHistory::new(history_capacity),
             frame_time_history: PerformanceHistory::new(history_capacity),
@@ -1092,6 +1103,19 @@ impl PerformanceMonitor {
 
     pub fn memory(&self) -> MemoryStatistics {
         self.memory_stats
+    }
+
+    /// Store the latest GPU memory snapshot. Plain assignment: no scan,
+    /// allocation or mutation of the snapshot source. `None` clears it when
+    /// no current snapshot exists.
+    pub fn set_gpu_memory(&mut self, snapshot: Option<GpuMemorySnapshot>) {
+        self.gpu_memory = snapshot;
+    }
+
+    /// Latest stored GPU memory snapshot, copied in O(1) without changing
+    /// any state.
+    pub fn gpu_memory(&self) -> Option<GpuMemorySnapshot> {
+        self.gpu_memory
     }
 
     pub fn set_ecs(&mut self, statistics: EcsStatistics) {
@@ -1568,6 +1592,118 @@ mod tests {
         assert_eq!(monitor.memory_stats.mesh_assets_count, 3);
         assert_eq!(monitor.memory_stats.material_assets_count, 2);
         assert_eq!(monitor.memory_stats.texture_assets_count, None);
+    }
+
+    fn synthetic_gpu_memory_snapshot() -> GpuMemorySnapshot {
+        GpuMemorySnapshot {
+            registry: crate::assets::GpuResourceLiveTotals {
+                ready_mesh_count: 2,
+                ready_material_count: 3,
+                ready_texture_count: 4,
+                ready_mesh_bytes: 1000,
+                ready_material_bytes: 192,
+                ready_texture_bytes: 64,
+                stale_mesh_count: 1,
+                stale_mesh_bytes: 500,
+                ready_mesh_vertex_bytes: Some(700),
+                ready_mesh_index_bytes: Some(300),
+                stale_mesh_vertex_bytes: Some(350),
+                stale_mesh_index_bytes: Some(150),
+                pending_count: 1,
+                failed_count: 2,
+                unloaded_count: 3,
+                failure_count: 4,
+                ..Default::default()
+            },
+            cumulative_uploads_total: 9,
+            uploaded_meshes: 2,
+            uploaded_materials: 3,
+            uploaded_textures: 4,
+            reimport_count: 5,
+            cache_hits: 6,
+            cache_misses: 7,
+            failure_count: 8,
+            model_buffers: crate::renderer::ModelBufferTotals {
+                count: 5,
+                bytes: 5 * 144,
+            },
+            instances: crate::renderer::InstanceBufferReport {
+                main: crate::renderer::InstanceBufferStats {
+                    capacity_instances: 1024,
+                    active_instances: 10,
+                    capacity_bytes: 1024 * 144,
+                    active_bytes: 10 * 144,
+                    reallocations: 1,
+                    peak_bytes: 20 * 144,
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn new_performance_monitor_has_no_gpu_memory_snapshot() {
+        let monitor = PerformanceMonitor::new(4);
+        assert_eq!(monitor.gpu_memory(), None);
+    }
+
+    #[test]
+    fn set_gpu_memory_stores_snapshot() {
+        let mut monitor = PerformanceMonitor::new(4);
+        let snapshot = synthetic_gpu_memory_snapshot();
+        monitor.set_gpu_memory(Some(snapshot));
+        assert_eq!(monitor.gpu_memory(), Some(snapshot));
+    }
+
+    #[test]
+    fn gpu_memory_getter_returns_identical_fields() {
+        let mut monitor = PerformanceMonitor::new(4);
+        let snapshot = synthetic_gpu_memory_snapshot();
+        monitor.set_gpu_memory(Some(snapshot));
+        let stored = monitor.gpu_memory().expect("snapshot stored");
+        assert_eq!(stored, snapshot);
+        assert_eq!(stored.registry.ready_mesh_bytes, 1000);
+        assert_eq!(stored.registry.ready_mesh_vertex_bytes, Some(700));
+        assert_eq!(stored.registry.stale_mesh_bytes, 500);
+        assert_eq!(stored.uploaded_meshes, 2);
+        assert_eq!(stored.cumulative_uploads_total, 9);
+        assert_eq!(stored.model_buffers.count, 5);
+        assert_eq!(stored.instances.main.active_instances, 10);
+    }
+
+    #[test]
+    fn set_gpu_memory_none_clears_snapshot() {
+        let mut monitor = PerformanceMonitor::new(4);
+        monitor.set_gpu_memory(Some(synthetic_gpu_memory_snapshot()));
+        assert!(monitor.gpu_memory().is_some());
+        monitor.set_gpu_memory(None);
+        assert_eq!(monitor.gpu_memory(), None);
+    }
+
+    #[test]
+    fn gpu_memory_getter_is_repeatable_and_non_mutating() {
+        let mut monitor = PerformanceMonitor::new(4);
+        let snapshot = synthetic_gpu_memory_snapshot();
+        monitor.set_gpu_memory(Some(snapshot));
+        let first = monitor.gpu_memory();
+        let second = monitor.gpu_memory();
+        let third = monitor.gpu_memory();
+        assert_eq!(first, second);
+        assert_eq!(second, third);
+        assert_eq!(first, Some(snapshot));
+        assert_eq!(monitor.gpu_memory, Some(snapshot));
+    }
+
+    #[test]
+    fn gpu_memory_snapshot_copies_without_cloning() {
+        fn assert_copy<T: Copy>(value: T) -> T {
+            value
+        }
+        let snapshot = synthetic_gpu_memory_snapshot();
+        let copy = assert_copy(snapshot);
+        assert_eq!(copy, snapshot);
+        assert_eq!(copy.registry.ready_material_count, 3);
+        assert_eq!(snapshot.registry.ready_material_count, 3);
     }
 
     #[test]

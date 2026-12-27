@@ -19,7 +19,9 @@ use crate::{
     input::{MouseButton as EngineMouseButton, UiInput},
     performance::{Metric, PerformanceMonitor},
     quality::QualityPreset,
-    renderer::{RenderSnapshot, Renderable, Renderer, collect_renderable_gpu_keys_into},
+    renderer::{
+        GpuMemorySnapshot, RenderSnapshot, Renderable, Renderer, collect_renderable_gpu_keys_into,
+    },
     time::{Clock, FixedTimestep, FpsMeter},
     transform::Transform,
 };
@@ -47,6 +49,22 @@ pub fn run() -> Result<(), winit::error::EventLoopError> {
         ..Default::default()
     };
     event_loop.run_app(&mut app)
+}
+
+/// P5.7.2 Stage 3 refresh decision: update the stored GPU memory snapshot
+/// only while the Performance Monitor panel is visible. `build` runs at most
+/// once and only when the panel is visible and a renderer exists. A missing
+/// renderer stores `None`; a hidden panel leaves the previous value as-is.
+fn refresh_gpu_memory_snapshot(
+    monitor: &mut PerformanceMonitor,
+    perf_panel_visible: bool,
+    renderer_available: bool,
+    build: impl FnOnce() -> GpuMemorySnapshot,
+) {
+    if !perf_panel_visible {
+        return;
+    }
+    monitor.set_gpu_memory(renderer_available.then(build));
 }
 
 fn init_logging() {
@@ -813,12 +831,22 @@ impl EngineApp {
                 let ecs_stats =
                     crate::performance::collect_ecs_statistics(&mut self.ecs.world, &systems_info);
                 self.performance.set_ecs(ecs_stats);
+                let mesh_assets_count = renderer.mesh_assets.len() as u32;
+                let material_assets_count = renderer.material_assets.len() as u32;
+                let texture_assets_count = renderer.texture_assets.len() as u32;
                 self.performance.refresh_memory_statistics(
                     entity_count as u32,
-                    (renderer.mesh_assets.len() + renderer.material_assets.len()) as u32,
-                    renderer.mesh_assets.len() as u32,
-                    renderer.material_assets.len() as u32,
-                    None,
+                    mesh_assets_count + material_assets_count + texture_assets_count,
+                    mesh_assets_count,
+                    material_assets_count,
+                    Some(texture_assets_count),
+                );
+                // P5.7.2 Stage 3: one O(1) snapshot per visible frame.
+                refresh_gpu_memory_snapshot(
+                    &mut self.performance,
+                    perf_panel_visible,
+                    true,
+                    || renderer.gpu_memory_snapshot(),
                 );
             }
 
@@ -886,6 +914,18 @@ impl EngineApp {
                 Err(wgpu::SurfaceError::Timeout) => warn!("GPU frame timed out"),
                 Err(wgpu::SurfaceError::Other) => warn!("GPU surface error"),
             }
+        }
+
+        // P5.7.2 Stage 3: a missing renderer clears the stored GPU memory
+        // snapshot (never a fabricated zero snapshot); a hidden panel leaves
+        // it untouched.
+        if self.renderer.is_none() {
+            refresh_gpu_memory_snapshot(
+                &mut self.performance,
+                perf_panel_visible,
+                false,
+                GpuMemorySnapshot::default,
+            );
         }
 
         // RE-003: all measured submissions of this CPU frame are done
@@ -1146,6 +1186,56 @@ impl EngineApp {
 mod tests {
     use super::*;
     use crate::core::resources::EngineMode;
+
+    #[test]
+    fn gpu_memory_refresh_hidden_panel_does_not_build_snapshot() {
+        let mut monitor = PerformanceMonitor::new(4);
+        let previous = GpuMemorySnapshot {
+            cumulative_uploads_total: 77,
+            ..Default::default()
+        };
+        monitor.set_gpu_memory(Some(previous));
+        let mut built = 0u32;
+        refresh_gpu_memory_snapshot(&mut monitor, false, true, || {
+            built += 1;
+            GpuMemorySnapshot::default()
+        });
+        assert_eq!(built, 0, "hidden panel must not build a snapshot");
+        assert_eq!(monitor.gpu_memory(), Some(previous));
+        // Renderer unavailable while hidden also must not touch the stored value.
+        refresh_gpu_memory_snapshot(&mut monitor, false, false, GpuMemorySnapshot::default);
+        assert_eq!(monitor.gpu_memory(), Some(previous));
+    }
+
+    #[test]
+    fn gpu_memory_refresh_visible_with_renderer_stores_snapshot() {
+        let mut monitor = PerformanceMonitor::new(4);
+        let snapshot = GpuMemorySnapshot {
+            cumulative_uploads_total: 12,
+            uploaded_meshes: 1,
+            ..Default::default()
+        };
+        let mut built = 0u32;
+        refresh_gpu_memory_snapshot(&mut monitor, true, true, || {
+            built += 1;
+            snapshot
+        });
+        assert_eq!(built, 1, "snapshot built exactly once");
+        assert_eq!(monitor.gpu_memory(), Some(snapshot));
+    }
+
+    #[test]
+    fn gpu_memory_refresh_visible_without_renderer_clears_snapshot() {
+        let mut monitor = PerformanceMonitor::new(4);
+        monitor.set_gpu_memory(Some(GpuMemorySnapshot {
+            cumulative_uploads_total: 5,
+            ..Default::default()
+        }));
+        refresh_gpu_memory_snapshot(&mut monitor, true, false, || {
+            panic!("snapshot must not be built without a renderer")
+        });
+        assert_eq!(monitor.gpu_memory(), None);
+    }
 
     #[test]
     fn flight_camera_active_only_in_play_modes() {

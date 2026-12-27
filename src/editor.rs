@@ -35,7 +35,7 @@ use crate::{
     icons::{IconSize, Icons},
     performance::PerformanceMonitor,
     quality::ShadowQuality,
-    renderer::Renderable,
+    renderer::{GpuMemorySnapshot, Renderable},
     scene::{Scene, SceneEntity},
     transform::{GlobalTransform, Parent, Transform},
 };
@@ -46,6 +46,27 @@ pub struct ViewportTextureState {
     pub texture_id: egui::TextureId,
     pub width: u32,
     pub height: u32,
+}
+
+/// Exact logical-memory disclaimer required by the P5.7 contract for the
+/// Performance -> Memory -> GPU Resources (logical) block.
+const GPU_MEMORY_CAPTION: &str = "Logical tracked sizes; not physical GPU allocation.";
+
+/// One label/value row of a formatted GPU memory UI section. Pure
+/// presentation data: never derived from a second accounting system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuMemoryUiRow {
+    label: String,
+    value: String,
+}
+
+/// One compact UI section produced by `format_gpu_memory_summary` from the
+/// already-cached `GpuMemorySnapshot` (or `None` when unavailable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuMemoryUiSection {
+    title: &'static str,
+    caption: Option<&'static str>,
+    rows: Vec<GpuMemoryUiRow>,
 }
 
 /// Clamp every tessellated clip rect to the surface target, expressed in points.
@@ -10351,6 +10372,37 @@ impl Editor {
                 ui.label(format!("{}", stats.history_buffer_capacity));
                 ui.end_row();
             });
+
+        // P5.7.2 Stage 4: GPU Resources (logical). Pure formatting helper
+        // reads only the Copy snapshot already stored in PerformanceMonitor;
+        // no Renderer, AssetManager or GpuResourceRegistry access happens in
+        // the UI path.
+        for (section_index, section) in Self::format_gpu_memory_summary(perf.gpu_memory())
+            .into_iter()
+            .enumerate()
+        {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new(section.title).strong());
+            if let Some(caption) = section.caption {
+                ui.add(egui::Label::new(caption).wrap());
+            }
+            if section.rows.is_empty() {
+                continue;
+            }
+            ui.add_space(4.0);
+            egui::Grid::new(format!("gpu_memory_grid_{section_index}"))
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for row in &section.rows {
+                        ui.label(&row.label);
+                        ui.label(&row.value);
+                        ui.end_row();
+                    }
+                });
+        }
     }
 
     fn draw_perf_ecs_inspector(ui: &mut egui::Ui, perf: &PerformanceMonitor) {
@@ -10452,6 +10504,380 @@ impl Editor {
     /// measurement (never a fabricated zero), else milliseconds.
     fn format_gpu_ms(value: Option<f64>) -> String {
         value.map_or("вЂ”".to_string(), |v| format!("{v:.3} ms"))
+    }
+
+    fn gpu_memory_row(label: impl Into<String>, value: impl Into<String>) -> GpuMemoryUiRow {
+        GpuMemoryUiRow {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+
+    /// Format an optional mesh split size: `n/a` when unknown (never 0),
+    /// versus a measured zero (`0.00 B`).
+    fn format_optional_gpu_bytes(value: Option<usize>) -> String {
+        value.map_or("n/a".to_string(), |bytes| Self::format_bytes(bytes as u64))
+    }
+
+    /// Pure UI formatter for the GPU Resources (logical) block. It accepts
+    /// only the already-cached Copy snapshot (or `None`) and returns
+    /// presentation rows; it never touches Renderer, AssetManager,
+    /// GpuResourceRegistry or PerformanceMonitor, allocates no GPU queries
+    /// and performs no accounting. All totals are sums of snapshot fields
+    /// already reported by the registry/model-buffer accounting.
+    fn format_gpu_memory_summary(snapshot: Option<GpuMemorySnapshot>) -> Vec<GpuMemoryUiSection> {
+        let mut sections = Vec::with_capacity(7);
+        sections.push(GpuMemoryUiSection {
+            title: "GPU Resources (logical)",
+            caption: Some(GPU_MEMORY_CAPTION),
+            rows: if snapshot.is_some() {
+                Vec::new()
+            } else {
+                vec![
+                    Self::gpu_memory_row("Snapshot", "n/a — snapshot unavailable"),
+                    Self::gpu_memory_row(
+                        "Reason",
+                        "No renderer, or panel not refreshed while visible",
+                    ),
+                ]
+            },
+        });
+
+        let Some(snapshot) = snapshot else {
+            let unavailable = |labels: &[&str]| -> Vec<GpuMemoryUiRow> {
+                labels
+                    .iter()
+                    .map(|label| Self::gpu_memory_row(*label, "n/a"))
+                    .collect()
+            };
+            sections.push(GpuMemoryUiSection {
+                title: "Ready Resources",
+                caption: None,
+                rows: unavailable(&[
+                    "Ready Mesh count",
+                    "Ready Material count",
+                    "Ready Texture count",
+                    "Ready Mesh bytes",
+                    "Ready Material bytes",
+                    "Ready Texture bytes",
+                    "Mesh vertex",
+                    "Mesh index",
+                    "Material uniform",
+                    "Texture base",
+                    "Per-entity model buffers",
+                    "Model buffer count",
+                    "Ready logical bytes total",
+                    "Included categories (geometry)",
+                    "Included categories (other)",
+                ]),
+            });
+            sections.push(GpuMemoryUiSection {
+                title: "Stale Resident",
+                caption: Some(
+                    "Stale resident entries remain engine-held while their registry status is Stale.",
+                ),
+                rows: unavailable(&[
+                    "Stale Mesh count",
+                    "Stale Material count",
+                    "Stale Texture count",
+                    "Stale Mesh bytes",
+                    "Stale Material bytes",
+                    "Stale Texture bytes",
+                    "Stale Mesh vertex bytes",
+                    "Stale Mesh index bytes",
+                    "Stale resident logical bytes total",
+                    "Included categories (stale)",
+                    "Ready + Stale resident logical bytes",
+                ]),
+            });
+            sections.push(GpuMemoryUiSection {
+                title: "Cumulative",
+                caption: Some("Cumulative session counters; not live Ready resource counts."),
+                rows: unavailable(&[
+                    "Mesh uploads",
+                    "Material uploads",
+                    "Texture uploads",
+                    "Total uploads",
+                    "Reimports",
+                    "Cache hits",
+                    "Cache misses",
+                    "Failure count",
+                ]),
+            });
+            sections.push(GpuMemoryUiSection {
+                title: "Diagnostics",
+                caption: Some("Live registry entry states; not cumulative counters."),
+                rows: unavailable(&[
+                    "Pending count",
+                    "Stale count",
+                    "Failed live count",
+                    "Unloaded count",
+                ]),
+            });
+            let mut instance_labels = Vec::new();
+            for path in ["Main", "Viewport", "Shadow"] {
+                for field in [
+                    "active instances",
+                    "active bytes",
+                    "capacity instances",
+                    "capacity bytes",
+                    "peak active instances",
+                    "peak bytes",
+                    "reallocations",
+                ] {
+                    instance_labels.push(format!("{path} {field}"));
+                }
+            }
+            let instance_rows = instance_labels
+                .iter()
+                .map(|label| Self::gpu_memory_row(label.clone(), "n/a"))
+                .collect();
+            sections.push(GpuMemoryUiSection {
+                title: "Instance Buffers",
+                caption: Some("Per-path buffers from InstanceBufferReport; active and capacity are separate measures."),
+                rows: instance_rows,
+            });
+            sections.push(GpuMemoryUiSection {
+                title: "Not Counted",
+                caption: Some(
+                    "Not included in logical accounting (these may still exist on the GPU):",
+                ),
+                rows: unavailable(&[
+                    "Not included: objects",
+                    "Not included: targets",
+                    "Not included: UI & buffers",
+                    "Not included: driver",
+                    "Not included: hardware",
+                    "Fallback textures",
+                ]),
+            });
+            return sections;
+        };
+
+        let registry = snapshot.registry;
+        let model_buffers = snapshot.model_buffers;
+        let ready_logical_total = registry
+            .ready_mesh_bytes
+            .saturating_add(registry.ready_material_bytes)
+            .saturating_add(registry.ready_texture_bytes)
+            .saturating_add(model_buffers.bytes);
+        let stale_resident_total = registry
+            .stale_mesh_bytes
+            .saturating_add(registry.stale_material_bytes)
+            .saturating_add(registry.stale_texture_bytes);
+
+        sections.push(GpuMemoryUiSection {
+            title: "Ready Resources",
+            caption: None,
+            rows: vec![
+                Self::gpu_memory_row("Ready Mesh count", registry.ready_mesh_count.to_string()),
+                Self::gpu_memory_row(
+                    "Ready Material count",
+                    registry.ready_material_count.to_string(),
+                ),
+                Self::gpu_memory_row(
+                    "Ready Texture count",
+                    registry.ready_texture_count.to_string(),
+                ),
+                Self::gpu_memory_row(
+                    "Ready Mesh bytes",
+                    Self::format_bytes(registry.ready_mesh_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Ready Material bytes",
+                    Self::format_bytes(registry.ready_material_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Ready Texture bytes",
+                    Self::format_bytes(registry.ready_texture_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Mesh vertex",
+                    Self::format_optional_gpu_bytes(registry.ready_mesh_vertex_bytes),
+                ),
+                Self::gpu_memory_row(
+                    "Mesh index",
+                    Self::format_optional_gpu_bytes(registry.ready_mesh_index_bytes),
+                ),
+                Self::gpu_memory_row(
+                    "Material uniform",
+                    Self::format_bytes(registry.ready_material_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Texture base",
+                    Self::format_bytes(registry.ready_texture_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Per-entity model buffers",
+                    Self::format_bytes(model_buffers.bytes as u64),
+                ),
+                Self::gpu_memory_row("Model buffer count", model_buffers.count.to_string()),
+                Self::gpu_memory_row(
+                    "Ready logical bytes total",
+                    Self::format_bytes(ready_logical_total as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Included categories (geometry)",
+                    "Mesh vertex + Mesh index (inside Mesh bytes)",
+                ),
+                Self::gpu_memory_row(
+                    "Included categories (other)",
+                    "Material uniform, Texture base, Per-entity model buffers",
+                ),
+            ],
+        });
+
+        sections.push(GpuMemoryUiSection {
+            title: "Stale Resident",
+            caption: Some(
+                "Stale resident entries remain engine-held while their registry status is Stale.",
+            ),
+            rows: vec![
+                Self::gpu_memory_row("Stale Mesh count", registry.stale_mesh_count.to_string()),
+                Self::gpu_memory_row(
+                    "Stale Material count",
+                    registry.stale_material_count.to_string(),
+                ),
+                Self::gpu_memory_row(
+                    "Stale Texture count",
+                    registry.stale_texture_count.to_string(),
+                ),
+                Self::gpu_memory_row(
+                    "Stale Mesh bytes",
+                    Self::format_bytes(registry.stale_mesh_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Stale Material bytes",
+                    Self::format_bytes(registry.stale_material_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Stale Texture bytes",
+                    Self::format_bytes(registry.stale_texture_bytes as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Stale Mesh vertex bytes",
+                    Self::format_optional_gpu_bytes(registry.stale_mesh_vertex_bytes),
+                ),
+                Self::gpu_memory_row(
+                    "Stale Mesh index bytes",
+                    Self::format_optional_gpu_bytes(registry.stale_mesh_index_bytes),
+                ),
+                Self::gpu_memory_row(
+                    "Stale resident logical bytes total",
+                    Self::format_bytes(stale_resident_total as u64),
+                ),
+                Self::gpu_memory_row(
+                    "Included categories (stale)",
+                    "Stale Mesh + Stale Material + Stale Texture",
+                ),
+                Self::gpu_memory_row(
+                    "Ready + Stale resident logical bytes",
+                    Self::format_bytes(
+                        ready_logical_total.saturating_add(stale_resident_total) as u64
+                    ),
+                ),
+            ],
+        });
+
+        sections.push(GpuMemoryUiSection {
+            title: "Cumulative",
+            caption: Some("Cumulative session counters; not live Ready resource counts."),
+            rows: vec![
+                Self::gpu_memory_row("Mesh uploads", snapshot.uploaded_meshes.to_string()),
+                Self::gpu_memory_row("Material uploads", snapshot.uploaded_materials.to_string()),
+                Self::gpu_memory_row("Texture uploads", snapshot.uploaded_textures.to_string()),
+                Self::gpu_memory_row(
+                    "Total uploads",
+                    snapshot.cumulative_uploads_total.to_string(),
+                ),
+                Self::gpu_memory_row("Reimports", snapshot.reimport_count.to_string()),
+                Self::gpu_memory_row("Cache hits", snapshot.cache_hits.to_string()),
+                Self::gpu_memory_row("Cache misses", snapshot.cache_misses.to_string()),
+                Self::gpu_memory_row("Failure count", snapshot.failure_count.to_string()),
+            ],
+        });
+
+        sections.push(GpuMemoryUiSection {
+            title: "Diagnostics",
+            caption: Some("Live registry entry states; not cumulative counters."),
+            rows: vec![
+                Self::gpu_memory_row("Pending count", registry.pending_count.to_string()),
+                Self::gpu_memory_row("Stale count", registry.stale_total_count().to_string()),
+                Self::gpu_memory_row("Failed live count", registry.failed_count.to_string()),
+                Self::gpu_memory_row("Unloaded count", registry.unloaded_count.to_string()),
+            ],
+        });
+
+        let mut instance_rows = Vec::new();
+        let paths = [
+            ("Main", snapshot.instances.main),
+            ("Viewport", snapshot.instances.viewport),
+            ("Shadow", snapshot.instances.shadow),
+        ];
+        for (path, stats) in paths {
+            instance_rows.push(Self::gpu_memory_row(
+                format!("{path} active instances"),
+                stats.active_instances.to_string(),
+            ));
+            instance_rows.push(Self::gpu_memory_row(
+                format!("{path} active bytes"),
+                Self::format_bytes(stats.active_bytes),
+            ));
+            instance_rows.push(Self::gpu_memory_row(
+                format!("{path} capacity instances"),
+                stats.capacity_instances.to_string(),
+            ));
+            instance_rows.push(Self::gpu_memory_row(
+                format!("{path} capacity bytes"),
+                Self::format_bytes(stats.capacity_bytes),
+            ));
+            instance_rows.push(Self::gpu_memory_row(
+                format!("{path} peak active instances"),
+                "n/a (report records peak bytes only)",
+            ));
+            instance_rows.push(Self::gpu_memory_row(
+                format!("{path} peak bytes"),
+                Self::format_bytes(stats.peak_bytes),
+            ));
+            instance_rows.push(Self::gpu_memory_row(
+                format!("{path} reallocations"),
+                stats.reallocations.to_string(),
+            ));
+        }
+        sections.push(GpuMemoryUiSection {
+            title: "Instance Buffers",
+            caption: Some("Per-path buffers from InstanceBufferReport; active and capacity are separate measures."),
+            rows: instance_rows,
+        });
+
+        sections.push(GpuMemoryUiSection {
+            title: "Not Counted",
+            caption: Some("Not included in logical accounting (these may still exist on the GPU):"),
+            rows: vec![
+                Self::gpu_memory_row(
+                    "Not included: objects",
+                    "Bind groups, pipelines, shader modules, pipeline layouts, samplers",
+                ),
+                Self::gpu_memory_row(
+                    "Not included: targets",
+                    "Render targets, shadow maps, MSAA/depth attachments",
+                ),
+                Self::gpu_memory_row(
+                    "Not included: UI & buffers",
+                    "egui resources, staging buffers, swapchain",
+                ),
+                Self::gpu_memory_row(
+                    "Not included: driver",
+                    "Driver overhead, GPU allocation alignment/padding",
+                ),
+                Self::gpu_memory_row("Not included: hardware", "Physical VRAM usage"),
+                Self::gpu_memory_row(
+                    "Fallback textures",
+                    "Outside GpuResourceRegistry and not counted",
+                ),
+            ],
+        });
+        sections
     }
 
     fn format_bytes(bytes: u64) -> String {
@@ -14895,6 +15321,533 @@ mod tests {
                 .iter()
                 .any(|d| d.raw_ref == original && d.status.contains("Ambiguous")),
             "diagnostic must name the ambiguous ref: {diagnostics:?}"
+        );
+    }
+
+    fn gpu_memory_test_snapshot() -> GpuMemorySnapshot {
+        use crate::assets::GpuResourceLiveTotals;
+        use crate::renderer::{InstanceBufferReport, InstanceBufferStats, ModelBufferTotals};
+
+        GpuMemorySnapshot {
+            registry: GpuResourceLiveTotals {
+                ready_mesh_count: 2,
+                ready_material_count: 3,
+                ready_texture_count: 4,
+                ready_mesh_bytes: 3072,
+                ready_material_bytes: 192,
+                ready_texture_bytes: 64,
+                stale_mesh_count: 1,
+                stale_material_count: 1,
+                stale_texture_count: 1,
+                stale_mesh_bytes: 1024,
+                stale_material_bytes: 64,
+                stale_texture_bytes: 32,
+                ready_mesh_vertex_bytes: Some(2048),
+                ready_mesh_index_bytes: Some(1024),
+                stale_mesh_vertex_bytes: Some(768),
+                stale_mesh_index_bytes: Some(256),
+                pending_count: 1,
+                failed_count: 2,
+                unloaded_count: 3,
+                failure_count: 8,
+            },
+            cumulative_uploads_total: 9,
+            uploaded_meshes: 2,
+            uploaded_materials: 3,
+            uploaded_textures: 4,
+            reimport_count: 5,
+            cache_hits: 6,
+            cache_misses: 7,
+            failure_count: 8,
+            model_buffers: ModelBufferTotals {
+                count: 5,
+                bytes: 720,
+            },
+            instances: InstanceBufferReport {
+                main: InstanceBufferStats {
+                    capacity_instances: 1024,
+                    active_instances: 3,
+                    capacity_bytes: 147456,
+                    active_bytes: 432,
+                    reallocations: 1,
+                    peak_bytes: 147456,
+                },
+                viewport: InstanceBufferStats {
+                    capacity_instances: 2048,
+                    active_instances: 7,
+                    capacity_bytes: 294912,
+                    active_bytes: 1008,
+                    reallocations: 2,
+                    peak_bytes: 294912,
+                },
+                shadow: InstanceBufferStats {
+                    capacity_instances: 16,
+                    active_instances: 1,
+                    capacity_bytes: 2304,
+                    active_bytes: 144,
+                    reallocations: 0,
+                    peak_bytes: 2304,
+                },
+                bytes_written_last_frame: 1584,
+            },
+        }
+    }
+
+    fn gpu_memory_section<'a>(
+        sections: &'a [GpuMemoryUiSection],
+        title: &str,
+    ) -> &'a GpuMemoryUiSection {
+        sections
+            .iter()
+            .find(|section| section.title == title)
+            .unwrap_or_else(|| panic!("missing section {title}"))
+    }
+
+    fn gpu_memory_value<'a>(
+        sections: &'a [GpuMemoryUiSection],
+        title: &str,
+        label: &str,
+    ) -> &'a str {
+        gpu_memory_section(sections, title)
+            .rows
+            .iter()
+            .find(|row| row.label == label)
+            .unwrap_or_else(|| panic!("missing row {title}/{label}"))
+            .value
+            .as_str()
+    }
+
+    #[test]
+    fn gpu_memory_formatter_reports_ready_counts_and_bytes() {
+        let sections = Editor::format_gpu_memory_summary(Some(gpu_memory_test_snapshot()));
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready Mesh count"),
+            "2"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready Material count"),
+            "3"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready Texture count"),
+            "4"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready Mesh bytes"),
+            "3.00 KB"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready Material bytes"),
+            "192.00 B"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready Texture bytes"),
+            "64.00 B"
+        );
+        // Mesh aggregate (3072) includes vertex+index; material 192; texture
+        // 64; model buffers 720 (separate) => 4048 bytes = 3.95 KB.
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready logical bytes total"),
+            "3.95 KB"
+        );
+        assert!(
+            gpu_memory_value(&sections, "Ready Resources", "Included categories (other)")
+                .contains("Per-entity model buffers")
+        );
+        assert!(
+            gpu_memory_value(
+                &sections,
+                "Ready Resources",
+                "Included categories (geometry)"
+            )
+            .contains("Mesh vertex + Mesh index")
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_keeps_ready_and_stale_separate() {
+        let sections = Editor::format_gpu_memory_summary(Some(gpu_memory_test_snapshot()));
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Mesh count"),
+            "1"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Material count"),
+            "1"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Texture count"),
+            "1"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Mesh bytes"),
+            "1.00 KB"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Material bytes"),
+            "64.00 B"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Texture bytes"),
+            "32.00 B"
+        );
+        // Stale total: 1024 + 64 + 32 = 1120 bytes = 1.09 KB.
+        assert_eq!(
+            gpu_memory_value(
+                &sections,
+                "Stale Resident",
+                "Stale resident logical bytes total"
+            ),
+            "1.09 KB"
+        );
+        // Combined: 4048 + 1120 = 5168 bytes = 5.05 KB; both parts are
+        // visible in their own sections and totals above.
+        assert_eq!(
+            gpu_memory_value(
+                &sections,
+                "Stale Resident",
+                "Ready + Stale resident logical bytes"
+            ),
+            "5.05 KB"
+        );
+        let ready_total =
+            gpu_memory_value(&sections, "Ready Resources", "Ready logical bytes total");
+        let stale_total = gpu_memory_value(
+            &sections,
+            "Stale Resident",
+            "Stale resident logical bytes total",
+        );
+        assert_ne!(ready_total, "1.09 KB");
+        assert_ne!(stale_total, ready_total);
+        // Ready section must not contain stale-only rows.
+        assert!(
+            gpu_memory_section(&sections, "Ready Resources")
+                .rows
+                .iter()
+                .all(|row| !row.label.starts_with("Stale "))
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_lists_logical_categories() {
+        let sections = Editor::format_gpu_memory_summary(Some(gpu_memory_test_snapshot()));
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Mesh vertex"),
+            "2.00 KB"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Mesh index"),
+            "1.00 KB"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Material uniform"),
+            "192.00 B"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Texture base"),
+            "64.00 B"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Per-entity model buffers"),
+            "720.00 B"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Model buffer count"),
+            "5"
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_has_exact_contract_caption() {
+        let snapshot = gpu_memory_test_snapshot();
+        for candidate in [Some(snapshot), None] {
+            let sections = Editor::format_gpu_memory_summary(candidate);
+            let header = gpu_memory_section(&sections, "GPU Resources (logical)");
+            assert_eq!(
+                header.caption,
+                Some("Logical tracked sizes; not physical GPU allocation.")
+            );
+            assert_eq!(
+                GPU_MEMORY_CAPTION,
+                "Logical tracked sizes; not physical GPU allocation."
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_memory_formatter_reports_cumulative_counters() {
+        let sections = Editor::format_gpu_memory_summary(Some(gpu_memory_test_snapshot()));
+        let cumulative = gpu_memory_section(&sections, "Cumulative");
+        assert!(
+            cumulative
+                .caption
+                .is_some_and(|text| text.starts_with("Cumulative"))
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Cumulative", "Mesh uploads"),
+            "2"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Cumulative", "Material uploads"),
+            "3"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Cumulative", "Texture uploads"),
+            "4"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Cumulative", "Total uploads"),
+            "9"
+        );
+        assert_eq!(gpu_memory_value(&sections, "Cumulative", "Reimports"), "5");
+        assert_eq!(gpu_memory_value(&sections, "Cumulative", "Cache hits"), "6");
+        assert_eq!(
+            gpu_memory_value(&sections, "Cumulative", "Cache misses"),
+            "7"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Cumulative", "Failure count"),
+            "8"
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_reports_diagnostics_distinct_from_failure_count() {
+        let sections = Editor::format_gpu_memory_summary(Some(gpu_memory_test_snapshot()));
+        let diagnostics = gpu_memory_section(&sections, "Diagnostics");
+        assert!(diagnostics.caption.is_some());
+        assert_eq!(
+            gpu_memory_value(&sections, "Diagnostics", "Pending count"),
+            "1"
+        );
+        // Stale count is the total across Mesh + Material + Texture.
+        assert_eq!(
+            gpu_memory_value(&sections, "Diagnostics", "Stale count"),
+            "3"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Diagnostics", "Failed live count"),
+            "2"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Diagnostics", "Unloaded count"),
+            "3"
+        );
+        assert_ne!(
+            gpu_memory_value(&sections, "Diagnostics", "Failed live count"),
+            gpu_memory_value(&sections, "Cumulative", "Failure count")
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_reports_all_instance_paths() {
+        let sections = Editor::format_gpu_memory_summary(Some(gpu_memory_test_snapshot()));
+        for (path, active, active_bytes, capacity, capacity_bytes, peak, reallocs) in [
+            (
+                "Main",
+                "3",
+                "432.00 B",
+                "1024",
+                "144.00 KB",
+                "144.00 KB",
+                "1",
+            ),
+            (
+                "Viewport",
+                "7",
+                "1008.00 B",
+                "2048",
+                "288.00 KB",
+                "288.00 KB",
+                "2",
+            ),
+            ("Shadow", "1", "144.00 B", "16", "2.25 KB", "2.25 KB", "0"),
+        ] {
+            assert_eq!(
+                gpu_memory_value(
+                    &sections,
+                    "Instance Buffers",
+                    &format!("{path} active instances")
+                ),
+                active
+            );
+            assert_eq!(
+                gpu_memory_value(
+                    &sections,
+                    "Instance Buffers",
+                    &format!("{path} active bytes")
+                ),
+                active_bytes
+            );
+            assert_eq!(
+                gpu_memory_value(
+                    &sections,
+                    "Instance Buffers",
+                    &format!("{path} capacity instances")
+                ),
+                capacity
+            );
+            assert_eq!(
+                gpu_memory_value(
+                    &sections,
+                    "Instance Buffers",
+                    &format!("{path} capacity bytes")
+                ),
+                capacity_bytes
+            );
+            assert_eq!(
+                gpu_memory_value(&sections, "Instance Buffers", &format!("{path} peak bytes")),
+                peak
+            );
+            assert_eq!(
+                gpu_memory_value(
+                    &sections,
+                    "Instance Buffers",
+                    &format!("{path} reallocations")
+                ),
+                reallocs
+            );
+            assert!(
+                gpu_memory_value(
+                    &sections,
+                    "Instance Buffers",
+                    &format!("{path} peak active instances")
+                )
+                .contains("n/a")
+            );
+        }
+        assert_ne!(
+            gpu_memory_value(&sections, "Instance Buffers", "Main active instances"),
+            gpu_memory_value(&sections, "Instance Buffers", "Main capacity instances")
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_none_snapshot_shows_na_without_zero_bytes() {
+        let sections = Editor::format_gpu_memory_summary(None);
+        assert!(gpu_memory_value(&sections, "GPU Resources (logical)", "Snapshot").contains("n/a"));
+        assert!(
+            gpu_memory_value(&sections, "GPU Resources (logical)", "Reason")
+                .contains("No renderer")
+        );
+        for section in &sections {
+            for row in &section.rows {
+                if section.title == "GPU Resources (logical)" && row.label == "Reason" {
+                    continue;
+                }
+                assert!(
+                    row.value.contains("n/a"),
+                    "None snapshot row {}/{} must be n/a, got {}",
+                    section.title,
+                    row.label,
+                    row.value
+                );
+                assert!(
+                    !row.value.contains("0.00 B"),
+                    "None snapshot must not show zero bytes: {}/{}",
+                    section.title,
+                    row.label
+                );
+            }
+        }
+        // All expected labels remain visible even without a snapshot.
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Ready Mesh count"),
+            "n/a"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Cumulative", "Total uploads"),
+            "n/a"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Instance Buffers", "Main active bytes"),
+            "n/a"
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_unknown_split_is_na_not_zero() {
+        let mut snapshot = gpu_memory_test_snapshot();
+        snapshot.registry.ready_mesh_vertex_bytes = None;
+        snapshot.registry.ready_mesh_index_bytes = Some(0);
+        snapshot.registry.stale_mesh_vertex_bytes = None;
+        snapshot.registry.stale_mesh_index_bytes = None;
+        let sections = Editor::format_gpu_memory_summary(Some(snapshot));
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Mesh vertex"),
+            "n/a"
+        );
+        // A measured zero split is distinct from an unknown (None) split.
+        assert_eq!(
+            gpu_memory_value(&sections, "Ready Resources", "Mesh index"),
+            "0.00 B"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Mesh vertex bytes"),
+            "n/a"
+        );
+        assert_eq!(
+            gpu_memory_value(&sections, "Stale Resident", "Stale Mesh index bytes"),
+            "n/a"
+        );
+    }
+
+    #[test]
+    fn gpu_memory_formatter_lists_not_counted_exclusions() {
+        let sections = Editor::format_gpu_memory_summary(Some(gpu_memory_test_snapshot()));
+        let not_counted = gpu_memory_section(&sections, "Not Counted");
+        let excluded = not_counted
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+            .to_ascii_lowercase();
+        for term in [
+            "bind groups",
+            "pipelines",
+            "shader modules",
+            "pipeline layouts",
+            "samplers",
+            "render targets",
+            "shadow maps",
+            "msaa/depth attachments",
+            "egui resources",
+            "staging buffers",
+            "swapchain",
+            "driver overhead",
+            "alignment/padding",
+            "physical vram usage",
+        ] {
+            assert!(excluded.contains(term), "missing exclusion term {term}");
+        }
+        assert!(
+            gpu_memory_value(&sections, "Not Counted", "Fallback textures")
+                .contains("Outside GpuResourceRegistry")
+        );
+        assert!(
+            not_counted
+                .caption
+                .unwrap_or_default()
+                .contains("Not included")
+        );
+    }
+
+    #[test]
+    fn format_bytes_preserves_existing_unit_boundaries() {
+        assert_eq!(Editor::format_bytes(0), "0.00 B");
+        assert_eq!(Editor::format_bytes(1023), "1023.00 B");
+        assert_eq!(Editor::format_bytes(1024), "1.00 KB");
+        assert_eq!(Editor::format_bytes(1024 * 1024), "1.00 MB");
+        assert_eq!(Editor::format_bytes(5 * 1024 * 1024), "5.00 MB");
+        assert_eq!(Editor::format_bytes(1024 * 1024 * 1024), "1.00 GB");
+        assert_eq!(
+            Editor::format_bytes(2 * 1024u64 * 1024 * 1024 * 1024),
+            "2.00 TB"
+        );
+        assert_eq!(
+            Editor::format_bytes(1024u64 * 1024 * 1024 * 1024 * 1024),
+            "1024.00 TB"
         );
     }
 }
