@@ -10161,6 +10161,96 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     #[test]
+    fn lifecycle_tombstone_allows_new_epoch_and_rejects_old_late_upload() {
+        let id = AssetId::from_u64(0x5740_0001);
+        let mut tombstones = UnloadedAssetTombstones::default();
+        tombstones.insert_lifecycle(id, 7);
+        let mut gpu_registry = crate::assets::GpuResourceRegistry::new();
+        let mut live_epochs = HashMap::new();
+
+        // The unloaded lifecycle and every older epoch are rejected even when
+        // the content revision is identical.
+        assert!(!upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            11,
+            7
+        ));
+        assert!(!upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            11,
+            6
+        ));
+        // A new lifecycle opens with a strictly larger epoch and is accepted.
+        assert!(upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            11,
+            8
+        ));
+        live_epochs.insert(id, 8);
+        gpu_registry.register_upload(id, 11, crate::assets::GpuResourceKind::Mesh, 1, 64);
+        // After the new lifecycle is live, the old late upload still fails.
+        assert!(!upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            11,
+            7
+        ));
+        assert!(upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            11,
+            8
+        ));
+        assert!(upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            11,
+            9
+        ));
+        // Existing stale-revision rejection is unchanged for a live epoch.
+        assert!(!upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            10,
+            8
+        ));
+        // Legacy tombstones keep their original all-revisions block.
+        let mut legacy = UnloadedAssetTombstones::default();
+        legacy.insert(id);
+        assert!(!upload_result_accepted_for_lifecycle(
+            &legacy,
+            &gpu_registry,
+            &live_epochs,
+            id,
+            11,
+            100
+        ));
+        assert!(!upload_result_accepted(
+            &legacy,
+            &crate::assets::GpuResourceRegistry::new(),
+            id,
+            11
+        ));
+    }
+
+    #[test]
     fn deleted_asset_ref_resolves_to_fallback_without_reupload_after_cache_invalidation() {
         let Phase3Fixture {
             mut registry,
@@ -16998,6 +17088,76 @@ pub struct InstanceBufferReport {
     pub bytes_written_last_frame: u64,
 }
 
+/// P5.7.4 Stage C diagnostic render paths. These labels are attached to
+/// observations made at the actual `draw_indexed` submission points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DrawDiagnosticPath {
+    Shadow,
+    MainSurface,
+    Viewport,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawDiagnosticKind {
+    Individual,
+    Instanced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawSkipReason {
+    MaterialPendingRebind,
+    MaterialMissing,
+    MeshMissing,
+    ModelGroupMissing,
+    BoundsRejected,
+    FrustumCulled,
+}
+
+/// One real GPU draw submission observed immediately after `draw_indexed`.
+/// The full asset ids come from the prepared instance handles (not just the
+/// lossy 64-bit `BatchKey`), and the lifecycle/revision fields identify the
+/// resident GPU resource selected for that draw. `material_texture_revision_0`
+/// is the revision encoded into the material bind group that was bound for
+/// this draw; zero means the production semantic fallback view is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DrawSubmissionDiagnostic {
+    pub path: DrawDiagnosticPath,
+    pub kind: DrawDiagnosticKind,
+    pub material_id: crate::asset_database::AssetId,
+    pub mesh_id: crate::asset_database::AssetId,
+    pub material_lifecycle: Option<u64>,
+    pub mesh_lifecycle: Option<u64>,
+    pub material_revision: Option<u64>,
+    pub mesh_revision: Option<u64>,
+    pub material_texture_revision_0: u64,
+    pub instances: u32,
+}
+
+/// A target renderable rejected before GPU submission, with the exact gate
+/// and path that rejected it. Recorded only while diagnostics are enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DrawSkipDiagnostic {
+    pub path: DrawDiagnosticPath,
+    pub material_id: crate::asset_database::AssetId,
+    pub mesh_id: crate::asset_database::AssetId,
+    pub material_lifecycle: Option<u64>,
+    pub mesh_lifecycle: Option<u64>,
+    pub reason: DrawSkipReason,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrawDiagnosticReport {
+    pub submissions: Vec<DrawSubmissionDiagnostic>,
+    pub skips: Vec<DrawSkipDiagnostic>,
+}
+
+struct DrawDiagnosticCollector {
+    targets: HashSet<crate::asset_database::AssetId>,
+    submissions: Vec<DrawSubmissionDiagnostic>,
+    skips: Vec<DrawSkipDiagnostic>,
+}
+
 #[derive(Resource)]
 pub struct Renderer {
     pub surface: wgpu::Surface<'static>,
@@ -17042,6 +17202,15 @@ pub struct Renderer {
     /// cannot recreate a removed resource (P5.7.1 contract section 3.8).
     /// The set is bounded to `MAX_UNLOADED_ASSET_TOMBSTONES` entries.
     unloaded_asset_ids: UnloadedAssetTombstones,
+    /// P5.7.4 runtime lifecycle epoch per id observed through the asset
+    /// registry or accepted by a lifecycle-aware upload. Kept out of the
+    /// serialized asset format; it lets a re-created deterministic sub-asset
+    /// open a new lifecycle while late uploads from older epochs stay rejected.
+    asset_lifecycles: HashMap<crate::asset_database::AssetId, u64>,
+    /// P5.7.4 Stage C frame-scoped draw-level diagnostics. `None` in normal
+    /// production runs; enabled only around validation render calls so the
+    /// hot paths pay one branch and no allocation.
+    draw_diagnostics: Option<DrawDiagnosticCollector>,
     pub cube_mesh: Handle<MeshAsset>,
     pub cube_material: Handle<MaterialAsset>,
     pub red_material: Handle<MaterialAsset>,
@@ -17403,17 +17572,27 @@ pub(crate) const MAX_UNLOADED_ASSET_TOMBSTONES: usize = 4096;
 /// is reached; a live upload for an evicted id would mean work older than
 /// `MAX_UNLOADED_ASSET_TOMBSTONES` further deletions, which no current
 /// pending queue can hold.
+///
+/// P5.7.4: each entry also records the lifecycle epoch it blocks. Legacy
+/// `insert` keeps the original "blocks every revision" contract; the
+/// lifecycle-aware `insert_lifecycle` blocks only uploads from that epoch
+/// or older, so a confirmed new lifecycle of a deterministic sub-asset id
+/// is not silently blocked forever while a late upload from the removed
+/// lifecycle still fails.
 #[derive(Default)]
 pub(crate) struct UnloadedAssetTombstones {
     order: std::collections::VecDeque<crate::asset_database::AssetId>,
-    ids: HashSet<crate::asset_database::AssetId>,
+    ids: HashMap<crate::asset_database::AssetId, u64>,
 }
 
 impl UnloadedAssetTombstones {
-    pub(crate) fn insert(&mut self, asset_id: crate::asset_database::AssetId) {
-        if self.ids.insert(asset_id) {
-            self.order.push_back(asset_id);
+    fn record_blocked_through(&mut self, asset_id: crate::asset_database::AssetId, epoch: u64) {
+        if let Some(existing) = self.ids.get_mut(&asset_id) {
+            *existing = (*existing).max(epoch);
+            return;
         }
+        self.ids.insert(asset_id, epoch);
+        self.order.push_back(asset_id);
         while self.order.len() > MAX_UNLOADED_ASSET_TOMBSTONES {
             if let Some(oldest) = self.order.pop_front() {
                 self.ids.remove(&oldest);
@@ -17421,8 +17600,33 @@ impl UnloadedAssetTombstones {
         }
     }
 
+    pub(crate) fn insert(&mut self, asset_id: crate::asset_database::AssetId) {
+        self.record_blocked_through(asset_id, u64::MAX);
+    }
+
+    pub(crate) fn insert_lifecycle(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        lifecycle_epoch: u64,
+    ) {
+        self.record_blocked_through(asset_id, lifecycle_epoch);
+    }
+
     pub(crate) fn contains(&self, asset_id: &crate::asset_database::AssetId) -> bool {
-        self.ids.contains(asset_id)
+        self.ids.contains_key(asset_id)
+    }
+
+    /// True when the tombstone rejects an upload from `lifecycle_epoch`.
+    /// Legacy tombstones (`u64::MAX`) reject every epoch; lifecycle tombstones
+    /// reject their own and older epochs only.
+    pub(crate) fn blocks_lifecycle(
+        &self,
+        asset_id: &crate::asset_database::AssetId,
+        lifecycle_epoch: u64,
+    ) -> bool {
+        self.ids
+            .get(asset_id)
+            .is_some_and(|blocked| *blocked == u64::MAX || lifecycle_epoch <= *blocked)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -17458,6 +17662,38 @@ pub(crate) fn unload_asset_state(
     model_transforms: &mut HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)>,
     pending_material_rebinds: &mut HashSet<Handle<MaterialAsset>>,
     unloaded_asset_ids: &mut UnloadedAssetTombstones,
+) -> UnloadAssetOutcome {
+    unload_asset_state_with_lifecycle(
+        asset_id,
+        mesh_assets,
+        material_assets,
+        texture_assets,
+        gpu_registry,
+        resolution_cache,
+        pending_model_uploads,
+        model_transforms,
+        pending_material_rebinds,
+        unloaded_asset_ids,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unload_asset_state_with_lifecycle(
+    asset_id: crate::asset_database::AssetId,
+    mesh_assets: &mut AssetManager<MeshAsset>,
+    material_assets: &mut AssetManager<MaterialAsset>,
+    texture_assets: &mut AssetManager<TextureAsset>,
+    gpu_registry: &mut crate::assets::GpuResourceRegistry,
+    resolution_cache: &mut RenderableResolutionCache,
+    pending_model_uploads: &mut HashMap<
+        (Handle<MeshAsset>, ModelKey),
+        (wgpu::Buffer, wgpu::BindGroup),
+    >,
+    model_transforms: &mut HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)>,
+    pending_material_rebinds: &mut HashSet<Handle<MaterialAsset>>,
+    unloaded_asset_ids: &mut UnloadedAssetTombstones,
+    lifecycle_epoch: Option<u64>,
 ) -> UnloadAssetOutcome {
     // Only a removed texture can leave dependent materials sampling a
     // stale view; skip the scan for mesh/material/model ids.
@@ -17501,7 +17737,13 @@ pub(crate) fn unload_asset_state(
     gpu_registry.remove(asset_id);
     // Only ids that actually owned GPU state need a late-upload tombstone.
     if removed_mesh || removed_material || removed_texture || had_registry_entry {
-        unloaded_asset_ids.insert(asset_id);
+        match lifecycle_epoch {
+            Some(epoch) => unloaded_asset_ids.insert_lifecycle(asset_id, epoch),
+            // A repeated unload without a live lifecycle entry must not
+            // escalate an existing lifecycle tombstone to "block all".
+            None if !unloaded_asset_ids.contains(&asset_id) => unloaded_asset_ids.insert(asset_id),
+            None => {}
+        }
     }
 
     let dependent_materials = dependent_materials
@@ -17543,6 +17785,25 @@ pub(crate) fn upload_result_accepted(
     revision: u64,
 ) -> bool {
     !unloaded_asset_ids.contains(&asset_id) && registry.accepts_upload_revision(asset_id, revision)
+}
+
+/// P5.7.4 lifecycle-aware acceptance check: rejects uploads from a closed
+/// tombstoned lifecycle and from any epoch older than the newest epoch already
+/// observed/accepted for the id, while allowing a strictly newer confirmed
+/// lifecycle (same deterministic AssetId, same content revision) through.
+pub(crate) fn upload_result_accepted_for_lifecycle(
+    unloaded_asset_ids: &UnloadedAssetTombstones,
+    registry: &crate::assets::GpuResourceRegistry,
+    asset_lifecycles: &HashMap<crate::asset_database::AssetId, u64>,
+    asset_id: crate::asset_database::AssetId,
+    revision: u64,
+    lifecycle_epoch: u64,
+) -> bool {
+    !unloaded_asset_ids.blocks_lifecycle(&asset_id, lifecycle_epoch)
+        && asset_lifecycles
+            .get(&asset_id)
+            .is_none_or(|current| lifecycle_epoch >= *current)
+        && registry.accepts_upload_revision(asset_id, revision)
 }
 
 /// Rebuild a material bind group from the current texture managers state,
@@ -17914,12 +18175,53 @@ pub(crate) trait RenderableUploader {
         revision: u64,
         data: &TextureData,
     ) -> Result<Handle<TextureAsset>, String>;
+    /// P5.7.4: record the current AssetRegistry lifecycle epoch for `id`.
+    /// Default no-op keeps test fakes and legacy callers unchanged.
+    fn observe_asset_lifecycle(&mut self, _id: crate::asset_database::AssetId, _epoch: u64) {}
+    /// Lifecycle-aware upload entry points. Defaults delegate to the legacy
+    /// methods, so only `Renderer` enforces epoch-aware tombstone semantics.
+    fn upload_mesh_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        _lifecycle_epoch: u64,
+        data: &MeshData,
+    ) -> Handle<MeshAsset> {
+        self.upload_mesh(id, revision, data)
+    }
+    fn upload_material_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        _lifecycle_epoch: u64,
+        data: &MaterialData,
+    ) -> Handle<MaterialAsset> {
+        self.upload_material(id, revision, data)
+    }
+    fn upload_texture_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        _lifecycle_epoch: u64,
+        data: &TextureData,
+    ) -> Result<Handle<TextureAsset>, String> {
+        self.upload_texture(id, revision, data)
+    }
     fn mark_texture_failed(
         &mut self,
         _id: crate::asset_database::AssetId,
         _revision: u64,
         _error: &str,
     ) {
+    }
+    fn mark_texture_failed_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        _lifecycle_epoch: u64,
+        error: &str,
+    ) {
+        self.mark_texture_failed(id, revision, error);
     }
     fn mesh_handle(&self, id: crate::asset_database::AssetId) -> Option<Handle<MeshAsset>>;
     fn material_handle(&self, id: crate::asset_database::AssetId) -> Option<Handle<MaterialAsset>>;
@@ -18185,11 +18487,15 @@ fn upload_material_textures_first<U: RenderableUploader>(
             continue;
         };
         let revision = registry.get(tex_id).map_or(0, |m| m.revision);
+        let lifecycle = registry.lifecycle_epoch(tex_id).unwrap_or(0);
+        uploader.observe_asset_lifecycle(tex_id, lifecycle);
         if uploader.is_settled(tex_id, revision) {
             continue;
         }
-        if let Err(error) = uploader.upload_texture(tex_id, revision, texture_data) {
-            uploader.mark_texture_failed(tex_id, revision, &error);
+        if let Err(error) =
+            uploader.upload_texture_in_lifecycle(tex_id, revision, lifecycle, texture_data)
+        {
+            uploader.mark_texture_failed_in_lifecycle(tex_id, revision, lifecycle, &error);
         }
     }
 }
@@ -18373,13 +18679,25 @@ pub(crate) fn sync_renderables_with_at<U: RenderableUploader>(
                 Some(mid) => match registry.get_data::<MaterialData>(mid) {
                     Some(material_data) => {
                         let mrev = registry.get(mid).map_or(0, |m| m.revision);
+                        let lifecycle = registry.lifecycle_epoch(mid).unwrap_or(0);
+                        uploader.observe_asset_lifecycle(mid, lifecycle);
                         upload_material_textures_first(registry, uploader, material_data);
                         let handle = if uploader.is_up_to_date(mid, mrev) {
                             uploader.material_handle(mid).unwrap_or_else(|| {
-                                uploader.upload_material(mid, mrev, material_data)
+                                uploader.upload_material_in_lifecycle(
+                                    mid,
+                                    mrev,
+                                    lifecycle,
+                                    material_data,
+                                )
                             })
                         } else {
-                            uploader.upload_material(mid, mrev, material_data)
+                            uploader.upload_material_in_lifecycle(
+                                mid,
+                                mrev,
+                                lifecycle,
+                                material_data,
+                            )
                         };
                         (
                             handle,
@@ -18419,13 +18737,25 @@ pub(crate) fn sync_renderables_with_at<U: RenderableUploader>(
                 RefResolution::Resolved { id, revision } => {
                     match registry.get_data::<MaterialData>(id) {
                         Some(material_data) => {
+                            let lifecycle = registry.lifecycle_epoch(id).unwrap_or(0);
+                            uploader.observe_asset_lifecycle(id, lifecycle);
                             upload_material_textures_first(registry, uploader, material_data);
                             let handle = if uploader.is_up_to_date(id, revision) {
                                 uploader.material_handle(id).unwrap_or_else(|| {
-                                    uploader.upload_material(id, revision, material_data)
+                                    uploader.upload_material_in_lifecycle(
+                                        id,
+                                        revision,
+                                        lifecycle,
+                                        material_data,
+                                    )
                                 })
                             } else {
-                                uploader.upload_material(id, revision, material_data)
+                                uploader.upload_material_in_lifecycle(
+                                    id,
+                                    revision,
+                                    lifecycle,
+                                    material_data,
+                                )
                             };
                             uploader.register_material_alias(&material_ref, handle);
                             (
@@ -18474,12 +18804,14 @@ pub(crate) fn sync_renderables_with_at<U: RenderableUploader>(
         // --- Deferred mesh upload (after textures + material) ----------
         if let Some((mid, mrev)) = deferred_mesh_upload {
             if let Some(mesh_data) = registry.get_data::<MeshData>(mid) {
+                let lifecycle = registry.lifecycle_epoch(mid).unwrap_or(0);
+                uploader.observe_asset_lifecycle(mid, lifecycle);
                 let handle = if uploader.is_up_to_date(mid, mrev) {
-                    uploader
-                        .mesh_handle(mid)
-                        .unwrap_or_else(|| uploader.upload_mesh(mid, mrev, mesh_data))
+                    uploader.mesh_handle(mid).unwrap_or_else(|| {
+                        uploader.upload_mesh_in_lifecycle(mid, mrev, lifecycle, mesh_data)
+                    })
                 } else {
-                    uploader.upload_mesh(mid, mrev, mesh_data)
+                    uploader.upload_mesh_in_lifecycle(mid, mrev, lifecycle, mesh_data)
                 };
                 uploader.register_mesh_alias(&mesh_ref, handle);
                 mesh_handle = handle;
@@ -18539,34 +18871,7 @@ impl RenderableUploader for Renderer {
         revision: u64,
         error: &str,
     ) {
-        // A rejected late upload for an unloaded/deleted texture must not
-        // leave a Failed registry entry behind (P5.7.1 section 3.8).
-        if self.unloaded_asset_ids.contains(&id) {
-            return;
-        }
-        let key = TextureFailureDiagnosticKey(format!("{id}:{revision}:{error}"));
-        if self.texture_failure_diagnostics.record(key) {
-            eprintln!("[texture] asset {id} revision {revision} upload failed: {error}");
-        }
-        self.gpu_registry
-            .mark_failed(id, revision, crate::assets::GpuResourceKind::Texture);
-        // A failed replacement must not leave the previous revision as the
-        // active binding. Remove the manager entry so dependent rebinds use
-        // semantic fallback views; the terminal registry state still allows
-        // a later revision to retry.
-        self.texture_assets.remove_by_asset_id(id);
-        let dependents: Vec<Handle<MaterialAsset>> = self
-            .material_assets
-            .iter()
-            .filter(|(_, material)| material.texture_asset_ids.contains(&Some(id)))
-            .map(|(handle, _)| *handle)
-            .collect();
-        for handle in dependents {
-            if !self.try_rebind_material(handle) {
-                self.pending_material_rebinds.insert(handle);
-            }
-        }
-        self.invalidate_shadow_map();
+        self.mark_texture_failed_with_lifecycle(id, revision, error, None);
     }
 
     fn upload_mesh(
@@ -18594,6 +18899,50 @@ impl RenderableUploader for Renderer {
         data: &TextureData,
     ) -> Result<Handle<TextureAsset>, String> {
         self.upload_texture(id, revision, data)
+    }
+
+    fn observe_asset_lifecycle(&mut self, id: crate::asset_database::AssetId, epoch: u64) {
+        self.observe_asset_lifecycle_epoch(id, epoch);
+    }
+
+    fn upload_mesh_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        lifecycle_epoch: u64,
+        data: &MeshData,
+    ) -> Handle<MeshAsset> {
+        self.upload_mesh_for_lifecycle(id, revision, lifecycle_epoch, data)
+    }
+
+    fn upload_material_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        lifecycle_epoch: u64,
+        data: &MaterialData,
+    ) -> Handle<MaterialAsset> {
+        self.upload_material_for_lifecycle(id, revision, lifecycle_epoch, data)
+    }
+
+    fn upload_texture_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        lifecycle_epoch: u64,
+        data: &TextureData,
+    ) -> Result<Handle<TextureAsset>, String> {
+        self.upload_texture_for_lifecycle(id, revision, lifecycle_epoch, data)
+    }
+
+    fn mark_texture_failed_in_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        lifecycle_epoch: u64,
+        error: &str,
+    ) {
+        self.mark_texture_failed_with_lifecycle(id, revision, error, Some(lifecycle_epoch));
     }
 
     fn mesh_handle(&self, id: crate::asset_database::AssetId) -> Option<Handle<MeshAsset>> {
@@ -19791,6 +20140,8 @@ impl Renderer {
             resolution_cache: RenderableResolutionCache::default(),
             active_gpu_keys: Vec::new(),
             unloaded_asset_ids: UnloadedAssetTombstones::default(),
+            asset_lifecycles: HashMap::new(),
+            draw_diagnostics: None,
         };
         // Register the Phase-3 builtins (sphere mesh, checker/flat
         // textures, nine `builtin/pbr_*` materials) through the
@@ -19858,6 +20209,31 @@ impl Renderer {
 
     pub(crate) fn diagnostic_unloaded_tombstone_count(&self) -> usize {
         self.unloaded_asset_ids.len()
+    }
+
+    pub(crate) fn diagnostic_asset_tombstoned(&self, id: crate::asset_database::AssetId) -> bool {
+        self.unloaded_asset_ids.contains(&id)
+    }
+
+    /// P5.7.4 validation diagnostics: live manager ownership for one asset id.
+    pub(crate) fn diagnostic_mesh_live(&self, id: crate::asset_database::AssetId) -> bool {
+        self.mesh_assets.get_by_asset_id(id).is_some()
+    }
+
+    pub(crate) fn diagnostic_material_live(&self, id: crate::asset_database::AssetId) -> bool {
+        self.material_assets.get_by_asset_id(id).is_some()
+    }
+
+    pub(crate) fn diagnostic_texture_live(&self, id: crate::asset_database::AssetId) -> bool {
+        self.texture_assets.get_by_asset_id(id).is_some()
+    }
+
+    pub(crate) fn diagnostic_pending_model_uploads_len(&self) -> usize {
+        self.pending_model_uploads.len()
+    }
+
+    pub(crate) fn diagnostic_pending_material_rebinds_len(&self) -> usize {
+        self.pending_material_rebinds.len()
     }
 
     pub(crate) fn diagnostic_model_transforms_len(&self) -> usize {
@@ -20677,18 +21053,118 @@ impl Renderer {
         revision: u64,
         mesh_data: &crate::gltf_importer::MeshData,
     ) -> Handle<MeshAsset> {
-        if !upload_result_accepted(
-            &self.unloaded_asset_ids,
-            &self.gpu_registry,
-            asset_id,
-            revision,
-        ) {
+        self.upload_mesh_with_lifecycle(asset_id, revision, mesh_data, None)
+    }
+
+    fn mark_texture_failed_with_lifecycle(
+        &mut self,
+        id: crate::asset_database::AssetId,
+        revision: u64,
+        error: &str,
+        lifecycle_epoch: Option<u64>,
+    ) {
+        // A rejected late upload for an unloaded/deleted texture must not
+        // leave a Failed registry entry behind (P5.7.1 section 3.8).
+        let rejected = match lifecycle_epoch {
+            Some(epoch) => !upload_result_accepted_for_lifecycle(
+                &self.unloaded_asset_ids,
+                &self.gpu_registry,
+                &self.asset_lifecycles,
+                id,
+                revision,
+                epoch,
+            ),
+            None => self.unloaded_asset_ids.contains(&id),
+        };
+        if rejected {
+            return;
+        }
+        let key = TextureFailureDiagnosticKey(format!("{id}:{revision}:{error}"));
+        if self.texture_failure_diagnostics.record(key) {
+            eprintln!("[texture] asset {id} revision {revision} upload failed: {error}");
+        }
+        self.gpu_registry
+            .mark_failed(id, revision, crate::assets::GpuResourceKind::Texture);
+        // A failed replacement must not leave the previous revision as the
+        // active binding. Remove the manager entry so dependent rebinds use
+        // semantic fallback views; the terminal registry state still allows
+        // a later revision to retry.
+        self.texture_assets.remove_by_asset_id(id);
+        let dependents: Vec<Handle<MaterialAsset>> = self
+            .material_assets
+            .iter()
+            .filter(|(_, material)| material.texture_asset_ids.contains(&Some(id)))
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in dependents {
+            if !self.try_rebind_material(handle) {
+                self.pending_material_rebinds.insert(handle);
+            }
+        }
+        self.invalidate_shadow_map();
+    }
+
+    /// Record that `asset_id` currently has `lifecycle_epoch` in the asset
+    /// registry. Older epochs become stale for uploads immediately.
+    pub(crate) fn observe_asset_lifecycle_epoch(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        lifecycle_epoch: u64,
+    ) {
+        if lifecycle_epoch == 0 {
+            return;
+        }
+        let current = self.asset_lifecycles.entry(asset_id).or_insert(0);
+        if lifecycle_epoch > *current {
+            *current = lifecycle_epoch;
+        }
+    }
+
+    /// P5.7.4 lifecycle-aware mesh upload used by the production resolver.
+    pub(crate) fn upload_mesh_for_lifecycle(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        revision: u64,
+        lifecycle_epoch: u64,
+        mesh_data: &crate::gltf_importer::MeshData,
+    ) -> Handle<MeshAsset> {
+        self.upload_mesh_with_lifecycle(asset_id, revision, mesh_data, Some(lifecycle_epoch))
+    }
+
+    fn upload_mesh_with_lifecycle(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        revision: u64,
+        mesh_data: &crate::gltf_importer::MeshData,
+        lifecycle_epoch: Option<u64>,
+    ) -> Handle<MeshAsset> {
+        let accepted = match lifecycle_epoch {
+            Some(epoch) => upload_result_accepted_for_lifecycle(
+                &self.unloaded_asset_ids,
+                &self.gpu_registry,
+                &self.asset_lifecycles,
+                asset_id,
+                revision,
+                epoch,
+            ),
+            None => upload_result_accepted(
+                &self.unloaded_asset_ids,
+                &self.gpu_registry,
+                asset_id,
+                revision,
+            ),
+        };
+        if !accepted {
             tracing::warn!(
                 asset_id = %asset_id,
                 revision,
+                lifecycle_epoch = ?lifecycle_epoch,
                 "rejected late or stale mesh upload"
             );
             return self.cube_mesh;
+        }
+        if let Some(epoch) = lifecycle_epoch {
+            self.asset_lifecycles.insert(asset_id, epoch);
         }
         if self.gpu_registry.is_up_to_date(asset_id, revision) {
             if let Some(handle) = self.mesh_assets.get_by_asset_id(asset_id) {
@@ -20744,18 +21220,59 @@ impl Renderer {
         revision: u64,
         material_data: &crate::gltf_importer::MaterialData,
     ) -> Handle<MaterialAsset> {
-        if !upload_result_accepted(
-            &self.unloaded_asset_ids,
-            &self.gpu_registry,
+        self.upload_material_with_lifecycle(asset_id, revision, material_data, None)
+    }
+
+    /// P5.7.4 lifecycle-aware material upload used by the production resolver.
+    pub(crate) fn upload_material_for_lifecycle(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        revision: u64,
+        lifecycle_epoch: u64,
+        material_data: &crate::gltf_importer::MaterialData,
+    ) -> Handle<MaterialAsset> {
+        self.upload_material_with_lifecycle(
             asset_id,
             revision,
-        ) {
+            material_data,
+            Some(lifecycle_epoch),
+        )
+    }
+
+    fn upload_material_with_lifecycle(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        revision: u64,
+        material_data: &crate::gltf_importer::MaterialData,
+        lifecycle_epoch: Option<u64>,
+    ) -> Handle<MaterialAsset> {
+        let accepted = match lifecycle_epoch {
+            Some(epoch) => upload_result_accepted_for_lifecycle(
+                &self.unloaded_asset_ids,
+                &self.gpu_registry,
+                &self.asset_lifecycles,
+                asset_id,
+                revision,
+                epoch,
+            ),
+            None => upload_result_accepted(
+                &self.unloaded_asset_ids,
+                &self.gpu_registry,
+                asset_id,
+                revision,
+            ),
+        };
+        if !accepted {
             tracing::warn!(
                 asset_id = %asset_id,
                 revision,
+                lifecycle_epoch = ?lifecycle_epoch,
                 "rejected late or stale material upload"
             );
             return self.cube_material;
+        }
+        if let Some(epoch) = lifecycle_epoch {
+            self.asset_lifecycles.insert(asset_id, epoch);
         }
         if self.gpu_registry.is_up_to_date(asset_id, revision) {
             if let Some(handle) = self.material_assets.get_by_asset_id(asset_id) {
@@ -20817,20 +21334,56 @@ impl Renderer {
         revision: u64,
         texture_data: &crate::gltf_importer::TextureData,
     ) -> Result<Handle<TextureAsset>, String> {
-        if !upload_result_accepted(
-            &self.unloaded_asset_ids,
-            &self.gpu_registry,
-            asset_id,
-            revision,
-        ) {
+        self.upload_texture_with_lifecycle(asset_id, revision, texture_data, None)
+    }
+
+    /// P5.7.4 lifecycle-aware texture upload used by the production resolver.
+    pub(crate) fn upload_texture_for_lifecycle(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        revision: u64,
+        lifecycle_epoch: u64,
+        texture_data: &crate::gltf_importer::TextureData,
+    ) -> Result<Handle<TextureAsset>, String> {
+        self.upload_texture_with_lifecycle(asset_id, revision, texture_data, Some(lifecycle_epoch))
+    }
+
+    fn upload_texture_with_lifecycle(
+        &mut self,
+        asset_id: crate::asset_database::AssetId,
+        revision: u64,
+        texture_data: &crate::gltf_importer::TextureData,
+        lifecycle_epoch: Option<u64>,
+    ) -> Result<Handle<TextureAsset>, String> {
+        let accepted = match lifecycle_epoch {
+            Some(epoch) => upload_result_accepted_for_lifecycle(
+                &self.unloaded_asset_ids,
+                &self.gpu_registry,
+                &self.asset_lifecycles,
+                asset_id,
+                revision,
+                epoch,
+            ),
+            None => upload_result_accepted(
+                &self.unloaded_asset_ids,
+                &self.gpu_registry,
+                asset_id,
+                revision,
+            ),
+        };
+        if !accepted {
             tracing::warn!(
                 asset_id = %asset_id,
                 revision,
+                lifecycle_epoch = ?lifecycle_epoch,
                 "rejected late or stale texture upload"
             );
             return Err(format!(
                 "asset {asset_id} was unloaded or the revision {revision} is stale"
             ));
+        }
+        if let Some(epoch) = lifecycle_epoch {
+            self.asset_lifecycles.insert(asset_id, epoch);
         }
         if self.gpu_registry.is_up_to_date(asset_id, revision) {
             if let Some(handle) = self.texture_assets.get_by_asset_id(asset_id) {
@@ -20938,7 +21491,8 @@ impl Renderer {
     /// Completely unload a confirmed deleted asset from GPU buffers, texture
     /// views, asset managers, pending work, resolution cache and registry.
     pub fn unload_asset(&mut self, asset_id: crate::asset_database::AssetId) {
-        let outcome = unload_asset_state(
+        let lifecycle_epoch = self.asset_lifecycles.remove(&asset_id);
+        let outcome = unload_asset_state_with_lifecycle(
             asset_id,
             &mut self.mesh_assets,
             &mut self.material_assets,
@@ -20949,6 +21503,7 @@ impl Renderer {
             &mut self.model_transforms,
             &mut self.pending_material_rebinds,
             &mut self.unloaded_asset_ids,
+            lifecycle_epoch,
         );
         if outcome.removed_model_buffers > 0 {
             // P5.7.2: the removed mesh took its live model buffers along.
@@ -21139,11 +21694,19 @@ impl Renderer {
             });
 
             let key = (mesh_handle.id(), 0u64);
-            if material_drawable(
+            if !material_drawable(
                 &self.material_assets,
                 &self.pending_material_rebinds,
                 material_handle,
-            ) && let (Some(mesh), Some(material)) = (
+            ) {
+                let reason = self.material_unavailable_reason(material_handle);
+                self.record_draw_skip(
+                    DrawDiagnosticPath::Preview,
+                    mesh_handle,
+                    material_handle,
+                    reason,
+                );
+            } else if let (Some(mesh), Some(material)) = (
                 self.mesh_assets.get(mesh_handle),
                 self.material_assets.get(material_handle),
             ) {
@@ -21162,7 +21725,29 @@ impl Renderer {
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                     pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    self.record_draw_submission(
+                        DrawDiagnosticPath::Preview,
+                        DrawDiagnosticKind::Individual,
+                        mesh_handle,
+                        material_handle,
+                        1,
+                        material.texture_revisions[0],
+                    );
+                } else {
+                    self.record_draw_skip(
+                        DrawDiagnosticPath::Preview,
+                        mesh_handle,
+                        material_handle,
+                        DrawSkipReason::ModelGroupMissing,
+                    );
                 }
+            } else {
+                self.record_draw_skip(
+                    DrawDiagnosticPath::Preview,
+                    mesh_handle,
+                    material_handle,
+                    DrawSkipReason::MeshMissing,
+                );
             }
         }
         self.queue.submit([encoder.finish()]);
@@ -21443,14 +22028,115 @@ impl Renderer {
         self.viewport_instance_active_instances = 0;
     }
 
+    /// P5.7.4 Stage C: arm a frame-local collector for the listed target
+    /// material asset ids. Calling this replaces any previous collector; the
+    /// validation runner takes the report immediately after one real render
+    /// call so Main Surface and Viewport results stay separate.
+    pub(crate) fn begin_draw_diagnostics(&mut self, targets: &[crate::asset_database::AssetId]) {
+        self.draw_diagnostics = Some(DrawDiagnosticCollector {
+            targets: targets.iter().copied().collect(),
+            submissions: Vec::new(),
+            skips: Vec::new(),
+        });
+    }
+
+    pub(crate) fn take_draw_diagnostics(&mut self) -> Option<DrawDiagnosticReport> {
+        self.draw_diagnostics
+            .take()
+            .map(|collector| DrawDiagnosticReport {
+                submissions: collector.submissions,
+                skips: collector.skips,
+            })
+    }
+
+    #[inline]
+    fn record_draw_submission(
+        &mut self,
+        path: DrawDiagnosticPath,
+        kind: DrawDiagnosticKind,
+        mesh: Handle<MeshAsset>,
+        material: Handle<MaterialAsset>,
+        instances: u32,
+        material_texture_revision_0: u64,
+    ) {
+        let Some(collector) = self.draw_diagnostics.as_ref() else {
+            return;
+        };
+        let material_id = material.asset_id();
+        if !collector.targets.contains(&material_id) {
+            return;
+        }
+        let mesh_id = mesh.asset_id();
+        let material_lifecycle = self.asset_lifecycles.get(&material_id).copied();
+        let mesh_lifecycle = self.asset_lifecycles.get(&mesh_id).copied();
+        let material_revision = self
+            .gpu_registry
+            .get(material_id)
+            .map(|entry| entry.revision);
+        let mesh_revision = self.gpu_registry.get(mesh_id).map(|entry| entry.revision);
+        if let Some(collector) = self.draw_diagnostics.as_mut() {
+            collector.submissions.push(DrawSubmissionDiagnostic {
+                path,
+                kind,
+                material_id,
+                mesh_id,
+                material_lifecycle,
+                mesh_lifecycle,
+                material_revision,
+                mesh_revision,
+                material_texture_revision_0,
+                instances,
+            });
+        }
+    }
+
+    #[inline]
+    fn record_draw_skip(
+        &mut self,
+        path: DrawDiagnosticPath,
+        mesh: Handle<MeshAsset>,
+        material: Handle<MaterialAsset>,
+        reason: DrawSkipReason,
+    ) {
+        let Some(collector) = self.draw_diagnostics.as_ref() else {
+            return;
+        };
+        let material_id = material.asset_id();
+        if !collector.targets.contains(&material_id) {
+            return;
+        }
+        let mesh_id = mesh.asset_id();
+        let material_lifecycle = self.asset_lifecycles.get(&material_id).copied();
+        let mesh_lifecycle = self.asset_lifecycles.get(&mesh_id).copied();
+        if let Some(collector) = self.draw_diagnostics.as_mut() {
+            collector.skips.push(DrawSkipDiagnostic {
+                path,
+                material_id,
+                mesh_id,
+                material_lifecycle,
+                mesh_lifecycle,
+                reason,
+            });
+        }
+    }
+
+    fn material_unavailable_reason(&self, handle: Handle<MaterialAsset>) -> DrawSkipReason {
+        if self.material_assets.get_ref(handle).is_none() {
+            DrawSkipReason::MaterialMissing
+        } else {
+            DrawSkipReason::MaterialPendingRebind
+        }
+    }
+
     /// P5.5.2: draw one instance through the existing individual path.
     /// Returns `(index_count, vertex_count)` on success so callers keep
     /// their per-path triangle/vertex accounting identical.
     fn draw_one_individual(
-        &self,
+        &mut self,
         pass: &mut wgpu::RenderPass<'_>,
         instance: &RenderableInstance,
         msaa4: bool,
+        path: DrawDiagnosticPath,
     ) -> Option<(u32, u32)> {
         let renderable = instance.renderable;
         if !material_drawable(
@@ -21458,6 +22144,8 @@ impl Renderer {
             &self.pending_material_rebinds,
             renderable.material,
         ) {
+            let reason = self.material_unavailable_reason(renderable.material);
+            self.record_draw_skip(path, renderable.mesh, renderable.material, reason);
             return None;
         }
         let (Some(mesh), Some(material)) = (
@@ -21485,6 +22173,14 @@ impl Renderer {
         pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        self.record_draw_submission(
+            path,
+            DrawDiagnosticKind::Individual,
+            renderable.mesh,
+            renderable.material,
+            1,
+            material.texture_revisions[0],
+        );
         Some((mesh.index_count, mesh.vertex_count))
     }
 
@@ -21493,7 +22189,7 @@ impl Renderer {
     /// `encode_shadow_pass` loop exactly; bounds were already checked by
     /// the caller. Returns true iff a draw was submitted.
     fn draw_one_shadow_caster(
-        &self,
+        &mut self,
         pass: &mut wgpu::RenderPass<'_>,
         instance: &RenderableInstance,
     ) -> bool {
@@ -21503,6 +22199,13 @@ impl Renderer {
             &self.pending_material_rebinds,
             renderable.material,
         ) {
+            let reason = self.material_unavailable_reason(renderable.material);
+            self.record_draw_skip(
+                DrawDiagnosticPath::Shadow,
+                renderable.mesh,
+                renderable.material,
+                reason,
+            );
             return false;
         }
         let (Some(mesh), Some(material)) = (
@@ -21529,6 +22232,14 @@ impl Renderer {
         pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        self.record_draw_submission(
+            DrawDiagnosticPath::Shadow,
+            DrawDiagnosticKind::Individual,
+            renderable.mesh,
+            renderable.material,
+            1,
+            material.texture_revisions[0],
+        );
         true
     }
 
@@ -21865,6 +22576,13 @@ impl Renderer {
                     ),
                 };
                 if !material_exists {
+                    let reason = self.material_unavailable_reason(renderable.material);
+                    self.record_draw_skip(
+                        DrawDiagnosticPath::Viewport,
+                        renderable.mesh,
+                        renderable.material,
+                        reason,
+                    );
                     continue;
                 }
                 let mesh = match mesh_cache
@@ -21874,6 +22592,12 @@ impl Renderer {
                     Some((_, mesh)) => mesh.clone(),
                     None if mesh_cache.len() < 16 => {
                         let Some(mesh) = self.mesh_assets.get(renderable.mesh) else {
+                            self.record_draw_skip(
+                                DrawDiagnosticPath::Viewport,
+                                renderable.mesh,
+                                renderable.material,
+                                DrawSkipReason::MeshMissing,
+                            );
                             continue;
                         };
                         mesh_cache.push((renderable.mesh, mesh.clone()));
@@ -21881,20 +22605,46 @@ impl Renderer {
                     }
                     None => match self.mesh_assets.get(renderable.mesh) {
                         Some(mesh) => mesh,
-                        None => continue,
+                        None => {
+                            self.record_draw_skip(
+                                DrawDiagnosticPath::Viewport,
+                                renderable.mesh,
+                                renderable.material,
+                                DrawSkipReason::MeshMissing,
+                            );
+                            continue;
+                        }
                     },
                 };
                 let key = (renderable.mesh.id(), instance.entity.to_bits());
                 if mesh.model_bind_groups.get(&key).is_none() {
+                    self.record_draw_skip(
+                        DrawDiagnosticPath::Viewport,
+                        renderable.mesh,
+                        renderable.material,
+                        DrawSkipReason::ModelGroupMissing,
+                    );
                     continue;
                 }
                 if !Self::bounds_allow_draw(&mesh.bounds) {
+                    self.record_draw_skip(
+                        DrawDiagnosticPath::Viewport,
+                        renderable.mesh,
+                        renderable.material,
+                        DrawSkipReason::BoundsRejected,
+                    );
                     continue;
                 }
                 let (sphere_center, sphere_radius) =
                     Self::world_space_sphere(&mesh.bounds, instance.global_transform);
                 if !frustum.intersects_sphere(sphere_center, sphere_radius) {
                     viewport_culled = viewport_culled.saturating_add(1);
+                    self.record_draw_skip(
+                        DrawDiagnosticPath::Viewport,
+                        renderable.mesh,
+                        renderable.material,
+                        DrawSkipReason::FrustumCulled,
+                    );
                     continue;
                 }
                 visible.push(*instance);
@@ -22072,6 +22822,31 @@ impl Renderer {
                             let (range_start, range_end) =
                                 slice_relative_draw_range(*start, *count);
                             pass.draw_indexed(0..mesh.index_count, 0, range_start..range_end);
+                            if self.draw_diagnostics.is_some() {
+                                let (diag_mesh, diag_material) = batch
+                                    .entities
+                                    .first()
+                                    .and_then(|entity| {
+                                        candidates
+                                            .iter()
+                                            .find(|candidate| candidate.instance.entity == *entity)
+                                    })
+                                    .map(|candidate| {
+                                        (
+                                            candidate.instance.renderable.mesh,
+                                            candidate.instance.renderable.material,
+                                        )
+                                    })
+                                    .unwrap_or((mesh_handle, material_handle));
+                                self.record_draw_submission(
+                                    DrawDiagnosticPath::Viewport,
+                                    DrawDiagnosticKind::Instanced,
+                                    diag_mesh,
+                                    diag_material,
+                                    *count,
+                                    material.texture_revisions[0],
+                                );
+                            }
                             viewport_draw_calls = viewport_draw_calls.saturating_add(1);
                             instanced_draw_calls = instanced_draw_calls.saturating_add(1);
                             instanced_chunks = instanced_chunks.saturating_add(1);
@@ -22090,9 +22865,12 @@ impl Renderer {
                         .find(|c| c.instance.entity == entity)
                         .map(|c| c.instance)
                     {
-                        if let Some((index_count, _vertex_count)) =
-                            self.draw_one_individual(&mut pass, &instance, msaa4)
-                        {
+                        if let Some((index_count, _vertex_count)) = self.draw_one_individual(
+                            &mut pass,
+                            &instance,
+                            msaa4,
+                            DrawDiagnosticPath::Viewport,
+                        ) {
                             viewport_draw_calls = viewport_draw_calls.saturating_add(1);
                             viewport_triangles =
                                 viewport_triangles.saturating_add(u64::from(index_count) / 3);
@@ -22108,9 +22886,12 @@ impl Renderer {
             }
 
             for instance in &individuals {
-                if let Some((index_count, _vertex_count)) =
-                    self.draw_one_individual(&mut pass, instance, msaa4)
-                {
+                if let Some((index_count, _vertex_count)) = self.draw_one_individual(
+                    &mut pass,
+                    instance,
+                    msaa4,
+                    DrawDiagnosticPath::Viewport,
+                ) {
                     viewport_draw_calls = viewport_draw_calls.saturating_add(1);
                     viewport_triangles =
                         viewport_triangles.saturating_add(u64::from(index_count) / 3);
@@ -22121,9 +22902,12 @@ impl Renderer {
             let transparent_sort_items = blend_items.len().min(u32::MAX as usize) as u32;
             let mut transparent_draw_calls = 0u32;
             for item in &blend_items {
-                if let Some((index_count, _vertex_count)) =
-                    self.draw_one_individual(&mut pass, &item.instance, msaa4)
-                {
+                if let Some((index_count, _vertex_count)) = self.draw_one_individual(
+                    &mut pass,
+                    &item.instance,
+                    msaa4,
+                    DrawDiagnosticPath::Viewport,
+                ) {
                     viewport_draw_calls = viewport_draw_calls.saturating_add(1);
                     viewport_triangles =
                         viewport_triangles.saturating_add(u64::from(index_count) / 3);
@@ -22392,6 +23176,12 @@ impl Renderer {
             // A material waiting for a fallback rebind must not be drawn
             // with its old bind group in the shadow pass either.
             if self.pending_material_rebinds.contains(&renderable.material) {
+                self.record_draw_skip(
+                    DrawDiagnosticPath::Shadow,
+                    renderable.mesh,
+                    renderable.material,
+                    DrawSkipReason::MaterialPendingRebind,
+                );
                 continue;
             }
             let kind = match shadow_material_cache
@@ -22401,6 +23191,12 @@ impl Renderer {
                 Some((_, kind)) => *kind,
                 None => {
                     let Some(material) = self.material_assets.get(renderable.material) else {
+                        self.record_draw_skip(
+                            DrawDiagnosticPath::Shadow,
+                            renderable.mesh,
+                            renderable.material,
+                            DrawSkipReason::MaterialMissing,
+                        );
                         continue;
                     };
                     let kind = select_shadow_pipe(material.alpha_mode, material.double_sided);
@@ -22417,6 +23213,12 @@ impl Renderer {
                 Some((_, mesh)) => mesh.clone(),
                 None if shadow_mesh_cache.len() < 16 => {
                     let Some(mesh) = self.mesh_assets.get(renderable.mesh) else {
+                        self.record_draw_skip(
+                            DrawDiagnosticPath::Shadow,
+                            renderable.mesh,
+                            renderable.material,
+                            DrawSkipReason::MeshMissing,
+                        );
                         continue;
                     };
                     shadow_mesh_cache.push((renderable.mesh, mesh.clone()));
@@ -22424,10 +23226,24 @@ impl Renderer {
                 }
                 None => match self.mesh_assets.get(renderable.mesh) {
                     Some(mesh) => mesh,
-                    None => continue,
+                    None => {
+                        self.record_draw_skip(
+                            DrawDiagnosticPath::Shadow,
+                            renderable.mesh,
+                            renderable.material,
+                            DrawSkipReason::MeshMissing,
+                        );
+                        continue;
+                    }
                 },
             };
             if !Self::bounds_allow_draw(&mesh.bounds) {
+                self.record_draw_skip(
+                    DrawDiagnosticPath::Shadow,
+                    renderable.mesh,
+                    renderable.material,
+                    DrawSkipReason::BoundsRejected,
+                );
                 continue;
             }
             collected_all.push(*inst);
@@ -22626,6 +23442,29 @@ impl Renderer {
                         let (range_start, range_end) =
                             slice_relative_draw_range(*start, *chunk_count);
                         pass.draw_indexed(0..mesh.index_count, 0, range_start..range_end);
+                        if self.draw_diagnostics.is_some() {
+                            let (diag_mesh, diag_material) = batch
+                                .entities
+                                .first()
+                                .and_then(|entity| {
+                                    collected_all
+                                        .iter()
+                                        .find(|candidate| candidate.entity == *entity)
+                                        .copied()
+                                })
+                                .map(|candidate| {
+                                    (candidate.renderable.mesh, candidate.renderable.material)
+                                })
+                                .unwrap_or((mesh_handle, material_handle));
+                            self.record_draw_submission(
+                                DrawDiagnosticPath::Shadow,
+                                DrawDiagnosticKind::Instanced,
+                                diag_mesh,
+                                diag_material,
+                                *chunk_count,
+                                material.texture_revisions[0],
+                            );
+                        }
                         draw_calls = draw_calls.saturating_add(1);
                         instanced_draw_calls = instanced_draw_calls.saturating_add(1);
                     }
@@ -22802,6 +23641,13 @@ impl Renderer {
                 ),
             };
             if !material_exists {
+                let reason = self.material_unavailable_reason(renderable.material);
+                self.record_draw_skip(
+                    DrawDiagnosticPath::MainSurface,
+                    renderable.mesh,
+                    renderable.material,
+                    reason,
+                );
                 continue;
             }
             let mesh = match mesh_cache
@@ -22811,6 +23657,12 @@ impl Renderer {
                 Some((_, mesh)) => mesh.clone(),
                 None if mesh_cache.len() < 16 => {
                     let Some(mesh) = self.mesh_assets.get(renderable.mesh) else {
+                        self.record_draw_skip(
+                            DrawDiagnosticPath::MainSurface,
+                            renderable.mesh,
+                            renderable.material,
+                            DrawSkipReason::MeshMissing,
+                        );
                         continue;
                     };
                     mesh_cache.push((renderable.mesh, mesh.clone()));
@@ -22818,14 +23670,34 @@ impl Renderer {
                 }
                 None => match self.mesh_assets.get(renderable.mesh) {
                     Some(mesh) => mesh,
-                    None => continue,
+                    None => {
+                        self.record_draw_skip(
+                            DrawDiagnosticPath::MainSurface,
+                            renderable.mesh,
+                            renderable.material,
+                            DrawSkipReason::MeshMissing,
+                        );
+                        continue;
+                    }
                 },
             };
             let key = (renderable.mesh.id(), entity.to_bits());
             if mesh.model_bind_groups.get(&key).is_none() {
+                self.record_draw_skip(
+                    DrawDiagnosticPath::MainSurface,
+                    renderable.mesh,
+                    renderable.material,
+                    DrawSkipReason::ModelGroupMissing,
+                );
                 continue;
             }
             if !Self::bounds_allow_draw(&mesh.bounds) {
+                self.record_draw_skip(
+                    DrawDiagnosticPath::MainSurface,
+                    renderable.mesh,
+                    renderable.material,
+                    DrawSkipReason::BoundsRejected,
+                );
                 continue;
             }
             frame_candidates = frame_candidates.saturating_add(1);
@@ -22833,6 +23705,12 @@ impl Renderer {
                 Self::world_space_sphere(&mesh.bounds, instance.global_transform);
             if !self.frustum.intersects_sphere(sphere_center, sphere_radius) {
                 frame_culled = frame_culled.saturating_add(1);
+                self.record_draw_skip(
+                    DrawDiagnosticPath::MainSurface,
+                    renderable.mesh,
+                    renderable.material,
+                    DrawSkipReason::FrustumCulled,
+                );
                 continue;
             }
             frame_visible = frame_visible.saturating_add(1);
@@ -23003,6 +23881,31 @@ impl Renderer {
                         // slice-relative to avoid double-offsetting batches.
                         let (range_start, range_end) = slice_relative_draw_range(*start, *count);
                         pass.draw_indexed(0..mesh.index_count, 0, range_start..range_end);
+                        if self.draw_diagnostics.is_some() {
+                            let (diag_mesh, diag_material) = batch
+                                .entities
+                                .first()
+                                .and_then(|entity| {
+                                    candidates
+                                        .iter()
+                                        .find(|candidate| candidate.instance.entity == *entity)
+                                })
+                                .map(|candidate| {
+                                    (
+                                        candidate.instance.renderable.mesh,
+                                        candidate.instance.renderable.material,
+                                    )
+                                })
+                                .unwrap_or((mesh_handle, material_handle));
+                            self.record_draw_submission(
+                                DrawDiagnosticPath::MainSurface,
+                                DrawDiagnosticKind::Instanced,
+                                diag_mesh,
+                                diag_material,
+                                *count,
+                                material.texture_revisions[0],
+                            );
+                        }
                         draw_calls = draw_calls.saturating_add(1);
                         instanced_draw_calls = instanced_draw_calls.saturating_add(1);
                         instanced_chunks = instanced_chunks.saturating_add(1);
@@ -23025,9 +23928,12 @@ impl Renderer {
                     .find(|c| c.instance.entity == entity)
                     .map(|c| c.instance)
                 {
-                    if let Some((index_count, vertex_count)) =
-                        self.draw_one_individual(&mut pass, &instance, msaa4)
-                    {
+                    if let Some((index_count, vertex_count)) = self.draw_one_individual(
+                        &mut pass,
+                        &instance,
+                        msaa4,
+                        DrawDiagnosticPath::MainSurface,
+                    ) {
                         draw_calls = draw_calls.saturating_add(1);
                         triangles = triangles.saturating_add((index_count / 3) as u32 as u64);
                         vertices = vertices.saturating_add(vertex_count as u64);
@@ -23042,9 +23948,12 @@ impl Renderer {
         }
 
         for instance in &individuals {
-            if let Some((index_count, vertex_count)) =
-                self.draw_one_individual(&mut pass, instance, msaa4)
-            {
+            if let Some((index_count, vertex_count)) = self.draw_one_individual(
+                &mut pass,
+                instance,
+                msaa4,
+                DrawDiagnosticPath::MainSurface,
+            ) {
                 draw_calls = draw_calls.saturating_add(1);
                 triangles = triangles.saturating_add((index_count / 3) as u32 as u64);
                 vertices = vertices.saturating_add(vertex_count as u64);
@@ -23054,9 +23963,12 @@ impl Renderer {
         let transparent_sort_items = blend_items.len().min(u32::MAX as usize) as u32;
         let mut transparent_draw_calls = 0u32;
         for item in &blend_items {
-            if let Some((index_count, vertex_count)) =
-                self.draw_one_individual(&mut pass, &item.instance, msaa4)
-            {
+            if let Some((index_count, vertex_count)) = self.draw_one_individual(
+                &mut pass,
+                &item.instance,
+                msaa4,
+                DrawDiagnosticPath::MainSurface,
+            ) {
                 draw_calls = draw_calls.saturating_add(1);
                 triangles = triangles.saturating_add((index_count / 3) as u32 as u64);
                 vertices = vertices.saturating_add(vertex_count as u64);

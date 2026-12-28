@@ -785,7 +785,7 @@ pub(crate) fn import_model_file(
 /// Production import/reimport anchored at the selected project root:
 /// the source is absolutized against `project_root` for parsing and
 /// the pipeline's root-aware matcher never falls back to process CWD.
-fn import_model_file_at(
+pub(crate) fn import_model_file_at(
     registry: &mut crate::asset_database::AssetRegistry,
     storage: crate::asset_storage::AssetStorage,
     source: &Path,
@@ -1501,12 +1501,32 @@ impl PendingGpuUnloadQueue {
         std::mem::take(&mut self.ids)
     }
 
+    pub(crate) fn contains(&self, id: crate::asset_database::AssetId) -> bool {
+        self.queued.contains(&id)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.ids.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.ids.is_empty()
+    }
+}
+
+/// P5.7.4: publish the current AssetRegistry lifecycle epoch for the root and
+/// all dependency sub-assets after a successful import/reimport, so the
+/// renderer immediately rejects uploads from the previous lifecycle while
+/// accepting the replacement uploads.
+pub(crate) fn observe_imported_lifecycle_epochs(
+    renderer: &mut crate::renderer::Renderer,
+    registry: &crate::asset_database::AssetRegistry,
+    result: &crate::asset_importer::ImportResult,
+) {
+    for id in std::iter::once(result.asset_id).chain(result.dependencies.iter().copied()) {
+        if let Some(epoch) = registry.lifecycle_epoch(id) {
+            renderer.observe_asset_lifecycle_epoch(id, epoch);
+        }
     }
 }
 
@@ -3138,7 +3158,7 @@ impl Editor {
     /// the import succeeded but the gated database save did not run,
     /// this returns `Err` instead (the in-memory registry still holds
     /// the imported assets; only persistence failed).
-    fn reimport_asset_path(
+    pub(crate) fn reimport_asset_path(
         &mut self,
         path: &std::path::Path,
         renderer: &mut crate::renderer::Renderer,
@@ -3164,6 +3184,7 @@ impl Editor {
             self.queue_gpu_unloads(dropped);
         }
 
+        observe_imported_lifecycle_epochs(renderer, &asset_database.registry, &result);
         renderer.invalidate_asset(result.asset_id);
         for dependency in &result.dependencies {
             renderer.invalidate_asset(*dependency);
@@ -3549,6 +3570,11 @@ impl Editor {
                                                 format!("Import warning: {warning}"),
                                             ));
                                         }
+                                        observe_imported_lifecycle_epochs(
+                                            renderer,
+                                            &asset_database.registry,
+                                            result,
+                                        );
                                         renderer.invalidate_asset(result.asset_id);
                                         for dependency in &result.dependencies {
                                             renderer.invalidate_asset(*dependency);
@@ -13877,6 +13903,162 @@ mod tests {
             assert!(!registry.contains(*id));
         }
         assert_eq!(queue.drain(), dropped);
+    }
+
+    #[test]
+    fn shrink_then_expand_recreated_subassets_get_new_lifecycle_epoch() {
+        use crate::asset_database::derive_sub_asset_id;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::test_support::write_two_mesh_gltf(temp.path());
+        let mut registry = AssetRegistry::new();
+        let original = import_model_file_at(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            temp.path(),
+        )
+        .expect("initial import");
+        let root = original.asset_id;
+        let dropped_mesh = derive_sub_asset_id(root, "mesh", 1, Some(0));
+        let dropped_mat = derive_sub_asset_id(root, "material", 1, None);
+        let old_mesh_epoch = registry.lifecycle_epoch(dropped_mesh).unwrap();
+        let old_mat_epoch = registry.lifecycle_epoch(dropped_mat).unwrap();
+        let old_mesh_revision = registry.get(dropped_mesh).unwrap().revision;
+        let old_mat_revision = registry.get(dropped_mat).unwrap().revision;
+
+        // Shrink the source to one mesh: MeshB and MatB drop from the registry.
+        let reduced = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "NodeA", "mesh": 0}],
+            "meshes": [{"name": "MeshA", "primitives": [
+                {"attributes": {"POSITION": 0}, "material": 0}
+            ]}],
+            "materials": [{
+                "name": "MatA",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1, 1, 1, 1],
+                    "baseColorTexture": {"index": 0}
+                }
+            }],
+            "textures": [{"source": 0}],
+            "images": [{"uri": "tex.png"}],
+            "buffers": [{"uri": "data.bin", "byteLength": 36}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962}],
+            "accessors": [{
+                "bufferView": 0, "byteOffset": 0, "componentType": 5126, "count": 3,
+                "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]
+            }]
+        });
+        std::fs::write(&path, reduced.to_string()).expect("reduced fixture must write");
+        let shrunk = import_model_file_at(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            temp.path(),
+        )
+        .expect("shrink reimport");
+        assert_eq!(shrunk.asset_id, root);
+        assert!(!registry.contains(dropped_mesh));
+        assert!(!registry.contains(dropped_mat));
+
+        // Confirmed unload records lifecycle-scoped tombstones.
+        let mut tombstones = crate::renderer::UnloadedAssetTombstones::default();
+        tombstones.insert_lifecycle(dropped_mesh, old_mesh_epoch);
+        tombstones.insert_lifecycle(dropped_mat, old_mat_epoch);
+        let mut gpu_registry = crate::assets::GpuResourceRegistry::new();
+        let mut live_epochs = std::collections::HashMap::new();
+        assert!(!crate::renderer::upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            dropped_mesh,
+            old_mesh_revision,
+            old_mesh_epoch
+        ));
+        assert!(!crate::renderer::upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            dropped_mat,
+            old_mat_revision,
+            old_mat_epoch
+        ));
+
+        // Expand back to the original two-mesh source. The root id is kept and
+        // the deterministic sub-asset ids return with the same content revision,
+        // but each receives a new lifecycle epoch.
+        let path = crate::test_support::write_two_mesh_gltf(temp.path());
+        let expanded = import_model_file_at(
+            &mut registry,
+            crate::test_support::temp_storage(temp.path()),
+            &path,
+            temp.path(),
+        )
+        .expect("expand reimport");
+        assert_eq!(expanded.asset_id, root);
+        assert!(registry.contains(dropped_mesh));
+        assert!(registry.contains(dropped_mat));
+        let new_mesh_epoch = registry.lifecycle_epoch(dropped_mesh).unwrap();
+        let new_mat_epoch = registry.lifecycle_epoch(dropped_mat).unwrap();
+        let new_mesh_revision = registry.get(dropped_mesh).unwrap().revision;
+        let new_mat_revision = registry.get(dropped_mat).unwrap().revision;
+        assert!(new_mesh_epoch > old_mesh_epoch);
+        assert!(new_mat_epoch > old_mat_epoch);
+        assert_eq!(new_mesh_revision, old_mesh_revision);
+        assert_eq!(new_mat_revision, old_mat_revision);
+
+        // Old lifecycle uploads stay rejected; the new lifecycle is accepted.
+        assert!(!crate::renderer::upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            dropped_mesh,
+            new_mesh_revision,
+            old_mesh_epoch
+        ));
+        assert!(crate::renderer::upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            dropped_mesh,
+            new_mesh_revision,
+            new_mesh_epoch
+        ));
+        assert!(crate::renderer::upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            dropped_mat,
+            new_mat_revision,
+            new_mat_epoch
+        ));
+        gpu_registry.register_upload(
+            dropped_mesh,
+            new_mesh_revision,
+            crate::assets::GpuResourceKind::Mesh,
+            1,
+            64,
+        );
+        live_epochs.insert(dropped_mesh, new_mesh_epoch);
+        assert!(!crate::renderer::upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            dropped_mesh,
+            new_mesh_revision,
+            old_mesh_epoch
+        ));
+        assert!(crate::renderer::upload_result_accepted_for_lifecycle(
+            &tombstones,
+            &gpu_registry,
+            &live_epochs,
+            dropped_mesh,
+            new_mesh_revision,
+            new_mesh_epoch
+        ));
     }
 
     // --- Inspector status ------------------------------------------

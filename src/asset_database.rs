@@ -630,6 +630,14 @@ pub struct AssetRegistry {
     conflicts: Vec<RegistryConflict>,
     /// Monotonic generation for resolution-relevant registry changes.
     resolution_epoch: u64,
+    /// P5.7.4: runtime-only lifecycle epoch per currently registered id.
+    /// A re-created id (for example a deterministic sub-asset after
+    /// shrink -> expand) receives a new, strictly larger epoch. This is
+    /// deliberately not serialized: asset identity and the on-disk format
+    /// stay unchanged, while the renderer can reject late uploads from an
+    /// earlier lifecycle even when the content revision is identical.
+    lifecycle_epochs: HashMap<AssetId, u64>,
+    next_lifecycle_epoch: u64,
 }
 
 impl AssetRegistry {
@@ -649,11 +657,32 @@ impl AssetRegistry {
             cloned.register(metadata, None);
         }
         cloned.resolution_epoch = self.resolution_epoch;
+        cloned.lifecycle_epochs = self.lifecycle_epochs.clone();
+        cloned.next_lifecycle_epoch = self.next_lifecycle_epoch;
         cloned
     }
 
     pub fn resolution_epoch(&self) -> u64 {
         self.resolution_epoch
+    }
+
+    /// Runtime lifecycle epoch of a currently registered asset id.
+    pub(crate) fn lifecycle_epoch(&self, id: AssetId) -> Option<u64> {
+        self.lifecycle_epochs.get(&id).copied()
+    }
+
+    fn mint_lifecycle_epoch(&mut self, id: AssetId) -> u64 {
+        self.next_lifecycle_epoch = self.next_lifecycle_epoch.saturating_add(1).max(1);
+        let epoch = self.next_lifecycle_epoch;
+        self.lifecycle_epochs.insert(id, epoch);
+        epoch
+    }
+
+    fn ensure_lifecycle_epoch(&mut self, id: AssetId) -> u64 {
+        if let Some(epoch) = self.lifecycle_epochs.get(&id) {
+            return *epoch;
+        }
+        self.mint_lifecycle_epoch(id)
     }
 
     fn bump_resolution_epoch(&mut self) {
@@ -775,6 +804,14 @@ impl AssetRegistry {
         data: Option<Box<dyn AssetData>>,
     ) -> AssetId {
         let id = metadata.id;
+
+        // Existing ids keep their lifecycle epoch; an id re-registered after
+        // removal opens a new lifecycle with a strictly larger epoch.
+        if self.assets.contains_key(&id) {
+            self.ensure_lifecycle_epoch(id);
+        } else {
+            self.mint_lifecycle_epoch(id);
+        }
 
         // Remove only this id's old index entries. A key that was
         // taken over by another asset (or that this id never owned)
@@ -1155,6 +1192,7 @@ impl AssetRegistry {
     /// a unique internal-path mapping owned by another asset is kept.
     pub fn remove(&mut self, id: AssetId) -> Option<StoredAsset> {
         if let Some(asset) = self.assets.remove(&id) {
+            self.lifecycle_epochs.remove(&id);
             self.detach_metadata_index(&asset.metadata);
             self.bump_resolution_epoch();
             // Remove from dependents' dependency lists
