@@ -2562,6 +2562,7 @@ fn shared_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         }))
         .ok()?;
         let info = adapter.get_info();
+        let _ = GPU_ADAPTER_META.set(Some(GpuAdapterMeta::from_info(&info)));
         eprintln!(
             "[gpu-tests] adapter={} backend={:?} device_type={:?} vendor=0x{:x} device=0x{:x}",
             info.name, info.backend, info.device_type, info.vendor, info.device
@@ -2576,8 +2577,12 @@ fn shared_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
             experimental_features: wgpu::ExperimentalFeatures::default(),
         }))
         .ok()
-    })
-    .clone()
+    });
+    let shared = CELL.get().cloned().unwrap_or(None);
+    if shared.is_some() {
+        gpu_check_mark_acquired();
+    }
+    shared
 }
 
 /// RE-005 skip-safe GPU test device: one attempt, no surface.
@@ -2589,11 +2594,455 @@ fn try_gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     shared_gpu_test_device()
 }
 
+// ---- P5.7.3 Stage A: GPU validation check reporting ----
+//
+// One registered GPU validation check is one annotated GPU test
+// function. A check ends in exactly one outcome:
+// - pass: recorded explicitly via `GpuCheckGuard::pass`, or by normal
+//   scope exit after a GPU device was acquired during the check;
+// - fail: explicit `fail`, or scope exit while unwinding a panic
+//   (the panic itself is never caught or swallowed);
+// - skip: explicit `skip`, or scope exit without ever acquiring a
+//   device (the historical no-adapter early returns).
+// run = passed + failed; total = run + skipped. The process-global
+// registry emits structured `[gpu-check]` marker lines consumed by
+// scripts/run-gpu-tests.ps1, because Rust test statics are per test
+// binary and cargo cannot aggregate them. Local registries used by
+// the infrastructure unit tests are silent (no markers).
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GpuAdapterMeta {
+    pub(crate) name: String,
+    pub(crate) backend: String,
+    pub(crate) device_type: String,
+    pub(crate) vendor: u32,
+    pub(crate) device: u32,
+}
+
+#[cfg(test)]
+impl GpuAdapterMeta {
+    pub(crate) fn from_info(info: &wgpu::AdapterInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            vendor: info.vendor,
+            device: info.device,
+        }
+    }
+}
+
+#[cfg(test)]
+static GPU_ADAPTER_META: std::sync::OnceLock<Option<GpuAdapterMeta>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn gpu_check_adapter_meta() -> Option<GpuAdapterMeta> {
+    GPU_ADAPTER_META.get().cloned().flatten()
+}
+
+#[cfg(test)]
+thread_local! {
+    static GPU_CHECK_DEVICE_ACQUIRED: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_check_mark_acquired() {
+    GPU_CHECK_DEVICE_ACQUIRED.with(|acquired| acquired.set(true));
+}
+
+#[cfg(test)]
+fn gpu_check_device_acquired() -> bool {
+    GPU_CHECK_DEVICE_ACQUIRED.with(|acquired| acquired.get())
+}
+
+#[cfg(test)]
+fn gpu_check_sanitize(value: &str) -> String {
+    value
+        .replace('"', "'")
+        .replace('\r', " ")
+        .replace('\n', " ")
+}
+
+#[cfg(test)]
+pub(crate) fn format_gpu_check_marker(
+    status: &str,
+    id: &str,
+    adapter: Option<&GpuAdapterMeta>,
+    reason: &str,
+) -> String {
+    match adapter {
+        Some(meta) => format!(
+            "[gpu-check] status={} id={} adapter=\"{}\" backend={} device_type={} vendor=0x{:x} device=0x{:x} reason=\"{}\"",
+            status,
+            id,
+            gpu_check_sanitize(&meta.name),
+            meta.backend,
+            meta.device_type,
+            meta.vendor,
+            meta.device,
+            gpu_check_sanitize(reason),
+        ),
+        None => format!(
+            "[gpu-check] status={} id={} adapter=\"none\" backend=none device_type=none vendor=0x0 device=0x0 reason=\"{}\"",
+            status,
+            id,
+            gpu_check_sanitize(reason),
+        ),
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuCheckState {
+    Pending,
+    Passed,
+    Failed,
+    Skipped,
+}
+
+#[cfg(test)]
+pub(crate) struct GpuCheckRegistry {
+    seen: std::sync::Mutex<std::collections::HashSet<String>>,
+    passed: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicUsize,
+    skipped: std::sync::atomic::AtomicUsize,
+    duplicates: std::sync::atomic::AtomicUsize,
+    emit: bool,
+}
+
+#[cfg(test)]
+impl GpuCheckRegistry {
+    pub(crate) fn new(emit: bool) -> Self {
+        Self {
+            seen: std::sync::Mutex::new(std::collections::HashSet::new()),
+            passed: std::sync::atomic::AtomicUsize::new(0),
+            failed: std::sync::atomic::AtomicUsize::new(0),
+            skipped: std::sync::atomic::AtomicUsize::new(0),
+            duplicates: std::sync::atomic::AtomicUsize::new(0),
+            emit,
+        }
+    }
+
+    pub(crate) fn begin(
+        &self,
+        id: &'static str,
+        adapter: Option<GpuAdapterMeta>,
+    ) -> Result<GpuCheckGuard<'_>, String> {
+        GPU_CHECK_DEVICE_ACQUIRED.with(|acquired| acquired.set(false));
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !seen.insert(id.to_string()) {
+            return Err(format!("duplicate gpu-check id: {id}"));
+        }
+        drop(seen);
+        Ok(GpuCheckGuard {
+            registry: self,
+            id,
+            adapter,
+            state: std::cell::Cell::new(GpuCheckState::Pending),
+        })
+    }
+
+    fn record(
+        &self,
+        id: &str,
+        adapter: Option<&GpuAdapterMeta>,
+        state: GpuCheckState,
+        reason: &str,
+    ) {
+        let (status, counter) = match state {
+            GpuCheckState::Passed => ("pass", &self.passed),
+            GpuCheckState::Failed => ("fail", &self.failed),
+            GpuCheckState::Skipped => ("skip", &self.skipped),
+            GpuCheckState::Pending => return,
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.emit {
+            eprintln!("{}", format_gpu_check_marker(status, id, adapter, reason));
+        }
+    }
+
+    pub(crate) fn record_duplicate(&self, id: &str, adapter: Option<&GpuAdapterMeta>) {
+        self.duplicates
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.record(id, adapter, GpuCheckState::Failed, "duplicate_id");
+    }
+
+    pub(crate) fn passed(&self) -> usize {
+        self.passed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn failed(&self) -> usize {
+        self.failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn skipped(&self) -> usize {
+        self.skipped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn duplicates(&self) -> usize {
+        self.duplicates.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn run(&self) -> usize {
+        self.passed() + self.failed()
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.run() + self.skipped()
+    }
+
+    pub(crate) fn seen_count(&self) -> usize {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// An empty registry is an incomplete run, never a success.
+    pub(crate) fn validate_complete(&self) -> Result<(), String> {
+        if self.duplicates() > 0 {
+            return Err(format!(
+                "duplicate gpu-check ids recorded: {}",
+                self.duplicates()
+            ));
+        }
+        if self.total() == 0 {
+            return Err("no gpu checks recorded (empty run is not success)".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct GpuCheckGuard<'a> {
+    registry: &'a GpuCheckRegistry,
+    id: &'static str,
+    adapter: Option<GpuAdapterMeta>,
+    state: std::cell::Cell<GpuCheckState>,
+}
+
+#[cfg(test)]
+impl<'a> GpuCheckGuard<'a> {
+    fn adapter_for_marker(&self) -> Option<GpuAdapterMeta> {
+        self.adapter.clone().or_else(gpu_check_adapter_meta)
+    }
+
+    fn finish(&self, next: GpuCheckState, reason: &str) -> bool {
+        if self.state.get() != GpuCheckState::Pending {
+            return false;
+        }
+        self.state.set(next);
+        let adapter = self.adapter_for_marker();
+        self.registry
+            .record(self.id, adapter.as_ref(), next, reason);
+        true
+    }
+
+    pub(crate) fn pass(&mut self) -> bool {
+        self.finish(GpuCheckState::Passed, "completed")
+    }
+
+    pub(crate) fn fail(&mut self) -> bool {
+        self.finish(GpuCheckState::Failed, "explicit_fail")
+    }
+
+    pub(crate) fn skip(&mut self, reason: &str) -> bool {
+        self.finish(GpuCheckState::Skipped, reason)
+    }
+
+    /// For tests that create their own adapter/device (timestamp
+    /// probe/roundtrip) instead of using the shared test device.
+    pub(crate) fn note_acquired(&self) {
+        gpu_check_mark_acquired();
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.state.get() == GpuCheckState::Pending
+    }
+}
+
+#[cfg(test)]
+impl Drop for GpuCheckGuard<'_> {
+    fn drop(&mut self) {
+        if self.state.get() != GpuCheckState::Pending {
+            return;
+        }
+        if std::thread::panicking() {
+            self.finish(GpuCheckState::Failed, "panic");
+        } else if gpu_check_device_acquired() {
+            self.finish(GpuCheckState::Passed, "completed");
+        } else {
+            self.finish(GpuCheckState::Skipped, "no_adapter_or_device_not_acquired");
+        }
+    }
+}
+
+#[cfg(test)]
+static GPU_CHECK_REGISTRY: std::sync::OnceLock<GpuCheckRegistry> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn gpu_check_registry() -> &'static GpuCheckRegistry {
+    GPU_CHECK_REGISTRY.get_or_init(|| GpuCheckRegistry::new(true))
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_check_begin(id: &'static str) -> GpuCheckGuard<'static> {
+    let registry = gpu_check_registry();
+    match registry.begin(id, None) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let adapter = gpu_check_adapter_meta();
+            registry.record_duplicate(id, adapter.as_ref());
+            panic!("{error}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gltf_importer::AlphaMode;
     use crate::transform::Transform;
+
+    // ---- P5.7.3 Stage A GPU check reporting infrastructure tests ----
+    // Local silent registries only: these never emit `[gpu-check]`
+    // markers into the runner stream.
+
+    #[test]
+    fn gpu_check_pass_records_exactly_once() {
+        let registry = GpuCheckRegistry::new(false);
+        let mut guard = registry.begin("test::pass", None).expect("begin");
+        assert!(guard.pass());
+        assert!(!guard.pass(), "second pass must not double-count");
+        assert!(!guard.skip("late"), "skip after pass must not count");
+        drop(guard);
+        assert_eq!(registry.passed(), 1);
+        assert_eq!(registry.failed(), 0);
+        assert_eq!(registry.skipped(), 0);
+        assert_eq!(registry.run(), 1);
+        assert_eq!(registry.total(), 1);
+        assert!(registry.validate_complete().is_ok());
+    }
+
+    #[test]
+    fn gpu_check_skip_records_without_passing() {
+        let registry = GpuCheckRegistry::new(false);
+        let mut guard = registry.begin("test::skip", None).expect("begin");
+        assert!(guard.skip("no adapter"));
+        assert!(!guard.pass(), "pass after skip must not count");
+        drop(guard);
+        assert_eq!(registry.skipped(), 1);
+        assert_eq!(registry.passed(), 0);
+        assert_eq!(registry.run(), 0);
+        assert_eq!(registry.total(), 1);
+    }
+
+    #[test]
+    fn gpu_check_drop_without_device_records_skip() {
+        let registry = GpuCheckRegistry::new(false);
+        {
+            let _guard = registry.begin("test::drop-skip", None).expect("begin");
+        }
+        assert_eq!(registry.skipped(), 1);
+        assert_eq!(registry.passed(), 0);
+        assert_eq!(registry.failed(), 0);
+    }
+
+    #[test]
+    fn gpu_check_drop_after_acquired_records_pass_once() {
+        let registry = GpuCheckRegistry::new(false);
+        {
+            let guard = registry.begin("test::drop-pass", None).expect("begin");
+            guard.note_acquired();
+        }
+        assert_eq!(registry.passed(), 1);
+        assert_eq!(registry.skipped(), 0);
+        assert_eq!(registry.failed(), 0);
+    }
+
+    #[test]
+    fn gpu_check_panic_records_fail_and_propagates() {
+        let registry = GpuCheckRegistry::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.begin("test::panic", None).expect("begin");
+            panic!("synthetic gpu-check panic");
+        }));
+        assert!(result.is_err(), "the panic must propagate to the caller");
+        assert_eq!(registry.failed(), 1);
+        assert_eq!(registry.passed(), 0);
+        assert_eq!(registry.skipped(), 0);
+    }
+
+    #[test]
+    fn gpu_check_duplicate_id_is_detected() {
+        let registry = GpuCheckRegistry::new(false);
+        let _guard = registry.begin("test::dup", None).expect("first begin");
+        assert!(
+            registry.begin("test::dup", None).is_err(),
+            "second begin with the same id must be rejected"
+        );
+        assert_eq!(registry.seen_count(), 1);
+        registry.record_duplicate("test::dup", None);
+        assert_eq!(registry.duplicates(), 1);
+        assert_eq!(registry.failed(), 1);
+        assert!(registry.validate_complete().is_err());
+    }
+
+    #[test]
+    fn gpu_check_empty_registry_is_not_success() {
+        let registry = GpuCheckRegistry::new(false);
+        assert_eq!(registry.total(), 0);
+        assert_eq!(registry.run(), 0);
+        assert!(registry.validate_complete().is_err());
+    }
+
+    #[test]
+    fn gpu_check_arithmetic_invariants_hold() {
+        let registry = GpuCheckRegistry::new(false);
+        let mut pass_guard = registry.begin("test::arith-pass", None).expect("begin");
+        assert!(pass_guard.pass());
+        let mut fail_guard = registry.begin("test::arith-fail", None).expect("begin");
+        assert!(fail_guard.fail());
+        let mut skip_guard = registry.begin("test::arith-skip", None).expect("begin");
+        assert!(skip_guard.skip("no adapter"));
+        drop(pass_guard);
+        drop(fail_guard);
+        drop(skip_guard);
+        assert_eq!(registry.passed(), 1);
+        assert_eq!(registry.failed(), 1);
+        assert_eq!(registry.skipped(), 1);
+        assert_eq!(registry.run(), registry.passed() + registry.failed());
+        assert_eq!(registry.total(), registry.run() + registry.skipped());
+    }
+
+    #[test]
+    fn gpu_check_marker_preserves_adapter_metadata() {
+        let meta = GpuAdapterMeta {
+            name: "NVIDIA GeForce RTX 5060 Ti".to_string(),
+            backend: "Vulkan".to_string(),
+            device_type: "DiscreteGpu".to_string(),
+            vendor: 0x10de,
+            device: 0x2d04,
+        };
+        let marker = format_gpu_check_marker("pass", "renderer::example", Some(&meta), "completed");
+        assert!(marker.contains("status=pass"), "{marker}");
+        assert!(marker.contains("id=renderer::example"), "{marker}");
+        assert!(
+            marker.contains("adapter=\"NVIDIA GeForce RTX 5060 Ti\""),
+            "{marker}"
+        );
+        assert!(marker.contains("backend=Vulkan"), "{marker}");
+        assert!(marker.contains("device_type=DiscreteGpu"), "{marker}");
+        assert!(marker.contains("vendor=0x10de"), "{marker}");
+        assert!(marker.contains("device=0x2d04"), "{marker}");
+        let none_marker = format_gpu_check_marker("skip", "renderer::example", None, "no adapter");
+        assert!(none_marker.contains("adapter=\"none\""), "{none_marker}");
+        assert!(none_marker.contains("backend=none"), "{none_marker}");
+    }
 
     // ---- P5.5.1 batch builder tests ----
     #[allow(unused_must_use)]
@@ -3429,6 +3878,9 @@ mod tests {
 
     #[test]
     fn gpu_queue_write_buffer_ordering_and_dropped_buffer_lifetime() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::gpu_queue_write_buffer_ordering_and_dropped_buffer_lifetime",
+        );
         // Empirical wgpu 27 proof behind the per-path instance buffer lifetime
         // argument: writes staged with write_buffer execute before the next
         // submit in queue order, and a buffer dropped after submit stays alive
@@ -4213,6 +4665,9 @@ mod tests {
 
     #[test]
     fn material_before_texture_uses_fallback_then_rebuilds_on_upload() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::material_before_texture_uses_fallback_then_rebuilds_on_upload",
+        );
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "Skipping material_before_texture_uses_fallback_then_rebuilds_on_upload: no adapter"
@@ -4262,6 +4717,8 @@ mod tests {
 
     #[test]
     fn shared_texture_rebuilds_all_dependent_materials_only() {
+        let _gpu_check =
+            gpu_check_begin("renderer::shared_texture_rebuilds_all_dependent_materials_only");
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!("Skipping shared_texture_rebuilds_all_dependent_materials_only: no adapter");
             return;
@@ -4306,6 +4763,8 @@ mod tests {
 
     #[test]
     fn shared_texture_srgb_and_linear_slots_in_one_material() {
+        let _gpu_check =
+            gpu_check_begin("renderer::shared_texture_srgb_and_linear_slots_in_one_material");
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!("Skipping shared_texture_srgb_and_linear_slots_in_one_material: no adapter");
             return;
@@ -4348,6 +4807,8 @@ mod tests {
 
     #[test]
     fn texture_replacement_same_id_new_revision_replaces_view() {
+        let _gpu_check =
+            gpu_check_begin("renderer::texture_replacement_same_id_new_revision_replaces_view");
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "Skipping texture_replacement_same_id_new_revision_replaces_view: no adapter"
@@ -4384,6 +4845,7 @@ mod tests {
 
     #[test]
     fn same_revision_cache_hit_skips_rebuild() {
+        let _gpu_check = gpu_check_begin("renderer::same_revision_cache_hit_skips_rebuild");
         // Limitation: the same-revision cache hit is decided inside
         // `Renderer::upload_texture`/`upload_material` (registry
         // `is_up_to_date` check) and short-circuits before any
@@ -4443,6 +4905,8 @@ mod tests {
 
     #[test]
     fn failed_texture_creation_leaves_previous_intact() {
+        let _gpu_check =
+            gpu_check_begin("renderer::failed_texture_creation_leaves_previous_intact");
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!("Skipping failed_texture_creation_leaves_previous_intact: no adapter");
             return;
@@ -4478,6 +4942,7 @@ mod tests {
 
     #[test]
     fn texture_before_material_binds_immediately() {
+        let _gpu_check = gpu_check_begin("renderer::texture_before_material_binds_immediately");
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!("Skipping texture_before_material_binds_immediately: no adapter");
             return;
@@ -4508,6 +4973,8 @@ mod tests {
 
     #[test]
     fn unload_texture_resolution_falls_back_to_fallback_views() {
+        let _gpu_check =
+            gpu_check_begin("renderer::unload_texture_resolution_falls_back_to_fallback_views");
         // Free-function level unload semantics: once the texture
         // leaves the manager, resolving the material's retained ids
         // yields fallbacks again. The production
@@ -5417,6 +5884,7 @@ mod tests {
     /// every step. Pending entries never count until adopted live.
     #[test]
     fn model_buffer_accounting_matches_scan_oracle() {
+        let _gpu_check = gpu_check_begin("renderer::model_buffer_accounting_matches_scan_oracle");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping model accounting test: no GPU adapter/device available");
             return;
@@ -5487,6 +5955,8 @@ mod tests {
     /// its live model buffers so the aggregate returns to zero.
     #[test]
     fn model_buffer_unload_and_cancelled_pending_accounting() {
+        let _gpu_check =
+            gpu_check_begin("renderer::model_buffer_unload_and_cancelled_pending_accounting");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping model unload accounting test: no GPU adapter/device available");
             return;
@@ -5591,6 +6061,9 @@ mod tests {
 
     #[test]
     fn despawn_removes_key_and_index_reuse_with_new_generation_is_not_aliased() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::despawn_removes_key_and_index_reuse_with_new_generation_is_not_aliased",
+        );
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5626,6 +6099,9 @@ mod tests {
 
     #[test]
     fn mesh_swap_on_living_entity_keeps_new_key_and_drops_old_mesh_key() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::mesh_swap_on_living_entity_keeps_new_key_and_drops_old_mesh_key",
+        );
         let Some((device, mut manager, mesh_a)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5662,6 +6138,8 @@ mod tests {
 
     #[test]
     fn hidden_living_entity_keeps_cached_buffer_through_cleanup() {
+        let _gpu_check =
+            gpu_check_begin("renderer::hidden_living_entity_keeps_cached_buffer_through_cleanup");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5694,6 +6172,8 @@ mod tests {
 
     #[test]
     fn preview_sentinel_survives_cleanup_with_no_living_entities() {
+        let _gpu_check =
+            gpu_check_begin("renderer::preview_sentinel_survives_cleanup_with_no_living_entities");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5717,6 +6197,8 @@ mod tests {
     /// (not re-queued forever) when the mesh asset was removed.
     #[test]
     fn pending_model_uploads_retry_drop_and_self_heal() {
+        let _gpu_check =
+            gpu_check_begin("renderer::pending_model_uploads_retry_drop_and_self_heal");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5756,6 +6238,7 @@ mod tests {
     /// key and never for an already-pending key.
     #[test]
     fn pending_uploads_are_deduplicated_per_key() {
+        let _gpu_check = gpu_check_begin("renderer::pending_uploads_are_deduplicated_per_key");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5816,6 +6299,7 @@ mod tests {
     /// 2. Once the extra `Arc` is dropped, the pending upload is applied.
     #[test]
     fn pending_upload_applies_after_arc_dropped() {
+        let _gpu_check = gpu_check_begin("renderer::pending_upload_applies_after_arc_dropped");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5856,6 +6340,7 @@ mod tests {
     /// 3. Despawning an entity removes its pending upload.
     #[test]
     fn despawn_removes_pending_upload() {
+        let _gpu_check = gpu_check_begin("renderer::despawn_removes_pending_upload");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5890,6 +6375,7 @@ mod tests {
     /// the new valid one, eventually applying it once the asset becomes unique.
     #[test]
     fn mesh_swap_drops_old_pending_keeps_new() {
+        let _gpu_check = gpu_check_begin("renderer::mesh_swap_drops_old_pending_keeps_new");
         let Some((device, mut manager, mesh_a)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5942,6 +6428,7 @@ mod tests {
     /// bind group are dropped (the map no longer retains them) rather than leaked.
     #[test]
     fn removed_mesh_asset_discards_pending_upload() {
+        let _gpu_check = gpu_check_begin("renderer::removed_mesh_asset_discards_pending_upload");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -5966,6 +6453,7 @@ mod tests {
     /// to a new entity (full `to_bits()` key includes generation).
     #[test]
     fn generation_reuse_does_not_attach_old_pending() {
+        let _gpu_check = gpu_check_begin("renderer::generation_reuse_does_not_attach_old_pending");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -6002,6 +6490,7 @@ mod tests {
     /// asset is shared, even with no living entities, and applied once it is unique.
     #[test]
     fn preview_sentinel_pending_is_preserved() {
+        let _gpu_check = gpu_check_begin("renderer::preview_sentinel_pending_is_preserved");
         let Some((device, mut manager, mesh)) = lifecycle_manager() else {
             eprintln!("skipping lifecycle test: no GPU adapter/device available");
             return;
@@ -6535,6 +7024,7 @@ mod tests {
     /// be readable as TEXTURE_BINDING in a subsequent pass.
     #[test]
     fn shadow_write_then_read_no_usage_conflict() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_write_then_read_no_usage_conflict");
         let Some((device, queue)) = shared_gpu_test_device() else {
             eprintln!("skipping shadow smoke test: no GPU adapter/device available");
             return;
@@ -9190,6 +9680,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn unload_asset_state_removes_mesh_manager_pending_and_resolution_entries() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::unload_asset_state_removes_mesh_manager_pending_and_resolution_entries",
+        );
         let Some((device, mut mesh_manager, mesh)) = lifecycle_manager() else {
             eprintln!(
                 "skipping unload_asset_state_removes_mesh_manager_pending_and_resolution_entries: no GPU adapter/device available"
@@ -9313,6 +9806,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn unload_texture_returns_dependent_materials_and_rebind_uses_fallbacks() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::unload_texture_returns_dependent_materials_and_rebind_uses_fallbacks",
+        );
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "skipping unload_texture_returns_dependent_materials_and_rebind_uses_fallbacks: no adapter"
@@ -9405,6 +9901,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn unload_material_removes_manager_entry_alias_pending_rebind_and_resolution() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::unload_material_removes_manager_entry_alias_pending_rebind_and_resolution",
+        );
         let Some(ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "skipping unload_material_removes_manager_entry_alias_pending_rebind_and_resolution: no adapter"
@@ -9483,6 +9982,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn shared_material_arc_suppresses_draw_until_fallback_rebind_completes() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::shared_material_arc_suppresses_draw_until_fallback_rebind_completes",
+        );
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "skipping shared_material_arc_suppresses_draw_until_fallback_rebind_completes: no adapter"
@@ -9582,6 +10084,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn late_upload_after_unload_and_stale_revision_are_rejected() {
+        let _gpu_check =
+            gpu_check_begin("renderer::late_upload_after_unload_and_stale_revision_are_rejected");
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "skipping late_upload_after_unload_and_stale_revision_are_rejected: no adapter"
@@ -9730,6 +10234,9 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn repeated_gpu_asset_lifecycle_1000_cycles_keep_state_at_baseline() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::repeated_gpu_asset_lifecycle_1000_cycles_keep_state_at_baseline",
+        );
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "skipping repeated_gpu_asset_lifecycle_1000_cycles_keep_state_at_baseline: no adapter"
@@ -9879,6 +10386,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn ten_thousand_distinct_gpu_unloads_keep_tombstones_bounded() {
+        let _gpu_check =
+            gpu_check_begin("renderer::ten_thousand_distinct_gpu_unloads_keep_tombstones_bounded");
         let Some(mut ctx) = phase2_upload_ctx() else {
             eprintln!(
                 "skipping ten_thousand_distinct_gpu_unloads_keep_tombstones_bounded: no adapter"
@@ -11388,6 +11897,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_opaque_caster_writes_depth() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_opaque_caster_writes_depth");
         let pixels = render_shadow_alpha_case(
             include_str!("shader_standard.wgsl"),
             false,
@@ -11406,6 +11916,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_mask_opaque_texture_casts() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_mask_opaque_texture_casts");
         let pixels = render_shadow_alpha_case(
             include_str!("shader_standard.wgsl"),
             true,
@@ -11424,6 +11935,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_mask_transparent_texture_discards() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_mask_transparent_texture_discards");
         let pixels = render_shadow_alpha_case(
             include_str!("shader_standard.wgsl"),
             true,
@@ -11442,6 +11954,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_mask_checkerboard_casts_partially() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_mask_checkerboard_casts_partially");
         let mut data = vec![0u8; (16 * 16 * 4) as usize];
         for y in 0..16u32 {
             for x in 0..16u32 {
@@ -11477,6 +11990,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_alpha_cutoff_changes_result() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_alpha_cutoff_changes_result");
         let keeps = render_shadow_alpha_case(
             include_str!("shader_standard.wgsl"),
             true,
@@ -11505,6 +12019,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_alpha_factor_alpha_counts() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_alpha_factor_alpha_counts");
         let discarded = render_shadow_alpha_case(
             include_str!("shader_standard.wgsl"),
             true,
@@ -11523,6 +12038,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_alpha_missing_texture_uses_factor_only() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_alpha_missing_texture_uses_factor_only");
         // flags.x bit0 clear: no texture sample; factor alpha decides.
         let kept = render_shadow_alpha_case(
             include_str!("shader_standard.wgsl"),
@@ -11552,6 +12068,8 @@ mod visual_tests {
 
     #[test]
     fn shadow_mask_single_texel_lands_at_uv_origin_corner() {
+        let _gpu_check =
+            gpu_check_begin("renderer::shadow_mask_single_texel_lands_at_uv_origin_corner");
         // Pins UV orientation end-to-end: data texel (0,0) has
         // uv ~(0,0), which the screen quad maps to the bottom-left
         // framebuffer texel (row 15), not the top-left.
@@ -11578,6 +12096,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_blend_caster_casts_solid() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_blend_caster_casts_solid");
         // RE-004 policy: Blend keeps the pre-existing solid-caster
         // semantics via the plain pipeline (documented limitation).
         let pixels = render_shadow_alpha_case(
@@ -11598,6 +12117,7 @@ mod visual_tests {
 
     #[test]
     fn shadow_alpha_pipeline_all_variants() {
+        let _gpu_check = gpu_check_begin("renderer::shadow_alpha_pipeline_all_variants");
         for (name, src) in [
             ("fast", include_str!("shader_fast.wgsl")),
             ("standard", include_str!("shader_standard.wgsl")),
@@ -11626,6 +12146,9 @@ mod visual_tests {
 
     #[test]
     fn shadow_instanced_plain_matches_individual_multiple_transforms() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::shadow_instanced_plain_matches_individual_multiple_transforms",
+        );
         let models = [
             Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)),
             Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)),
@@ -11664,6 +12187,8 @@ mod visual_tests {
 
     #[test]
     fn shadow_instanced_alpha_mask_matches_individual() {
+        let _gpu_check =
+            gpu_check_begin("renderer::shadow_instanced_alpha_mask_matches_individual");
         let mut data = vec![0u8; (16 * 16 * 4) as usize];
         for y in 0..16u32 {
             for x in 0..16u32 {
@@ -11713,6 +12238,9 @@ mod visual_tests {
 
     #[test]
     fn shadow_instanced_back_cull_and_outside_light_volume_match_individual() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::shadow_instanced_back_cull_and_outside_light_volume_match_individual",
+        );
         let visible_models = [Mat4::IDENTITY];
         let individual = render_shadow_alpha_case_inner(
             include_str!("shader_standard.wgsl"),
@@ -11780,6 +12308,8 @@ mod visual_tests {
 
     #[test]
     fn shadow_instanced_double_sided_nocull_matches_individual() {
+        let _gpu_check =
+            gpu_check_begin("renderer::shadow_instanced_double_sided_nocull_matches_individual");
         // P5.5.5 gap closure: double-sided / NoCull shadow equivalence with
         // actual GPU readback (cull_mode None is the double-sided pipeline).
         let models = [
@@ -11821,6 +12351,8 @@ mod visual_tests {
 
     #[test]
     fn shadow_instanced_multiple_batches_match_individual() {
+        let _gpu_check =
+            gpu_check_begin("renderer::shadow_instanced_multiple_batches_match_individual");
         let models = [
             Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)),
             Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)),
@@ -11861,6 +12393,8 @@ mod visual_tests {
 
     #[test]
     fn shadow_instanced_chunk_boundary_second_chunk_draws() {
+        let _gpu_check =
+            gpu_check_begin("renderer::shadow_instanced_chunk_boundary_second_chunk_draws");
         // P5.5.5 gap closure: more than INSTANCE_BATCH_CHUNK instances in one
         // batch. The first 65536 instances are translated off-screen; only the
         // last instance (drawn by the second chunk range) covers the center.
@@ -11912,6 +12446,7 @@ mod visual_tests {
     /// support varies by platform (e.g. Metal/GLES) and CI adapters.
     #[test]
     fn gpu_timestamp_capability_probe() {
+        let _gpu_check = gpu_check_begin("renderer::gpu_timestamp_capability_probe");
         for (name, backends) in [
             ("Vulkan", wgpu::Backends::VULKAN),
             ("DX12", wgpu::Backends::DX12),
@@ -11958,6 +12493,7 @@ mod visual_tests {
             }));
             match device {
                 Ok((_device, queue)) => {
+                    _gpu_check.note_acquired();
                     eprintln!(
                         "[gpu-probe] {name}: timestamp_period_ns={}",
                         queue.get_timestamp_period()
@@ -11978,6 +12514,7 @@ mod visual_tests {
     /// fails) when the backend/adapter/feature is unavailable.
     #[test]
     fn gpu_timestamp_roundtrip_via_slot() {
+        let _gpu_check = gpu_check_begin("renderer::gpu_timestamp_roundtrip_via_slot");
         for (name, backends) in [
             ("Vulkan", wgpu::Backends::VULKAN),
             ("DX12", wgpu::Backends::DX12),
@@ -12015,6 +12552,7 @@ mod visual_tests {
                 eprintln!("[gpu-roundtrip] {name}: request_device failed, skipping");
                 continue;
             };
+            _gpu_check.note_acquired();
 
             for pair in [GPU_TS_SURFACE_MAIN, GPU_TS_SHADOW] {
                 let mut slot = GpuTimestampSlot::new(&device, 0);
@@ -12143,6 +12681,7 @@ mod visual_tests {
     /// `textureSampleCompareLevel` instead.
     #[test]
     fn pbr_shaders_create_pipelines_for_all_variants() {
+        let _gpu_check = gpu_check_begin("renderer::pbr_shaders_create_pipelines_for_all_variants");
         let material = PbrMaterialUniform {
             base_color_factor: [1.0, 0.05, 0.05, 1.0],
             emissive_and_cutoff: [0.0, 0.0, 0.0, 0.5],
@@ -12172,6 +12711,7 @@ mod visual_tests {
 
     #[test]
     fn visual_instanced_equivalence() {
+        let _gpu_check = gpu_check_begin("renderer::visual_instanced_equivalence");
         let shader_src = include_str!("shader_standard.wgsl");
         let material = PbrMaterialUniform {
             base_color_factor: [1.0, 0.05, 0.05, 1.0],
@@ -12213,6 +12753,8 @@ mod visual_tests {
     /// existing visual tolerance (<= 2 per channel).
     #[test]
     fn production_instanced_matrix_matches_individual_paths() {
+        let _gpu_check =
+            gpu_check_begin("renderer::production_instanced_matrix_matches_individual_paths");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping production_instanced_matrix_matches_individual_paths: no adapter");
             return;
@@ -13520,6 +14062,7 @@ mod visual_tests {
 
     #[test]
     fn uploaded_base_color_texture_is_srgb_decoded() {
+        let _gpu_check = gpu_check_begin("renderer::uploaded_base_color_texture_is_srgb_decoded");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping uploaded_base_color_texture_is_srgb_decoded: no adapter");
             return;
@@ -13562,6 +14105,7 @@ mod visual_tests {
 
     #[test]
     fn uploaded_mr_texture_is_linear_not_srgb() {
+        let _gpu_check = gpu_check_begin("renderer::uploaded_mr_texture_is_linear_not_srgb");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping uploaded_mr_texture_is_linear_not_srgb: no adapter");
             return;
@@ -13603,6 +14147,7 @@ mod visual_tests {
 
     #[test]
     fn uploaded_normal_texture_is_linear_identity() {
+        let _gpu_check = gpu_check_begin("renderer::uploaded_normal_texture_is_linear_identity");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping uploaded_normal_texture_is_linear_identity: no adapter");
             return;
@@ -13641,6 +14186,8 @@ mod visual_tests {
 
     #[test]
     fn normal_scale_zero_and_two_change_perturbed_normal_response() {
+        let _gpu_check =
+            gpu_check_begin("renderer::normal_scale_zero_and_two_change_perturbed_normal_response");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!(
                 "Skipping normal_scale_zero_and_two_change_perturbed_normal_response: no adapter"
@@ -13692,6 +14239,7 @@ mod visual_tests {
 
     #[test]
     fn occlusion_strength_scales_occlusion_ambient() {
+        let _gpu_check = gpu_check_begin("renderer::occlusion_strength_scales_occlusion_ambient");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping occlusion_strength_scales_occlusion_ambient: no adapter");
             return;
@@ -13736,6 +14284,7 @@ mod visual_tests {
 
     #[test]
     fn uploaded_emissive_texture_adds_emissive() {
+        let _gpu_check = gpu_check_begin("renderer::uploaded_emissive_texture_adds_emissive");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping uploaded_emissive_texture_adds_emissive: no adapter");
             return;
@@ -13783,6 +14332,7 @@ mod visual_tests {
 
     #[test]
     fn sampler_repeat_wraps_and_clamp_clamps() {
+        let _gpu_check = gpu_check_begin("renderer::sampler_repeat_wraps_and_clamp_clamps");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping sampler_repeat_wraps_and_clamp_clamps: no adapter");
             return;
@@ -13836,6 +14386,7 @@ mod visual_tests {
 
     #[test]
     fn uploaded_alpha_mask_discards_in_main_pass() {
+        let _gpu_check = gpu_check_begin("renderer::uploaded_alpha_mask_discards_in_main_pass");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping uploaded_alpha_mask_discards_in_main_pass: no adapter");
             return;
@@ -13876,6 +14427,8 @@ mod visual_tests {
 
     #[test]
     fn uploaded_mask_material_shadow_discards_transparent_texels() {
+        let _gpu_check =
+            gpu_check_begin("renderer::uploaded_mask_material_shadow_discards_transparent_texels");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!(
                 "Skipping uploaded_mask_material_shadow_discards_transparent_texels: no adapter"
@@ -13918,6 +14471,7 @@ mod visual_tests {
 
     #[test]
     fn double_sided_selects_no_cull_main_pipe() {
+        let _gpu_check = gpu_check_begin("renderer::double_sided_selects_no_cull_main_pipe");
         // Main-pass double-sided is supported: a double-sided
         // (non-wireframe) material selects the no-cull main
         // pipelines, so its back faces reach the shader's normal
@@ -14014,6 +14568,8 @@ mod visual_tests {
 
     #[test]
     fn double_sided_material_renders_reversed_winding_backface() {
+        let _gpu_check =
+            gpu_check_begin("renderer::double_sided_material_renders_reversed_winding_backface");
         // Phase 4 (#12): a single-sided plane viewed from behind
         // (reversed winding). The single-sided material's Back-cull
         // pipeline (selected via production `select_main_pipe`)
@@ -14124,6 +14680,7 @@ mod visual_tests {
 
     #[test]
     fn texture_replacement_changes_rendered_pixel() {
+        let _gpu_check = gpu_check_begin("renderer::texture_replacement_changes_rendered_pixel");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping texture_replacement_changes_rendered_pixel: no adapter");
             return;
@@ -14168,6 +14725,8 @@ mod visual_tests {
 
     #[test]
     fn uploaded_material_renders_on_all_shader_variants() {
+        let _gpu_check =
+            gpu_check_begin("renderer::uploaded_material_renders_on_all_shader_variants");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping uploaded_material_renders_on_all_shader_variants: no adapter");
             return;
@@ -14217,6 +14776,8 @@ mod visual_tests {
 
     #[test]
     fn uploaded_material_pipeline_1x_vs_4x_consistent() {
+        let _gpu_check =
+            gpu_check_begin("renderer::uploaded_material_pipeline_1x_vs_4x_consistent");
         // Proxy for surface-vs-viewport consistency: production
         // `render_scene` and `render_scene_to_viewport` differ only
         // in pipeline sample count selection (1x vs 4x) and target;
@@ -14261,6 +14822,9 @@ mod visual_tests {
     /// hides a farther one; the old P5.5 depth-write hiding is gone.
     #[test]
     fn blend_ordering_transparent_depth_and_multiple_transparent_behavior() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::blend_ordering_transparent_depth_and_multiple_transparent_behavior",
+        );
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!(
                 "Skipping blend_ordering_transparent_depth_and_multiple_transparent_behavior: no adapter"
@@ -14391,6 +14955,9 @@ mod visual_tests {
     /// matching sample count and cull mode.
     #[test]
     fn transparent_pipeline_variants_render_without_validation_errors() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::transparent_pipeline_variants_render_without_validation_errors",
+        );
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!(
                 "Skipping transparent_pipeline_variants_render_without_validation_errors: no adapter"
@@ -14447,6 +15014,7 @@ mod visual_tests {
     /// Low-level pipeline property, not final back-to-front ordering (P5.6.2).
     #[test]
     fn transparent_pipeline_does_not_write_depth() {
+        let _gpu_check = gpu_check_begin("renderer::transparent_pipeline_does_not_write_depth");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping transparent_pipeline_does_not_write_depth: no adapter");
             return;
@@ -14494,6 +15062,7 @@ mod visual_tests {
     /// opaque object drawn after a near Blend still passes the depth test.
     #[test]
     fn transparent_pipeline_keeps_depth_testing() {
+        let _gpu_check = gpu_check_begin("renderer::transparent_pipeline_keeps_depth_testing");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping transparent_pipeline_keeps_depth_testing: no adapter");
             return;
@@ -14567,6 +15136,7 @@ mod visual_tests {
     /// shading constants.
     #[test]
     fn transparent_pipeline_alpha_compositing() {
+        let _gpu_check = gpu_check_begin("renderer::transparent_pipeline_alpha_compositing");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping transparent_pipeline_alpha_compositing: no adapter");
             return;
@@ -14798,6 +15368,9 @@ mod visual_tests {
     /// near-first order.
     #[test]
     fn sorted_blend_two_objects_far_to_near_and_input_order_independent() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::sorted_blend_two_objects_far_to_near_and_input_order_independent",
+        );
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!(
                 "Skipping sorted_blend_two_objects_far_to_near_and_input_order_independent: no adapter"
@@ -14897,6 +15470,8 @@ mod visual_tests {
     /// order compose in strict far-to-near order.
     #[test]
     fn sorted_blend_three_objects_compose_expected_order() {
+        let _gpu_check =
+            gpu_check_begin("renderer::sorted_blend_three_objects_compose_expected_order");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping sorted_blend_three_objects_compose_expected_order: no adapter");
             return;
@@ -14958,6 +15533,7 @@ mod visual_tests {
     /// hidden; Blend in front of Opaque composites over it.
     #[test]
     fn sorted_blend_with_opaque_depth_interaction() {
+        let _gpu_check = gpu_check_begin("renderer::sorted_blend_with_opaque_depth_interaction");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping sorted_blend_with_opaque_depth_interaction: no adapter");
             return;
@@ -15034,6 +15610,8 @@ mod visual_tests {
     /// `Handle::id()`.
     #[test]
     fn sorted_blend_equal_depth_tie_break_is_deterministic() {
+        let _gpu_check =
+            gpu_check_begin("renderer::sorted_blend_equal_depth_tie_break_is_deterministic");
         let Some((device, queue)) = try_gpu_test_device() else {
             eprintln!("Skipping sorted_blend_equal_depth_tie_break_is_deterministic: no adapter");
             return;
@@ -15114,6 +15692,7 @@ mod visual_tests {
 
     #[test]
     fn cleanup_removes_despawned_entity_resources() {
+        let _gpu_check = gpu_check_begin("renderer::cleanup_removes_despawned_entity_resources");
         let Some((device, _queue)) = shared_gpu_test_device() else {
             eprintln!("skipping cleanup test: no GPU adapter/device available");
             return;
@@ -15191,6 +15770,7 @@ mod visual_tests {
 
     #[test]
     fn cleanup_preserves_active_resources() {
+        let _gpu_check = gpu_check_begin("renderer::cleanup_preserves_active_resources");
         let Some((device, _queue)) = shared_gpu_test_device() else {
             eprintln!("skipping cleanup test: no GPU adapter/device available");
             return;
@@ -15256,6 +15836,7 @@ mod visual_tests {
 
     #[test]
     fn cleanup_mass_despawn_removes_all() {
+        let _gpu_check = gpu_check_begin("renderer::cleanup_mass_despawn_removes_all");
         let Some((device, _queue)) = shared_gpu_test_device() else {
             eprintln!("skipping cleanup test: no GPU adapter/device available");
             return;
@@ -15341,6 +15922,7 @@ mod visual_tests {
 
     #[test]
     fn cleanup_no_stale_entries_is_noop() {
+        let _gpu_check = gpu_check_begin("renderer::cleanup_no_stale_entries_is_noop");
         let Some((device, _queue)) = shared_gpu_test_device() else {
             eprintln!("skipping cleanup test: no GPU adapter/device available");
             return;
@@ -15397,6 +15979,9 @@ mod visual_tests {
 
     #[test]
     fn cleanup_preserves_preview_sentinel_when_no_entities_are_alive() {
+        let _gpu_check = gpu_check_begin(
+            "renderer::cleanup_preserves_preview_sentinel_when_no_entities_are_alive",
+        );
         let Some((device, _queue)) = shared_gpu_test_device() else {
             eprintln!("skipping cleanup test: no GPU adapter/device available");
             return;
@@ -15517,6 +16102,7 @@ mod visual_tests {
 
     #[test]
     fn resolver_imported_material_renders() {
+        let _gpu_check = gpu_check_begin("renderer::resolver_imported_material_renders");
         // Matrix #20: payloads produced by the real ImportPipeline
         // (MeshData/MaterialData/TextureData) go through the Phase-2
         // production constructors and render red-dominant.
@@ -15586,6 +16172,8 @@ mod visual_tests {
     /// mark_stale, and clear on remove).
     #[test]
     fn create_mesh_asset_split_sizes_match_buffers_and_registry() {
+        let _gpu_check =
+            gpu_check_begin("renderer::create_mesh_asset_split_sizes_match_buffers_and_registry");
         let Some((device, _queue)) = try_gpu_test_device() else {
             eprintln!("skipping mesh split size test: no GPU adapter/device available");
             return;
@@ -15704,6 +16292,7 @@ mod visual_tests {
 
     #[test]
     fn resolver_imported_alpha_mask_shadow() {
+        let _gpu_check = gpu_check_begin("renderer::resolver_imported_alpha_mask_shadow");
         // Matrix #21: an imported Mask material rendered through the
         // production bind group in the vs_shadow_uv harness: opaque
         // texels cast, transparent texels discard, and the same
@@ -19255,6 +19844,24 @@ impl Renderer {
             model_buffers: self.model_buffers_total,
             instances: self.instance_buffer_report(),
         }
+    }
+
+    /// P5.7.3 diagnostic accessors for the GPU asset churn benchmark.
+    /// O(1) container lengths only; no behavior change.
+    pub(crate) fn diagnostic_resolution_cache_len(&self) -> usize {
+        self.resolution_cache.len()
+    }
+
+    pub(crate) fn diagnostic_resolution_cache_negative_len(&self) -> usize {
+        self.resolution_cache.negative_len()
+    }
+
+    pub(crate) fn diagnostic_unloaded_tombstone_count(&self) -> usize {
+        self.unloaded_asset_ids.len()
+    }
+
+    pub(crate) fn diagnostic_model_transforms_len(&self) -> usize {
+        self.model_transforms.len()
     }
 
     /// Borrow the offscreen preview color target for egui registration.

@@ -47,6 +47,8 @@ fn main() -> Result<(), winit::error::EventLoopError> {
         let code = match mode.to_str() {
             Some("surface") => benchmark::run_p55_surface_validation_cli(),
             Some("fallback") => benchmark::run_p55_fallback_validation_cli(),
+            Some("churn") => benchmark::run_p55_churn_cli(),
+            Some("ramp-down") => benchmark::run_p55_ramp_down_cli(),
             _ => benchmark::run_p55_baseline_cli(),
         };
         std::process::exit(code);
