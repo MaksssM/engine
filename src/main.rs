@@ -21,6 +21,7 @@ mod frustum;
 mod gltf_importer;
 mod icons;
 mod input;
+mod p574_validation;
 mod performance;
 mod performance_graph;
 mod project_paths;
@@ -39,6 +40,18 @@ mod viewport;
 pub use crate::assets::AssetData;
 
 fn main() -> Result<(), winit::error::EventLoopError> {
+    // P5.7.4 Stage B: separate main-thread delete-lifecycle validation CLI.
+    if std::env::var_os("P574_BASELINE").as_deref()
+        == Some(std::ffi::OsStr::new("delete-integration"))
+    {
+        std::process::exit(p574_validation::run_cli());
+    }
+    // P5.7.4 Stage C: separate main-thread draw-suppression/recovery CLI.
+    if std::env::var_os("P574_BASELINE").as_deref()
+        == Some(std::ffi::OsStr::new("draw-suppression"))
+    {
+        std::process::exit(p574_validation::run_draw_suppression_cli());
+    }
     // P5.5.0/P5.5.3: real-GPU benchmark/validation modes on the main thread
     // (winit requires it). P55_BASELINE=surface selects the production main
     // surface path; P55_BASELINE=fallback runs injected fallback checks;

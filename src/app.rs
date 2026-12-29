@@ -78,7 +78,7 @@ fn init_logging() {
 }
 
 #[derive(Default)]
-struct EngineApp {
+pub(crate) struct EngineApp {
     window: Option<Arc<Window>>,
     window_id: Option<WindowId>,
     renderer: Option<Renderer>,
@@ -121,21 +121,25 @@ struct EngineApp {
     applied_vsync: Option<bool>,
 }
 
-impl ApplicationHandler for EngineApp {
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::Init) {
-            info!("starting engine");
-        }
+impl EngineApp {
+    /// P5.7.4 validation seam: create the production EngineApp state from an
+    /// existing hidden main-thread window. It runs the same init path as
+    /// `resumed`; `update()` remains the only frame loop implementation.
+    pub(crate) fn new_p574_validation(
+        window: Window,
+        project_paths: crate::project_paths::ProjectPaths,
+    ) -> Self {
+        let mut app = EngineApp {
+            project_paths: Some(project_paths),
+            ..Default::default()
+        };
+        app.initialize_with_window(window);
+        app
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-
-        let attributes = Window::default_attributes().with_title("Rust Engine");
-        match event_loop.create_window(attributes) {
-            Ok(window) => {
+    fn initialize_with_window(&mut self, window: Window) {
+        {
+            {
                 init_core_resources(&mut self.ecs.world);
                 self.ecs
                     .world
@@ -293,6 +297,25 @@ impl ApplicationHandler for EngineApp {
                     Err(error) => warn!(?error, "failed to create renderer"),
                 }
             }
+        }
+    }
+}
+
+impl ApplicationHandler for EngineApp {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::Init) {
+            info!("starting engine");
+        }
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let attributes = Window::default_attributes().with_title("Rust Engine");
+        match event_loop.create_window(attributes) {
+            Ok(window) => self.initialize_with_window(window),
             Err(error) => warn!(?error, "failed to create window"),
         }
     }
@@ -1180,6 +1203,2546 @@ impl EngineApp {
             }
         }
     }
+}
+
+fn p574_spawn_mesh_entity(
+    app: &mut EngineApp,
+    name: &str,
+    mesh_path: String,
+    material_path: String,
+) -> bevy_ecs::entity::Entity {
+    use crate::core::components::{MeshFilter, MeshRenderer};
+    app.ecs
+        .world
+        .spawn((
+            crate::ecs::Name(name.to_string()),
+            crate::transform::Transform::default(),
+            crate::transform::GlobalTransform::default(),
+            MeshFilter { mesh_path },
+            MeshRenderer {
+                material_path,
+                ..Default::default()
+            },
+        ))
+        .id()
+}
+
+/// P5.7.4 Stage B main-thread real-GPU validation. Uses the production
+/// `Editor::delete_content` / `Editor::reimport_asset_path` paths, the
+/// production pending unload queue, and the real `EngineApp::update()` frame
+/// (which runs `Editor::drain_gpu_unloads_to` before sync/cleanup/render).
+pub(crate) fn run_p574_delete_integration_checks(
+    app: &mut EngineApp,
+    reporter: &mut crate::p574_validation::ValidationReporter,
+    project_root: &std::path::Path,
+) {
+    use crate::asset_database::{AssetId, AssetType, CanonicalAssetRef, derive_sub_asset_id};
+    use crate::gltf_importer::{MaterialData, MeshData, TextureData};
+
+    macro_rules! require {
+        ($condition:expr, $($arg:tt)*) => {
+            if !$condition {
+                return Err(format!($($arg)*));
+            }
+        };
+    }
+
+    // Start one real production frame so startup-only state is settled.
+    app.update();
+    let (Some(renderer), Some(_editor)) = (app.renderer.as_ref(), app.editor.as_ref()) else {
+        reporter.fail(
+            "ENV-GPU",
+            "renderer/editor unavailable: GPU adapter creation failed",
+        );
+        return;
+    };
+    if let Some(info) = &renderer.adapter_info {
+        reporter.set_adapter(crate::p574_validation::AdapterRecord {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            vendor: info.vendor,
+            device: info.device,
+        });
+    }
+
+    // Dispose the startup scene renderables so only validation entities draw.
+    {
+        let world = &mut app.ecs.world;
+        let startup: Vec<bevy_ecs::entity::Entity> = world
+            .query::<(bevy_ecs::entity::Entity, &Renderable)>()
+            .iter(world)
+            .map(|(entity, _)| entity)
+            .collect();
+        for entity in startup {
+            world.despawn(entity);
+        }
+    }
+    app.update();
+
+    let baseline_registry_ids: Vec<AssetId> = app
+        .asset_context
+        .registry
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    let baseline_queue_len = app
+        .editor
+        .as_ref()
+        .map(|editor| editor.pending_gpu_unloads.len())
+        .unwrap_or(usize::MAX);
+    let baseline_gpu_live = app
+        .renderer
+        .as_ref()
+        .map(|renderer| renderer.gpu_memory_snapshot().registry);
+    let baseline_pending_model = app
+        .renderer
+        .as_ref()
+        .map(|renderer| renderer.diagnostic_pending_model_uploads_len())
+        .unwrap_or(usize::MAX);
+    let baseline_pending_material = app
+        .renderer
+        .as_ref()
+        .map(|renderer| renderer.diagnostic_pending_material_rebinds_len())
+        .unwrap_or(usize::MAX);
+    let baseline_model_transforms = app
+        .renderer
+        .as_ref()
+        .map(|renderer| renderer.diagnostic_model_transforms_len())
+        .unwrap_or(usize::MAX);
+    let baseline_resolution_cache = app
+        .renderer
+        .as_ref()
+        .map(|renderer| renderer.diagnostic_resolution_cache_len())
+        .unwrap_or(usize::MAX);
+    let baseline_tombstones = app
+        .renderer
+        .as_ref()
+        .map(|renderer| renderer.diagnostic_unloaded_tombstone_count())
+        .unwrap_or(usize::MAX);
+
+    let canonical_root = match project_root.canonicalize() {
+        Ok(root) => root,
+        Err(error) => {
+            reporter.fail(
+                "ENV-SETUP",
+                format!("cannot canonicalize fixture root: {error}"),
+            );
+            return;
+        }
+    };
+    let model_dir = canonical_root.join("assets").join("models");
+    let source = match crate::p574_validation::write_expanded_fixture(&model_dir) {
+        Ok(path) => path,
+        Err(error) => {
+            reporter.fail("ENV-SETUP", error);
+            return;
+        }
+    };
+    let relative = app
+        .project_paths
+        .as_ref()
+        .expect("validation project paths")
+        .project_relative(&source);
+    let relative_str = relative.to_string_lossy().replace('\\', "/");
+
+    let initial = match app.editor.as_mut().expect("editor").reimport_asset_path(
+        &source,
+        app.renderer.as_mut().expect("renderer"),
+        &mut app.asset_context,
+        app.asset_context_load_failed,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            reporter.fail(
+                "ENV-SETUP",
+                format!("initial production import failed: {error}"),
+            );
+            return;
+        }
+    };
+    let old_root = initial.asset_id;
+    let old_mesh_b = derive_sub_asset_id(old_root, "mesh", 1, Some(0));
+    let old_mat_b = derive_sub_asset_id(old_root, "material", 1, None);
+    let Some(old_tex) = initial.dependencies.iter().copied().find(|id| {
+        app.asset_context
+            .registry
+            .get(*id)
+            .is_some_and(|meta| meta.asset_type == AssetType::Texture)
+    }) else {
+        reporter.fail("ENV-SETUP", "imported fixture has no texture dependency");
+        return;
+    };
+    let mut old_deleted_ids: Vec<AssetId> = std::iter::once(old_root)
+        .chain(initial.dependencies.iter().copied())
+        .collect();
+    old_deleted_ids.sort_by_key(|id| id.0.as_u128());
+    old_deleted_ids.dedup();
+
+    let old_mesh_rev = app
+        .asset_context
+        .registry
+        .get(old_mesh_b)
+        .map(|m| m.revision);
+    let old_mat_rev = app
+        .asset_context
+        .registry
+        .get(old_mat_b)
+        .map(|m| m.revision);
+    let old_tex_rev = app.asset_context.registry.get(old_tex).map(|m| m.revision);
+    let old_mesh_epoch = app.asset_context.registry.lifecycle_epoch(old_mesh_b);
+    let old_mat_epoch = app.asset_context.registry.lifecycle_epoch(old_mat_b);
+    let old_tex_epoch = app.asset_context.registry.lifecycle_epoch(old_tex);
+    let old_mesh_data = app
+        .asset_context
+        .registry
+        .get_data::<MeshData>(old_mesh_b)
+        .cloned();
+    let old_mat_data = app
+        .asset_context
+        .registry
+        .get_data::<MaterialData>(old_mat_b)
+        .cloned();
+    let old_tex_data = app
+        .asset_context
+        .registry
+        .get_data::<TextureData>(old_tex)
+        .cloned();
+    if old_mesh_rev.is_none()
+        || old_mat_rev.is_none()
+        || old_tex_rev.is_none()
+        || old_mesh_epoch.is_none()
+        || old_mat_epoch.is_none()
+        || old_tex_epoch.is_none()
+        || old_mesh_data.is_none()
+        || old_mat_data.is_none()
+        || old_tex_data.is_none()
+    {
+        reporter.fail(
+            "ENV-SETUP",
+            "expanded fixture did not produce complete sub-asset payloads",
+        );
+        return;
+    }
+    let old_mesh_rev = old_mesh_rev.unwrap();
+    let old_mat_rev = old_mat_rev.unwrap();
+    let old_tex_rev = old_tex_rev.unwrap();
+    let old_mesh_epoch = old_mesh_epoch.unwrap();
+    let old_mat_epoch = old_mat_epoch.unwrap();
+    let old_tex_epoch = old_tex_epoch.unwrap();
+    let old_mesh_data = old_mesh_data.unwrap();
+    let old_mat_data = old_mat_data.unwrap();
+    let old_tex_data = old_tex_data.unwrap();
+
+    let old_mesh_a = derive_sub_asset_id(old_root, "mesh", 0, Some(0));
+    let old_mat_a = derive_sub_asset_id(old_root, "material", 0, None);
+    let direct_entity = p574_spawn_mesh_entity(
+        app,
+        "p574-direct-b",
+        CanonicalAssetRef::mesh_ref(&relative_str, 1, 0),
+        CanonicalAssetRef::material_ref(&relative_str, 1),
+    );
+    let textured_entity = p574_spawn_mesh_entity(
+        app,
+        "p574-direct-a",
+        CanonicalAssetRef::mesh_ref(&relative_str, 0, 0),
+        CanonicalAssetRef::material_ref(&relative_str, 0),
+    );
+    app.update();
+    {
+        let Some(renderer) = app.renderer.as_ref() else {
+            reporter.fail("ENV-SETUP", "renderer disappeared before upload check");
+            return;
+        };
+        if !renderer.diagnostic_mesh_live(old_mesh_b)
+            || !renderer.diagnostic_material_live(old_mat_b)
+            || !renderer.diagnostic_mesh_live(old_mesh_a)
+            || !renderer.diagnostic_material_live(old_mat_a)
+            || !renderer.diagnostic_texture_live(old_tex)
+        {
+            reporter.fail(
+                "ENV-SETUP",
+                format!(
+                    "production sync did not upload all imported assets (mesh_b={} mat_b={} mesh_a={} mat_a={} tex={} relative={:?})",
+                    renderer.diagnostic_mesh_live(old_mesh_b),
+                    renderer.diagnostic_material_live(old_mat_b),
+                    renderer.diagnostic_mesh_live(old_mesh_a),
+                    renderer.diagnostic_material_live(old_mat_a),
+                    renderer.diagnostic_texture_live(old_tex),
+                    relative_str
+                ),
+            );
+            return;
+        }
+    }
+    // Convert both to isolated direct Renderables (no MeshFilter/MeshRenderer)
+    // so post-unload draw calls prove the assets are gone, not fallback-rebound.
+    {
+        let world = &mut app.ecs.world;
+        for entity_id in [direct_entity, textured_entity] {
+            let mut entity = world.entity_mut(entity_id);
+            entity.remove::<crate::core::components::MeshFilter>();
+            entity.remove::<crate::core::components::MeshRenderer>();
+        }
+    }
+    app.update();
+    let pre_delete_draw_calls = app
+        .renderer
+        .as_ref()
+        .map(|renderer| renderer.frame_draw_calls)
+        .unwrap_or(0);
+    let mut expected_tombstone_count: Option<usize> = None;
+
+    reporter.run("D1_editor_delete_queue", || {
+        require!(
+            app.renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.diagnostic_mesh_live(old_mesh_b)),
+            "mesh must be live before Editor delete"
+        );
+        let editor = app.editor.as_mut().ok_or("editor missing")?;
+        editor.delete_content(
+            &source,
+            &mut app.asset_context,
+            app.asset_context_load_failed,
+        );
+        require!(
+            !source.exists(),
+            "delete_content did not remove the source file"
+        );
+        require!(
+            editor.pending_gpu_unloads.len() == old_deleted_ids.len(),
+            "pending_gpu_unloads len {} != deleted ids {}",
+            editor.pending_gpu_unloads.len(),
+            old_deleted_ids.len()
+        );
+        for id in &old_deleted_ids {
+            require!(
+                editor.pending_gpu_unloads.contains(*id),
+                "deleted id {id} was not queued by Editor::delete_content"
+            );
+            require!(
+                !app.asset_context.registry.contains(*id),
+                "deleted id {id} still present in AssetRegistry"
+            );
+        }
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            renderer.diagnostic_mesh_live(old_mesh_b),
+            "Renderer unloaded the mesh before the App drain ran"
+        );
+        require!(
+            !renderer.diagnostic_asset_tombstoned(old_mesh_b),
+            "mesh tombstoned before the App drain ran"
+        );
+        Ok(())
+    });
+
+    reporter.run("D2_app_drain_renderer_unload", || {
+        app.update();
+        require!(
+            app.editor
+                .as_ref()
+                .is_some_and(|editor| editor.pending_gpu_unloads.len() == 0),
+            "App drain did not empty pending_gpu_unloads"
+        );
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_mesh_live(old_mesh_b),
+            "mesh manager still owns the deleted mesh after App drain"
+        );
+        require!(
+            !renderer.diagnostic_material_live(old_mat_b),
+            "material manager still owns the deleted material after App drain"
+        );
+        require!(
+            !renderer.diagnostic_texture_live(old_tex),
+            "texture manager still owns the deleted texture after App drain"
+        );
+        for id in [old_mesh_b, old_mat_b, old_mesh_a, old_mat_a, old_tex] {
+            require!(
+                renderer.diagnostic_asset_tombstoned(id),
+                "Renderer::unload_asset did not tombstone GPU-owned asset {id}"
+            );
+        }
+        let tombstone_count = renderer.diagnostic_unloaded_tombstone_count();
+        require!(
+            tombstone_count >= baseline_tombstones + 5,
+            "unexpected tombstone count {} after unloading 5 GPU-owned assets",
+            tombstone_count
+        );
+        expected_tombstone_count = Some(tombstone_count);
+        require!(
+            renderer.frame_draw_calls == 0,
+            "deleted direct Renderable still drew (frame_draw_calls={})",
+            renderer.frame_draw_calls
+        );
+        require!(
+            renderer.diagnostic_pending_model_uploads_len() == 0
+                && renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "pending upload/rebind work left after drain"
+        );
+        Ok(())
+    });
+
+    reporter.run("D3_cleanup_next_frame", || {
+        app.update();
+        require!(
+            app.editor
+                .as_ref()
+                .is_some_and(|editor| editor.pending_gpu_unloads.len() == 0),
+            "pending queue not empty on next frame"
+        );
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_mesh_live(old_mesh_b)
+                && !renderer.diagnostic_material_live(old_mat_b)
+                && !renderer.diagnostic_texture_live(old_tex),
+            "deleted resources reappeared on the next frame"
+        );
+        require!(
+            renderer.diagnostic_asset_tombstoned(old_mesh_b),
+            "tombstone lost on the next frame"
+        );
+        require!(
+            renderer.frame_draw_calls == 0,
+            "next frame drew the deleted direct Renderable (frame_draw_calls={})",
+            renderer.frame_draw_calls
+        );
+        require!(
+            renderer.diagnostic_pending_model_uploads_len() == 0
+                && renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "cleanup left pending work"
+        );
+        Ok(())
+    });
+
+    reporter.run("D4_late_upload_rejected", || {
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let mesh_handle = renderer.upload_mesh_for_lifecycle(
+            old_mesh_b,
+            old_mesh_rev,
+            old_mesh_epoch,
+            &old_mesh_data,
+        );
+        require!(
+            mesh_handle == renderer.cube_mesh(),
+            "late old-lifecycle mesh upload was not rejected with fallback"
+        );
+        let mat_handle = renderer.upload_material_for_lifecycle(
+            old_mat_b,
+            old_mat_rev,
+            old_mat_epoch,
+            &old_mat_data,
+        );
+        require!(
+            mat_handle == renderer.cube_material(),
+            "late old-lifecycle material upload was not rejected with fallback"
+        );
+        let texture_result = renderer.upload_texture_for_lifecycle(
+            old_tex,
+            old_tex_rev,
+            old_tex_epoch,
+            &old_tex_data,
+        );
+        require!(
+            texture_result.is_err(),
+            "late old-lifecycle texture upload was accepted"
+        );
+        require!(
+            !renderer.diagnostic_mesh_live(old_mesh_b)
+                && !renderer.diagnostic_material_live(old_mat_b)
+                && !renderer.diagnostic_texture_live(old_tex),
+            "late upload resurrected a deleted manager entry"
+        );
+        let snapshot = renderer.gpu_memory_snapshot();
+        require!(
+            snapshot.uploaded_meshes > 0,
+            "expected prior mesh upload counter to exist"
+        );
+        Ok(())
+    });
+
+    reporter.run("D9_manager_registry_pending_baseline", || {
+        let registry_ids: Vec<AssetId> = app
+            .asset_context
+            .registry
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        require!(
+            registry_ids == baseline_registry_ids,
+            "AssetRegistry ids {:?} != baseline {:?}",
+            registry_ids,
+            baseline_registry_ids
+        );
+        let editor = app.editor.as_ref().ok_or("editor missing")?;
+        require!(
+            editor.pending_gpu_unloads.len() == baseline_queue_len,
+            "pending queue len {} != baseline {}",
+            editor.pending_gpu_unloads.len(),
+            baseline_queue_len
+        );
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        let gpu_live = renderer.gpu_memory_snapshot().registry;
+        require!(
+            Some(gpu_live) == baseline_gpu_live,
+            "GPU live totals {:?} != baseline {:?}",
+            gpu_live,
+            baseline_gpu_live
+        );
+        require!(
+            renderer.diagnostic_pending_model_uploads_len() == baseline_pending_model
+                && renderer.diagnostic_pending_material_rebinds_len() == baseline_pending_material
+                && renderer.diagnostic_model_transforms_len() == baseline_model_transforms
+                && renderer.diagnostic_resolution_cache_len() == baseline_resolution_cache,
+            "pending/model/resolution baseline mismatch"
+        );
+        require!(
+            expected_tombstone_count
+                .is_some_and(|expected| renderer.diagnostic_unloaded_tombstone_count() == expected),
+            "tombstone count {} != observed unload tombstone count {:?}",
+            renderer.diagnostic_unloaded_tombstone_count(),
+            expected_tombstone_count
+        );
+        Ok(())
+    });
+
+    reporter.run("D5_failed_delete_no_queue", || {
+        let missing = model_dir.join("p574_missing_source.gltf");
+        let queue_before = app
+            .editor
+            .as_ref()
+            .map(|editor| editor.pending_gpu_unloads.len());
+        let registry_before = app.asset_context.registry.len();
+        let tombstones_before = app
+            .renderer
+            .as_ref()
+            .map(|renderer| renderer.diagnostic_unloaded_tombstone_count());
+        let editor = app.editor.as_mut().ok_or("editor missing")?;
+        editor.delete_content(
+            &missing,
+            &mut app.asset_context,
+            app.asset_context_load_failed,
+        );
+        require!(
+            Some(editor.pending_gpu_unloads.len()) == queue_before,
+            "failed delete changed the pending unload queue"
+        );
+        require!(
+            app.asset_context.registry.len() == registry_before,
+            "failed delete changed AssetRegistry length"
+        );
+        require!(
+            app.renderer
+                .as_ref()
+                .map(|renderer| renderer.diagnostic_unloaded_tombstone_count())
+                == tombstones_before,
+            "failed delete changed tombstone count"
+        );
+        Ok(())
+    });
+
+    // --- Shrink -> unload -> expand lifecycle regression (D6/D7/D8/D10). ---
+    let expanded2 = match crate::p574_validation::write_expanded_fixture(&model_dir) {
+        Ok(path) => path,
+        Err(error) => {
+            reporter.fail("ENV-SETUP", error);
+            return;
+        }
+    };
+    let second = match app.editor.as_mut().expect("editor").reimport_asset_path(
+        &expanded2,
+        app.renderer.as_mut().expect("renderer"),
+        &mut app.asset_context,
+        app.asset_context_load_failed,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            reporter.fail(
+                "ENV-SETUP",
+                format!("second production import failed: {error}"),
+            );
+            return;
+        }
+    };
+    let root2 = second.asset_id;
+    let mesh_a = derive_sub_asset_id(root2, "mesh", 0, Some(0));
+    let mat_a = derive_sub_asset_id(root2, "material", 0, None);
+    let mesh_b = derive_sub_asset_id(root2, "mesh", 1, Some(0));
+    let mat_b = derive_sub_asset_id(root2, "material", 1, None);
+    let Some(tex_id) = second.dependencies.iter().copied().find(|id| {
+        app.asset_context
+            .registry
+            .get(*id)
+            .is_some_and(|meta| meta.asset_type == AssetType::Texture)
+    }) else {
+        reporter.fail("ENV-SETUP", "second fixture has no texture dependency");
+        return;
+    };
+    let old_mesh_epoch_b = app.asset_context.registry.lifecycle_epoch(mesh_b);
+    let old_mat_epoch_b = app.asset_context.registry.lifecycle_epoch(mat_b);
+    let old_tex_epoch_b = app.asset_context.registry.lifecycle_epoch(tex_id);
+    let old_mesh_rev_b = app.asset_context.registry.get(mesh_b).map(|m| m.revision);
+    let old_mat_rev_b = app.asset_context.registry.get(mat_b).map(|m| m.revision);
+    let mesh_b_data = app
+        .asset_context
+        .registry
+        .get_data::<MeshData>(mesh_b)
+        .cloned();
+    let mat_b_data = app
+        .asset_context
+        .registry
+        .get_data::<MaterialData>(mat_b)
+        .cloned();
+    if old_mesh_epoch_b.is_none()
+        || old_mat_epoch_b.is_none()
+        || old_tex_epoch_b.is_none()
+        || old_mesh_rev_b.is_none()
+        || old_mat_rev_b.is_none()
+        || mesh_b_data.is_none()
+        || mat_b_data.is_none()
+    {
+        reporter.fail("ENV-SETUP", "second expanded fixture payloads incomplete");
+        return;
+    }
+    let old_mesh_epoch_b = old_mesh_epoch_b.unwrap();
+    let old_mat_epoch_b = old_mat_epoch_b.unwrap();
+    let old_tex_epoch_b = old_tex_epoch_b.unwrap();
+    let old_mesh_rev_b = old_mesh_rev_b.unwrap();
+    let old_mat_rev_b = old_mat_rev_b.unwrap();
+    let mesh_b_data = mesh_b_data.unwrap();
+    let mat_b_data = mat_b_data.unwrap();
+
+    let entity_a = p574_spawn_mesh_entity(
+        app,
+        "p574-a",
+        CanonicalAssetRef::mesh_ref(&relative_str, 0, 0)
+            .as_str()
+            .to_string(),
+        CanonicalAssetRef::material_ref(&relative_str, 0)
+            .as_str()
+            .to_string(),
+    );
+    let entity_b = p574_spawn_mesh_entity(
+        app,
+        "p574-b",
+        CanonicalAssetRef::mesh_ref(&relative_str, 1, 0)
+            .as_str()
+            .to_string(),
+        CanonicalAssetRef::material_ref(&relative_str, 1)
+            .as_str()
+            .to_string(),
+    );
+    app.update();
+    {
+        let Some(renderer) = app.renderer.as_ref() else {
+            reporter.fail("ENV-SETUP", "renderer disappeared before shrink setup");
+            return;
+        };
+        if !renderer.diagnostic_mesh_live(mesh_b)
+            || !renderer.diagnostic_material_live(mat_b)
+            || !renderer.diagnostic_texture_live(tex_id)
+        {
+            reporter.fail("ENV-SETUP", "shrink setup assets were not uploaded");
+            return;
+        }
+    }
+
+    reporter.run("D6_shrink_dropped_subassets", || {
+        let _ = crate::p574_validation::write_shrunk_fixture(&model_dir)?;
+        let result = app
+            .editor
+            .as_mut()
+            .ok_or("editor missing")?
+            .reimport_asset_path(
+                &expanded2,
+                app.renderer.as_mut().ok_or("renderer missing")?,
+                &mut app.asset_context,
+                app.asset_context_load_failed,
+            )
+            .map_err(|error| format!("shrink reimport failed: {error}"))?;
+        require!(
+            result.asset_id == root2,
+            "shrink reimport changed the model root id"
+        );
+        let editor = app.editor.as_ref().ok_or("editor missing")?;
+        require!(
+            editor.pending_gpu_unloads.contains(mesh_b)
+                && editor.pending_gpu_unloads.contains(mat_b),
+            "shrink reimport did not queue dropped MeshB/MatB"
+        );
+        require!(
+            !editor.pending_gpu_unloads.contains(root2)
+                && !editor.pending_gpu_unloads.contains(mesh_a)
+                && !editor.pending_gpu_unloads.contains(mat_a),
+            "shrink reimport queued a surviving asset"
+        );
+        require!(
+            !app.asset_context.registry.contains(mesh_b)
+                && !app.asset_context.registry.contains(mat_b),
+            "dropped assets still registered after shrink"
+        );
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            renderer.diagnostic_mesh_live(mesh_b),
+            "dropped mesh was unloaded before the App drain"
+        );
+        app.update();
+        require!(
+            app.editor
+                .as_ref()
+                .is_some_and(|editor| editor.pending_gpu_unloads.len() == 0),
+            "App drain did not empty shrink unload queue"
+        );
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_mesh_live(mesh_b) && !renderer.diagnostic_material_live(mat_b),
+            "dropped sub-assets still live in managers after App drain"
+        );
+        require!(
+            renderer.diagnostic_asset_tombstoned(mesh_b)
+                && renderer.diagnostic_asset_tombstoned(mat_b),
+            "dropped sub-assets were not tombstoned"
+        );
+        require!(
+            renderer.diagnostic_mesh_live(mesh_a)
+                && renderer.diagnostic_material_live(mat_a)
+                && renderer.diagnostic_texture_live(tex_id),
+            "surviving MeshA/MatA/texture lost after shrink"
+        );
+        Ok(())
+    });
+
+    let new_mesh_epoch_b = app.asset_context.registry.lifecycle_epoch(mesh_b);
+    let new_mat_epoch_b = app.asset_context.registry.lifecycle_epoch(mat_b);
+    let new_mesh_rev_b = app.asset_context.registry.get(mesh_b).map(|m| m.revision);
+    let new_mat_rev_b = app.asset_context.registry.get(mat_b).map(|m| m.revision);
+
+    reporter.run("D7_expand_new_lifecycle_not_blocked", || {
+        let _ = crate::p574_validation::write_expanded_fixture(&model_dir)?;
+        let result = app
+            .editor
+            .as_mut()
+            .ok_or("editor missing")?
+            .reimport_asset_path(
+                &expanded2,
+                app.renderer.as_mut().ok_or("renderer missing")?,
+                &mut app.asset_context,
+                app.asset_context_load_failed,
+            )
+            .map_err(|error| format!("expand reimport failed: {error}"))?;
+        require!(result.asset_id == root2, "expand changed the model root id");
+        require!(
+            app.asset_context.registry.contains(mesh_b)
+                && app.asset_context.registry.contains(mat_b),
+            "expand did not restore deterministic MeshB/MatB ids"
+        );
+        let new_mesh_epoch = app.asset_context.registry.lifecycle_epoch(mesh_b);
+        let new_mat_epoch = app.asset_context.registry.lifecycle_epoch(mat_b);
+        require!(
+            new_mesh_epoch.is_some_and(|epoch| epoch > old_mesh_epoch_b)
+                && new_mat_epoch.is_some_and(|epoch| epoch > old_mat_epoch_b),
+            "expand did not mint a larger lifecycle epoch: {:?}/{:?}",
+            new_mesh_epoch,
+            new_mat_epoch
+        );
+        require!(
+            app.asset_context.registry.get(mesh_b).map(|m| m.revision) == Some(old_mesh_rev_b)
+                && app.asset_context.registry.get(mat_b).map(|m| m.revision) == Some(old_mat_rev_b),
+            "expanded deterministic content revision changed unexpectedly"
+        );
+        let editor = app.editor.as_ref().ok_or("editor missing")?;
+        require!(
+            !editor.pending_gpu_unloads.contains(mesh_b)
+                && !editor.pending_gpu_unloads.contains(mat_b),
+            "expand queued recreated assets for unload"
+        );
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            renderer.diagnostic_asset_tombstoned(mesh_b),
+            "expand unexpectedly erased the old tombstone"
+        );
+        app.update();
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            renderer.diagnostic_mesh_live(mesh_b)
+                && renderer.diagnostic_material_live(mat_b)
+                && renderer.diagnostic_texture_live(tex_id),
+            "production sync did not upload the new expand lifecycle"
+        );
+        let world = &app.ecs.world;
+        let renderable = world
+            .get::<Renderable>(entity_b)
+            .ok_or("expand entity has no Renderable")?;
+        require!(
+            renderable.mesh.asset_id() == mesh_b,
+            "Renderable mesh handle did not bind recreated MeshB"
+        );
+        // Old lifecycle upload after new lifecycle is live stays rejected.
+        let new_epoch = new_mesh_epoch.unwrap();
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let rejected = renderer.upload_mesh_for_lifecycle(
+            mesh_b,
+            old_mesh_rev_b,
+            old_mesh_epoch_b,
+            &mesh_b_data,
+        );
+        require!(
+            rejected == renderer.cube_mesh(),
+            "old lifecycle late upload was accepted after expand"
+        );
+        require!(
+            renderer.diagnostic_mesh_live(mesh_b),
+            "old late upload removed the new live mesh"
+        );
+        let accepted =
+            renderer.upload_mesh_for_lifecycle(mesh_b, old_mesh_rev_b, new_epoch, &mesh_b_data);
+        require!(
+            accepted != renderer.cube_mesh() && accepted.asset_id() == mesh_b,
+            "new lifecycle upload was rejected by the old tombstone"
+        );
+        Ok(())
+    });
+
+    reporter.run("D8_failed_reimport_rollback", || {
+        crate::p574_validation::write_corrupt_fixture(&expanded2)?;
+        let mut registry_ids_before: Vec<AssetId> = app
+            .asset_context
+            .registry
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        registry_ids_before.sort_by_key(|id| id.0.as_u128());
+        let mesh_rev_before = app.asset_context.registry.get(mesh_b).map(|m| m.revision);
+        let mesh_epoch_before = app.asset_context.registry.lifecycle_epoch(mesh_b);
+        let tomb_before = app
+            .renderer
+            .as_ref()
+            .map(|renderer| renderer.diagnostic_unloaded_tombstone_count());
+        let result = app
+            .editor
+            .as_mut()
+            .ok_or("editor missing")?
+            .reimport_asset_path(
+                &expanded2,
+                app.renderer.as_mut().ok_or("renderer missing")?,
+                &mut app.asset_context,
+                app.asset_context_load_failed,
+            );
+        require!(result.is_err(), "corrupt reimport unexpectedly succeeded");
+        let mut registry_ids_after: Vec<AssetId> = app
+            .asset_context
+            .registry
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        registry_ids_after.sort_by_key(|id| id.0.as_u128());
+        require!(
+            registry_ids_after == registry_ids_before,
+            "failed reimport changed AssetRegistry"
+        );
+        require!(
+            app.asset_context.registry.get(mesh_b).map(|m| m.revision) == mesh_rev_before,
+            "failed reimport changed the surviving content revision"
+        );
+        // Rollback re-registers the pre-import snapshot through the public
+        // register path; the runtime-only lifecycle epoch may therefore mint a
+        // newer value, but it must never move backwards for a live resource.
+        require!(
+            app.asset_context
+                .registry
+                .lifecycle_epoch(mesh_b)
+                .is_some_and(|epoch| Some(epoch) >= mesh_epoch_before),
+            "failed reimport lost or rewound the surviving lifecycle epoch"
+        );
+        require!(
+            app.editor
+                .as_ref()
+                .is_some_and(|editor| editor.pending_gpu_unloads.len() == 0),
+            "failed reimport queued unload ids"
+        );
+        require!(
+            app.renderer
+                .as_ref()
+                .map(|renderer| renderer.diagnostic_unloaded_tombstone_count())
+                == tomb_before,
+            "failed reimport changed tombstones"
+        );
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            renderer.diagnostic_mesh_live(mesh_b)
+                && renderer.diagnostic_material_live(mat_b)
+                && renderer.diagnostic_texture_live(tex_id),
+            "failed reimport removed live GPU resources"
+        );
+        app.update();
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            renderer.diagnostic_mesh_live(mesh_b)
+                && renderer.diagnostic_material_live(mat_b)
+                && renderer.diagnostic_texture_live(tex_id),
+            "live resources lost on the frame after failed reimport"
+        );
+        Ok(())
+    });
+
+    reporter.run("D10_dependent_material_fallback", || {
+        // Detach the MeshA/MatA entity so App sync cannot legitimately re-upload
+        // the still-registered texture payload on the next frame; the unload
+        // itself must still rebind the surviving dependent material to fallback.
+        {
+            let world = &mut app.ecs.world;
+            let mut entity = world.entity_mut(entity_a);
+            entity.remove::<crate::core::components::MeshFilter>();
+            entity.remove::<crate::core::components::MeshRenderer>();
+        }
+        let editor = app.editor.as_mut().ok_or("editor missing")?;
+        editor.queue_gpu_unloads([tex_id]);
+        app.update();
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_texture_live(tex_id),
+            "dependent-material test texture stayed live after App drain"
+        );
+        require!(
+            renderer.diagnostic_material_live(mat_a) && renderer.diagnostic_material_live(mat_b),
+            "surviving materials were removed instead of rebound"
+        );
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "dependent material rebind stayed pending"
+        );
+        Ok(())
+    });
+
+    let _ = (
+        pre_delete_draw_calls,
+        old_tex_epoch_b,
+        mat_b_data,
+        new_mesh_epoch_b,
+        new_mat_epoch_b,
+        new_mesh_rev_b,
+        new_mat_rev_b,
+    );
+}
+
+fn p574_stage_c_mesh_data(name: &str) -> crate::gltf_importer::MeshData {
+    use crate::gltf_importer::{MeshBounds, MeshData, MeshVertex, PrimitiveType};
+    let corners = [
+        ([-0.5, -0.5, 0.0], [0.0, 0.0]),
+        ([0.5, -0.5, 0.0], [1.0, 0.0]),
+        ([0.5, 0.5, 0.0], [1.0, 1.0]),
+        ([-0.5, 0.5, 0.0], [0.0, 1.0]),
+    ];
+    MeshData {
+        vertices: corners
+            .into_iter()
+            .map(|(position, [u, v])| MeshVertex {
+                position,
+                normal: [0.0, 0.0, 1.0],
+                tex_coords: [u, v],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+            })
+            .collect(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        primitive_type: PrimitiveType::Triangles,
+        bounds: MeshBounds {
+            min: [-0.5, -0.5, 0.0],
+            max: [0.5, 0.5, 0.0],
+        },
+        name: name.to_string(),
+        material: None,
+    }
+}
+
+fn p574_stage_c_texture_data(name: &str, rgba: [u8; 4]) -> crate::gltf_importer::TextureData {
+    use crate::gltf_importer::{
+        TextureData, TextureFormat, TextureSamplerSettings, TextureSemantic,
+    };
+    let mut data = Vec::with_capacity(16);
+    for _ in 0..4 {
+        data.extend_from_slice(&rgba);
+    }
+    TextureData {
+        name: name.to_string(),
+        width: 2,
+        height: 2,
+        format: TextureFormat::Rgba8,
+        data,
+        is_srgb: true,
+        sampler: TextureSamplerSettings::default(),
+        semantic: Some(TextureSemantic::Color),
+    }
+}
+
+fn p574_stage_c_material_data(
+    name: &str,
+    texture: Option<crate::asset_database::AssetId>,
+    base_color: [f32; 4],
+) -> crate::gltf_importer::MaterialData {
+    use crate::gltf_importer::{AlphaMode, MaterialData, TextureRef};
+    MaterialData {
+        name: name.to_string(),
+        base_color_factor: base_color,
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        base_color_texture: texture.map(|texture_id| TextureRef {
+            texture_id,
+            tex_coord: 0,
+        }),
+        metallic_roughness_texture: None,
+        normal_texture: None,
+        occlusion_texture: None,
+        emissive_texture: None,
+        emissive_factor: [0.0; 3],
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        normal_scale: 1.0,
+        occlusion_strength: 1.0,
+    }
+}
+
+fn p574_stage_c_spawn_entity(
+    app: &mut EngineApp,
+    name: &str,
+    position: Vec3,
+    mesh: crate::assets::Handle<crate::renderer::MeshAsset>,
+    material: crate::assets::Handle<crate::renderer::MaterialAsset>,
+) -> bevy_ecs::entity::Entity {
+    let transform = Transform::from_translation(position);
+    let global = crate::transform::GlobalTransform(transform.matrix());
+    app.ecs
+        .world
+        .spawn((
+            crate::ecs::Name(name.to_string()),
+            transform,
+            global,
+            Renderable { mesh, material },
+            crate::core::components::MeshRenderer::default(),
+        ))
+        .id()
+}
+
+fn p574_stage_c_apply_main_camera(renderer: &mut Renderer) {
+    let camera = Camera3D::default();
+    let transform = crate::transform::GlobalTransform(
+        glam::Mat4::look_at_rh(Vec3::new(0.0, 1.5, 6.0), Vec3::ZERO, Vec3::Y).inverse(),
+    );
+    renderer.set_camera(&camera, &transform);
+}
+
+fn p574_stage_c_viewport_camera() -> crate::viewport::ViewportCamera {
+    crate::viewport::ViewportCamera {
+        position: Vec3::new(0.0, 1.5, 6.0),
+        target: Vec3::ZERO,
+        fov_y: 45.0_f32.to_radians(),
+        near: 0.1,
+        far: 100.0,
+        orthographic: false,
+        ortho_scale: 5.0,
+    }
+}
+
+fn p574_stage_c_render_main(
+    renderer: &mut Renderer,
+    snapshot: &RenderSnapshot,
+    targets: &[crate::asset_database::AssetId],
+) -> Result<crate::renderer::DrawDiagnosticReport, String> {
+    p574_stage_c_apply_main_camera(renderer);
+    renderer.update(snapshot, 0.0);
+    renderer.begin_draw_diagnostics(targets);
+    match renderer.render_scene(snapshot) {
+        Ok((frame, view)) => {
+            drop(view);
+            frame.present();
+        }
+        Err(error) => return Err(format!("render_scene failed: {error:?}")),
+    }
+    renderer
+        .take_draw_diagnostics()
+        .ok_or_else(|| "draw diagnostics were not captured after render_scene".to_string())
+}
+
+fn p574_stage_c_render_viewport(
+    renderer: &mut Renderer,
+    snapshot: &RenderSnapshot,
+    targets: &[crate::asset_database::AssetId],
+) -> Result<crate::renderer::DrawDiagnosticReport, String> {
+    p574_stage_c_apply_main_camera(renderer);
+    renderer.update(snapshot, 0.0);
+    renderer.begin_draw_diagnostics(targets);
+    let camera = p574_stage_c_viewport_camera();
+    let _view = renderer
+        .render_scene_to_viewport(snapshot, 320, 240, &camera, true)
+        .ok_or_else(|| "render_scene_to_viewport returned None".to_string())?;
+    renderer.take_draw_diagnostics().ok_or_else(|| {
+        "draw diagnostics were not captured after render_scene_to_viewport".to_string()
+    })
+}
+
+fn p574_stage_c_draws<'a>(
+    report: &'a crate::renderer::DrawDiagnosticReport,
+    path: crate::renderer::DrawDiagnosticPath,
+    material: crate::asset_database::AssetId,
+) -> impl Iterator<Item = &'a crate::renderer::DrawSubmissionDiagnostic> + 'a {
+    report
+        .submissions
+        .iter()
+        .filter(move |draw| draw.path == path && draw.material_id == material)
+}
+
+fn p574_stage_c_skips<'a>(
+    report: &'a crate::renderer::DrawDiagnosticReport,
+    path: crate::renderer::DrawDiagnosticPath,
+    material: crate::asset_database::AssetId,
+) -> impl Iterator<Item = &'a crate::renderer::DrawSkipDiagnostic> + 'a {
+    report
+        .skips
+        .iter()
+        .filter(move |skip| skip.path == path && skip.material_id == material)
+}
+
+struct P574StageCSetup {
+    r1_tex: crate::asset_database::AssetId,
+    r1_mat: crate::asset_database::AssetId,
+    r1_mesh: crate::asset_database::AssetId,
+    r1_mat_handle: crate::assets::Handle<crate::renderer::MaterialAsset>,
+    r1_mesh_handle: crate::assets::Handle<crate::renderer::MeshAsset>,
+    control_mat: crate::asset_database::AssetId,
+    control_mesh: crate::asset_database::AssetId,
+    control_mat_handle: crate::assets::Handle<crate::renderer::MaterialAsset>,
+    control_mesh_handle: crate::assets::Handle<crate::renderer::MeshAsset>,
+    r4_tex: crate::asset_database::AssetId,
+    r4_mat_a: crate::asset_database::AssetId,
+    r4_mat_b: crate::asset_database::AssetId,
+    r4_mesh: crate::asset_database::AssetId,
+    r4_mat_a_handle: crate::assets::Handle<crate::renderer::MaterialAsset>,
+    r4_mat_b_handle: crate::assets::Handle<crate::renderer::MaterialAsset>,
+    r4_mesh_handle: crate::assets::Handle<crate::renderer::MeshAsset>,
+    r5_mat: crate::asset_database::AssetId,
+    r5_mesh: crate::asset_database::AssetId,
+    r5_mat_handle: crate::assets::Handle<crate::renderer::MaterialAsset>,
+    r5_mesh_handle: crate::assets::Handle<crate::renderer::MeshAsset>,
+    r5_entity: bevy_ecs::entity::Entity,
+    r6_tex: crate::asset_database::AssetId,
+    r6_mat: crate::asset_database::AssetId,
+    r6_mesh: crate::asset_database::AssetId,
+    r6_mat_handle: crate::assets::Handle<crate::renderer::MaterialAsset>,
+    r6_mesh_handle: crate::assets::Handle<crate::renderer::MeshAsset>,
+    r6_entity: bevy_ecs::entity::Entity,
+}
+
+/// P5.7.4 Stage C main-thread real-GPU validation: production Main Surface
+/// and Viewport draw suppression, fallback recovery, shared-texture dependents,
+/// stale prepared snapshots and invalidation/replacement/deletion semantics.
+pub(crate) fn run_p574_draw_suppression_checks(
+    app: &mut EngineApp,
+    reporter: &mut crate::p574_validation::ValidationReporter,
+) {
+    use crate::asset_database::AssetId;
+    use crate::gltf_importer::AlphaMode;
+    use crate::renderer::{
+        DrawDiagnosticKind as DrawKind, DrawDiagnosticPath, DrawSkipReason, MaterialAsset,
+        material_drawable,
+    };
+
+    macro_rules! require {
+        ($condition:expr, $($arg:tt)*) => {
+            if !$condition {
+                return Err(format!($($arg)*));
+            }
+        };
+    }
+
+    // Start one real production frame so startup-only state is settled.
+    app.update();
+    if app.renderer.is_none() || app.editor.is_none() {
+        reporter.fail(
+            "ENV-GPU",
+            "renderer/editor unavailable: GPU adapter creation failed",
+        );
+        return;
+    }
+    if let Some(info) = app
+        .renderer
+        .as_ref()
+        .and_then(|renderer| renderer.adapter_info.as_ref())
+    {
+        reporter.set_adapter(crate::p574_validation::AdapterRecord {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            vendor: info.vendor,
+            device: info.device,
+        });
+    }
+
+    // Dispose the startup scene renderables so only validation entities draw.
+    {
+        let world = &mut app.ecs.world;
+        let startup: Vec<bevy_ecs::entity::Entity> = world
+            .query::<(bevy_ecs::entity::Entity, &Renderable)>()
+            .iter(world)
+            .map(|(entity, _)| entity)
+            .collect();
+        for entity in startup {
+            world.despawn(entity);
+        }
+    }
+    app.update();
+
+    reporter.run("C0_adapter_identity", || {
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        let info = renderer
+            .adapter_info
+            .as_ref()
+            .ok_or("adapter_info missing")?;
+        let backend = format!("{:?}", info.backend);
+        let device_type = format!("{:?}", info.device_type);
+        require!(
+            info.name.contains("RTX 5060 Ti"),
+            "unexpected adapter name {}",
+            info.name
+        );
+        require!(backend == "Vulkan", "unexpected backend {backend}");
+        require!(
+            device_type == "DiscreteGpu",
+            "unexpected device_type {device_type}"
+        );
+        require!(
+            info.vendor == 0x10de,
+            "unexpected vendor 0x{:04x}",
+            info.vendor
+        );
+        require!(
+            info.device == 0x2d04,
+            "unexpected device 0x{:04x}",
+            info.device
+        );
+        Ok(())
+    });
+
+    let r1_tex = AssetId::from_u64_pair(0xC574_0001, 0x1111);
+    let r1_mat = AssetId::from_u64_pair(0xC574_0002, 0x2222);
+    let r1_mesh = AssetId::from_u64_pair(0xC574_0005, 0x5555);
+    let control_mat = AssetId::from_u64_pair(0xC574_0004, 0x4444);
+    let control_mesh = AssetId::from_u64_pair(0xC574_0006, 0x6666);
+    let r4_tex = AssetId::from_u64_pair(0xC574_0010, 0x1010);
+    let r4_mat_a = AssetId::from_u64_pair(0xC574_0011, 0x1110);
+    let r4_mat_b = AssetId::from_u64_pair(0xC574_0012, 0x1210);
+    let r4_mesh = AssetId::from_u64_pair(0xC574_0013, 0x1310);
+    let r5_mat = AssetId::from_u64_pair(0xC574_0020, 0x2020);
+    let r5_mesh = AssetId::from_u64_pair(0xC574_0021, 0x2120);
+    let r6_tex = AssetId::from_u64_pair(0xC574_0030, 0x3030);
+    let r6_mat = AssetId::from_u64_pair(0xC574_0031, 0x3130);
+    let r6_mesh = AssetId::from_u64_pair(0xC574_0032, 0x3230);
+
+    let setup_result: Result<P574StageCSetup, String> = (|| {
+        let (
+            r1_mat_handle,
+            r1_mesh_handle,
+            control_mat_handle,
+            control_mesh_handle,
+            r4_mat_a_handle,
+            r4_mat_b_handle,
+            r4_mesh_handle,
+            r5_mat_handle,
+            r5_mesh_handle,
+            r6_mat_handle,
+            r6_mesh_handle,
+        ) = {
+            let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+            renderer
+                .upload_texture_for_lifecycle(
+                    r1_tex,
+                    1,
+                    1,
+                    &p574_stage_c_texture_data("r1 base", [255, 32, 32, 255]),
+                )
+                .map_err(|error| format!("R1 texture upload failed: {error}"))?;
+            let r1_mat_handle = renderer.upload_material_for_lifecycle(
+                r1_mat,
+                1,
+                1,
+                &p574_stage_c_material_data("r1 target", Some(r1_tex), [1.0, 1.0, 1.0, 1.0]),
+            );
+            let r1_mesh_handle =
+                renderer.upload_mesh_for_lifecycle(r1_mesh, 1, 1, &p574_stage_c_mesh_data("r1"));
+
+            let control_mat_handle = renderer.upload_material_for_lifecycle(
+                control_mat,
+                1,
+                5,
+                &p574_stage_c_material_data("control", None, [0.2, 0.9, 0.3, 1.0]),
+            );
+            let control_mesh_handle = renderer.upload_mesh_for_lifecycle(
+                control_mesh,
+                1,
+                5,
+                &p574_stage_c_mesh_data("control"),
+            );
+
+            renderer
+                .upload_texture_for_lifecycle(
+                    r4_tex,
+                    1,
+                    2,
+                    &p574_stage_c_texture_data("r4 shared", [32, 32, 255, 255]),
+                )
+                .map_err(|error| format!("R4 texture upload failed: {error}"))?;
+            let r4_mat_a_handle = renderer.upload_material_for_lifecycle(
+                r4_mat_a,
+                1,
+                2,
+                &p574_stage_c_material_data("r4 dependent A", Some(r4_tex), [0.8, 0.2, 0.2, 1.0]),
+            );
+            let r4_mat_b_handle = renderer.upload_material_for_lifecycle(
+                r4_mat_b,
+                1,
+                2,
+                &p574_stage_c_material_data("r4 dependent B", Some(r4_tex), [0.2, 0.2, 0.8, 1.0]),
+            );
+            let r4_mesh_handle =
+                renderer.upload_mesh_for_lifecycle(r4_mesh, 1, 2, &p574_stage_c_mesh_data("r4"));
+
+            let r5_mat_handle = renderer.upload_material_for_lifecycle(
+                r5_mat,
+                1,
+                3,
+                &p574_stage_c_material_data("r5 target", None, [0.8, 0.8, 0.2, 1.0]),
+            );
+            let r5_mesh_handle =
+                renderer.upload_mesh_for_lifecycle(r5_mesh, 1, 3, &p574_stage_c_mesh_data("r5"));
+
+            renderer
+                .upload_texture_for_lifecycle(
+                    r6_tex,
+                    1,
+                    4,
+                    &p574_stage_c_texture_data("r6 base", [255, 64, 32, 255]),
+                )
+                .map_err(|error| format!("R6 texture upload failed: {error}"))?;
+            let r6_mat_handle = renderer.upload_material_for_lifecycle(
+                r6_mat,
+                10,
+                4,
+                &p574_stage_c_material_data("r6 target", Some(r6_tex), [0.9, 0.1, 0.1, 1.0]),
+            );
+            let r6_mesh_handle =
+                renderer.upload_mesh_for_lifecycle(r6_mesh, 1, 4, &p574_stage_c_mesh_data("r6"));
+            (
+                r1_mat_handle,
+                r1_mesh_handle,
+                control_mat_handle,
+                control_mesh_handle,
+                r4_mat_a_handle,
+                r4_mat_b_handle,
+                r4_mesh_handle,
+                r5_mat_handle,
+                r5_mesh_handle,
+                r6_mat_handle,
+                r6_mesh_handle,
+            )
+        };
+
+        p574_stage_c_spawn_entity(
+            app,
+            "p574-c-r1-target",
+            Vec3::new(-1.2, 0.4, 0.0),
+            r1_mesh_handle,
+            r1_mat_handle,
+        );
+        // Second target object shares mesh + material, so one instanced
+        // draw_indexed must represent multiple objects in the batch.
+        p574_stage_c_spawn_entity(
+            app,
+            "p574-c-r1-target-b",
+            Vec3::new(-1.2, -0.05, 0.0),
+            r1_mesh_handle,
+            r1_mat_handle,
+        );
+        p574_stage_c_spawn_entity(
+            app,
+            "p574-c-control",
+            Vec3::new(1.2, 0.4, 0.0),
+            control_mesh_handle,
+            control_mat_handle,
+        );
+        p574_stage_c_spawn_entity(
+            app,
+            "p574-c-r4-a",
+            Vec3::new(-0.4, -0.4, 0.0),
+            r4_mesh_handle,
+            r4_mat_a_handle,
+        );
+        p574_stage_c_spawn_entity(
+            app,
+            "p574-c-r4-b",
+            Vec3::new(0.4, -0.4, 0.0),
+            r4_mesh_handle,
+            r4_mat_b_handle,
+        );
+        let r5_entity = p574_stage_c_spawn_entity(
+            app,
+            "p574-c-r5-target",
+            Vec3::new(-1.2, -0.5, 0.0),
+            r5_mesh_handle,
+            r5_mat_handle,
+        );
+        let r6_entity = p574_stage_c_spawn_entity(
+            app,
+            "p574-c-r6-target",
+            Vec3::new(1.2, -0.5, 0.0),
+            r6_mesh_handle,
+            r6_mat_handle,
+        );
+        Ok(P574StageCSetup {
+            r1_tex,
+            r1_mat,
+            r1_mesh,
+            r1_mat_handle,
+            r1_mesh_handle,
+            control_mat,
+            control_mesh,
+            control_mat_handle,
+            control_mesh_handle,
+            r4_tex,
+            r4_mat_a,
+            r4_mat_b,
+            r4_mesh,
+            r4_mat_a_handle,
+            r4_mat_b_handle,
+            r4_mesh_handle,
+            r5_mat,
+            r5_mesh,
+            r5_mat_handle,
+            r5_mesh_handle,
+            r5_entity,
+            r6_tex,
+            r6_mat,
+            r6_mesh,
+            r6_mat_handle,
+            r6_mesh_handle,
+            r6_entity,
+        })
+    })();
+    let setup = match setup_result {
+        Ok(setup) => setup,
+        Err(error) => {
+            reporter.fail("ENV-SETUP", error);
+            return;
+        }
+    };
+    let P574StageCSetup {
+        r1_tex,
+        r1_mat,
+        r1_mesh,
+        r1_mat_handle,
+        r1_mesh_handle: _,
+        control_mat,
+        control_mesh,
+        control_mat_handle: _,
+        control_mesh_handle: _,
+        r4_tex,
+        r4_mat_a,
+        r4_mat_b,
+        r4_mesh,
+        r4_mat_a_handle,
+        r4_mat_b_handle,
+        r4_mesh_handle: _,
+        r5_mat,
+        r5_mesh,
+        r5_mat_handle,
+        r5_mesh_handle,
+        r5_entity,
+        r6_tex,
+        r6_mat,
+        r6_mesh,
+        r6_mat_handle,
+        r6_mesh_handle,
+        r6_entity,
+    } = setup;
+    let mut r1_held_arc: Option<Arc<MaterialAsset>> = None;
+    let mut r4_held_arcs: Vec<Arc<MaterialAsset>> = Vec::new();
+    let mut r5_prepared_snapshot: Option<RenderSnapshot> = None;
+    let mut r6_prepared_snapshot: Option<RenderSnapshot> = None;
+
+    reporter.run("R1_baseline_main_draws_target_and_control", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r1_mat, control_mat];
+        let report = p574_stage_c_render_main(renderer, &snapshot, &targets)?;
+        let target_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, r1_mat).collect();
+        let target_skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, r1_mat).collect();
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        let control_skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            !target_draws.is_empty(),
+            "R1 baseline target did not reach Main draw_indexed; skips={target_skips:?}"
+        );
+        require!(
+            target_draws.iter().all(|draw| draw.kind == DrawKind::Instanced
+                && draw.material_id == r1_mat
+                && draw.mesh_id == r1_mesh
+                && draw.instances >= 1
+                && draw.material_lifecycle == Some(1)
+                && draw.mesh_lifecycle == Some(1)
+                && draw.material_revision == Some(1)
+                && draw.mesh_revision == Some(1)
+                && draw.material_texture_revision_0 == 1),
+            "R1 baseline target identity/lifecycle/revision mismatch: {target_draws:?}"
+        );
+        require!(
+            target_draws.iter().any(|draw| draw.instances >= 2),
+            "R1 baseline Main instanced batch did not carry multiple target objects: {target_draws:?}"
+        );
+        require!(target_skips.is_empty(), "R1 baseline target was skipped: {target_skips:?}");
+        require!(
+            control_draws.iter().any(|draw| draw.kind == DrawKind::Instanced
+                && draw.material_id == control_mat
+                && draw.mesh_id == control_mesh
+                && draw.instances >= 1
+                && draw.material_texture_revision_0 == 0),
+            "R1 baseline control did not draw on Main: {control_draws:?}"
+        );
+        require!(control_skips.is_empty(), "R1 baseline control was skipped: {control_skips:?}");
+        Ok(())
+    });
+
+    reporter.run("R2_baseline_viewport_draws_target_and_control", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r1_mat, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, &snapshot, &targets)?;
+        let target_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, r1_mat).collect();
+        let target_skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::Viewport, r1_mat).collect();
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(
+            !target_draws.is_empty(),
+            "R2 baseline target did not reach Viewport draw_indexed; skips={target_skips:?}"
+        );
+        require!(
+            target_draws.iter().all(|draw| draw.kind == DrawKind::Instanced
+                && draw.material_id == r1_mat
+                && draw.mesh_id == r1_mesh
+                && draw.instances >= 1
+                && draw.material_lifecycle == Some(1)
+                && draw.material_revision == Some(1)
+                && draw.material_texture_revision_0 == 1),
+            "R2 baseline target identity mismatch: {target_draws:?}"
+        );
+        require!(
+            target_draws.iter().any(|draw| draw.instances >= 2),
+            "R2 baseline Viewport instanced batch did not carry multiple target objects: {target_draws:?}"
+        );
+        require!(target_skips.is_empty(), "R2 baseline target was skipped: {target_skips:?}");
+        require!(
+            control_draws.iter().any(|draw| draw.kind == DrawKind::Instanced
+                && draw.material_id == control_mat
+                && draw.mesh_id == control_mesh
+                && draw.instances >= 1),
+            "R2 baseline control did not draw on Viewport: {control_draws:?}"
+        );
+        Ok(())
+    });
+
+    reporter.run("R1_held_arc_pending_rebind_state", || {
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let held = renderer
+            .material_assets
+            .get(r1_mat_handle)
+            .ok_or("R1 target material missing before held Arc")?;
+        r1_held_arc = Some(held);
+        {
+            let editor = app.editor.as_mut().ok_or("editor missing")?;
+            let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+            editor.queue_gpu_unloads([r1_tex]);
+            editor.drain_gpu_unloads_to(renderer);
+        }
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_texture_live(r1_tex),
+            "R1 texture stayed live after production unload drain"
+        );
+        require!(
+            renderer.diagnostic_material_live(r1_mat),
+            "R1 dependent material was removed instead of queued"
+        );
+        require!(
+            renderer.pending_material_rebinds.contains(&r1_mat_handle),
+            "R1 held Arc did not queue a pending material rebind"
+        );
+        require!(
+            !material_drawable(
+                &renderer.material_assets,
+                &renderer.pending_material_rebinds,
+                r1_mat_handle,
+            ),
+            "R1 production material_drawable is still true while pending"
+        );
+        require!(
+            renderer.diagnostic_material_live(control_mat),
+            "R1 independent control material disappeared"
+        );
+        Ok(())
+    });
+
+    reporter.run("R1_suppressed_main_draw", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r1_mat, control_mat];
+        let report = p574_stage_c_render_main(renderer, &snapshot, &targets)?;
+        let target_draws: Vec<_> = report
+            .submissions
+            .iter()
+            .filter(|draw| draw.material_id == r1_mat)
+            .collect();
+        let main_skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, r1_mat).collect();
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            target_draws.is_empty(),
+            "R1 pending target still submitted a draw on Main: {target_draws:?}"
+        );
+        require!(
+            main_skips
+                .iter()
+                .filter(|skip| skip.reason == DrawSkipReason::MaterialPendingRebind
+                    && skip.mesh_id == r1_mesh)
+                .count()
+                >= 2,
+            "R1 Main did not record pre-submission pending-rebind skips for both target objects: {main_skips:?}"
+        );
+        require!(
+            control_draws.iter().any(|draw| draw.material_id == control_mat
+                && draw.mesh_id == control_mesh
+                && draw.instances >= 1),
+            "R1 control did not draw on Main while target was suppressed"
+        );
+        Ok(())
+    });
+
+    reporter.run("R2_suppressed_viewport_draw", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r1_mat, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, &snapshot, &targets)?;
+        let target_draws: Vec<_> = report
+            .submissions
+            .iter()
+            .filter(|draw| draw.material_id == r1_mat)
+            .collect();
+        let viewport_skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::Viewport, r1_mat).collect();
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(
+            target_draws.is_empty(),
+            "R2 pending target still submitted a draw on Viewport: {target_draws:?}"
+        );
+        require!(
+            viewport_skips
+                .iter()
+                .filter(|skip| skip.reason == DrawSkipReason::MaterialPendingRebind
+                    && skip.mesh_id == r1_mesh)
+                .count()
+                >= 2,
+            "R2 Viewport did not record pre-submission pending-rebind skips for both target objects: {viewport_skips:?}"
+        );
+        require!(
+            control_draws.iter().any(|draw| draw.material_id == control_mat
+                && draw.mesh_id == control_mesh
+                && draw.instances >= 1),
+            "R2 control did not draw on Viewport while target was suppressed"
+        );
+        Ok(())
+    });
+
+    reporter.run("R3_rebind_completes_fallback", || {
+        drop(r1_held_arc.take());
+        let mut keys = Vec::new();
+        collect_renderable_gpu_keys_into(&mut app.ecs.world, &mut keys);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        renderer.process_gpu_cleanup(&keys);
+        require!(
+            !renderer.pending_material_rebinds.contains(&r1_mat_handle)
+                && renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "R3 production cleanup did not complete the pending fallback rebind"
+        );
+        require!(
+            !renderer.diagnostic_texture_live(r1_tex),
+            "R3 deleted texture is live again"
+        );
+        let material = renderer
+            .material_assets
+            .get_ref(r1_mat_handle)
+            .ok_or("R3 target material missing after fallback rebind")?;
+        require!(
+            material.texture_asset_ids[0] == Some(r1_tex),
+            "R3 target material lost its intended texture slot id"
+        );
+        require!(
+            material.texture_revisions[0] == 0,
+            "R3 fallback view was not installed (slot revision {})",
+            material.texture_revisions[0]
+        );
+        require!(
+            material.alpha_mode == AlphaMode::Opaque,
+            "R3 fallback rebind changed material semantics"
+        );
+        Ok(())
+    });
+
+    reporter.run("R3_recovery_main_draw_fallback", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r1_mat, control_mat];
+        let report = p574_stage_c_render_main(renderer, &snapshot, &targets)?;
+        let target_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, r1_mat).collect();
+        let target_skips: Vec<_> =
+            p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, r1_mat).collect();
+        require!(
+            !target_draws.is_empty(),
+            "R3 recovered target did not reach Main draw_indexed; skips={target_skips:?}"
+        );
+        require!(
+            target_draws.iter().all(|draw| draw.material_id == r1_mat
+                && draw.mesh_id == r1_mesh
+                && draw.instances >= 1
+                && draw.material_lifecycle == Some(1)
+                && draw.material_revision == Some(1)
+                && draw.material_texture_revision_0 == 0),
+            "R3 Main recovery did not draw with the fallback bind group revision: {target_draws:?}"
+        );
+        require!(
+            target_draws.iter().any(|draw| draw.instances >= 2),
+            "R3 Main recovery instanced batch did not carry both target objects: {target_draws:?}"
+        );
+        require!(
+            target_skips.is_empty(),
+            "R3 Main recovery target was skipped: {target_skips:?}"
+        );
+        Ok(())
+    });
+
+    reporter.run("R3_recovery_viewport_draw_fallback", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r1_mat, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, &snapshot, &targets)?;
+        let target_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, r1_mat).collect();
+        let target_skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::Viewport, r1_mat).collect();
+        require!(
+            !target_draws.is_empty(),
+            "R3 recovered target did not reach Viewport draw_indexed; skips={target_skips:?}"
+        );
+        require!(
+            target_draws.iter().all(|draw| draw.material_id == r1_mat
+                && draw.mesh_id == r1_mesh
+                && draw.instances >= 1
+                && draw.material_lifecycle == Some(1)
+                && draw.material_revision == Some(1)
+                && draw.material_texture_revision_0 == 0),
+            "R3 Viewport recovery did not draw with the fallback bind group revision: {target_draws:?}"
+        );
+        require!(
+            target_draws.iter().any(|draw| draw.instances >= 2),
+            "R3 Viewport recovery instanced batch did not carry both target objects: {target_draws:?}"
+        );
+        require!(target_skips.is_empty(), "R3 Viewport recovery target was skipped: {target_skips:?}");
+        Ok(())
+    });
+
+    reporter.run("R4_baseline_main_both_dependents", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r4_mat_a, r4_mat_b, control_mat];
+        let report = p574_stage_c_render_main(renderer, &snapshot, &targets)?;
+        for material in [r4_mat_a, r4_mat_b] {
+            let draws: Vec<_> =
+                p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, material).collect();
+            let skips: Vec<_> =
+                p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, material).collect();
+            require!(
+                !draws.is_empty(),
+                "R4 baseline Main dependent {material} did not draw; skips={skips:?}"
+            );
+            require!(
+                draws.iter().all(|draw| draw.mesh_id == r4_mesh
+                    && draw.instances >= 1
+                    && draw.material_lifecycle == Some(2)
+                    && draw.material_revision == Some(1)
+                    && draw.material_texture_revision_0 == 1),
+                "R4 baseline Main dependent {material} mismatch: {draws:?}"
+            );
+            require!(
+                skips.is_empty(),
+                "R4 baseline Main dependent {material} skipped: {skips:?}"
+            );
+        }
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R4 baseline Main control did not draw"
+        );
+        Ok(())
+    });
+
+    reporter.run("R4_baseline_viewport_both_dependents", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r4_mat_a, r4_mat_b, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, &snapshot, &targets)?;
+        for material in [r4_mat_a, r4_mat_b] {
+            let draws: Vec<_> =
+                p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, material).collect();
+            require!(
+                !draws.is_empty()
+                    && draws.iter().all(|draw| draw.mesh_id == r4_mesh
+                        && draw.instances >= 1
+                        && draw.material_lifecycle == Some(2)
+                        && draw.material_revision == Some(1)
+                        && draw.material_texture_revision_0 == 1),
+                "R4 baseline Viewport dependent {material} mismatch: {draws:?}"
+            );
+        }
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R4 baseline Viewport control did not draw"
+        );
+        Ok(())
+    });
+
+    reporter.run("R4_shared_texture_pending_all_dependents", || {
+        {
+            let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+            let held_a = renderer
+                .material_assets
+                .get(r4_mat_a_handle)
+                .ok_or("R4 dependent A missing before held Arc")?;
+            let held_b = renderer
+                .material_assets
+                .get(r4_mat_b_handle)
+                .ok_or("R4 dependent B missing before held Arc")?;
+            r4_held_arcs.push(held_a);
+            r4_held_arcs.push(held_b);
+        }
+        {
+            let editor = app.editor.as_mut().ok_or("editor missing")?;
+            let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+            editor.queue_gpu_unloads([r4_tex]);
+            editor.drain_gpu_unloads_to(renderer);
+        }
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_texture_live(r4_tex),
+            "R4 shared texture stayed live after unload drain"
+        );
+        require!(
+            renderer.diagnostic_material_live(r4_mat_a)
+                && renderer.diagnostic_material_live(r4_mat_b),
+            "R4 dependent materials were removed instead of queued"
+        );
+        require!(
+            renderer.pending_material_rebinds.contains(&r4_mat_a_handle)
+                && renderer.pending_material_rebinds.contains(&r4_mat_b_handle)
+                && renderer.diagnostic_pending_material_rebinds_len() == 2,
+            "R4 did not queue every held dependent material: pending={}",
+            renderer.diagnostic_pending_material_rebinds_len()
+        );
+        require!(
+            !material_drawable(
+                &renderer.material_assets,
+                &renderer.pending_material_rebinds,
+                r4_mat_a_handle
+            ) && !material_drawable(
+                &renderer.material_assets,
+                &renderer.pending_material_rebinds,
+                r4_mat_b_handle
+            ),
+            "R4 pending dependent materials remain production-drawable"
+        );
+        require!(
+            renderer.diagnostic_material_live(control_mat),
+            "R4 independent control material disappeared"
+        );
+        Ok(())
+    });
+
+    reporter.run("R4_pending_suppression_main", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r4_mat_a, r4_mat_b, control_mat];
+        let report = p574_stage_c_render_main(renderer, &snapshot, &targets)?;
+        for material in [r4_mat_a, r4_mat_b] {
+            let all_draws: Vec<_> = report
+                .submissions
+                .iter()
+                .filter(|draw| draw.material_id == material)
+                .collect();
+            let skips: Vec<_> =
+                p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, material).collect();
+            require!(
+                all_draws.is_empty(),
+                "R4 pending dependent {material} submitted a draw on Main: {all_draws:?}"
+            );
+            require!(
+                skips
+                    .iter()
+                    .any(|skip| skip.reason == DrawSkipReason::MaterialPendingRebind
+                        && skip.mesh_id == r4_mesh),
+                "R4 Main did not record pending-rebind skip for {material}: {skips:?}"
+            );
+        }
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R4 Main control did not draw while dependents were pending"
+        );
+        Ok(())
+    });
+
+    reporter.run("R4_pending_suppression_viewport", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r4_mat_a, r4_mat_b, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, &snapshot, &targets)?;
+        for material in [r4_mat_a, r4_mat_b] {
+            let all_draws: Vec<_> = report
+                .submissions
+                .iter()
+                .filter(|draw| draw.material_id == material)
+                .collect();
+            let skips: Vec<_> =
+                p574_stage_c_skips(&report, DrawDiagnosticPath::Viewport, material).collect();
+            require!(
+                all_draws.is_empty(),
+                "R4 pending dependent {material} submitted a draw on Viewport: {all_draws:?}"
+            );
+            require!(
+                skips
+                    .iter()
+                    .any(|skip| skip.reason == DrawSkipReason::MaterialPendingRebind
+                        && skip.mesh_id == r4_mesh),
+                "R4 Viewport did not record pending-rebind skip for {material}: {skips:?}"
+            );
+        }
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R4 Viewport control did not draw while dependents were pending"
+        );
+        Ok(())
+    });
+
+    reporter.run("R4_recovery_all_fallbacks_installed", || {
+        r4_held_arcs.clear();
+        let mut keys = Vec::new();
+        collect_renderable_gpu_keys_into(&mut app.ecs.world, &mut keys);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        renderer.process_gpu_cleanup(&keys);
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0
+                && !renderer.pending_material_rebinds.contains(&r4_mat_a_handle)
+                && !renderer.pending_material_rebinds.contains(&r4_mat_b_handle),
+            "R4 cleanup did not finish every dependent material rebind"
+        );
+        require!(
+            !renderer.diagnostic_texture_live(r4_tex),
+            "R4 deleted shared texture is live again"
+        );
+        for (material_id, handle) in [(r4_mat_a, r4_mat_a_handle), (r4_mat_b, r4_mat_b_handle)] {
+            require!(
+                renderer.diagnostic_material_live(material_id),
+                "R4 dependent material {material_id} missing after recovery"
+            );
+            let material = renderer
+                .material_assets
+                .get_ref(handle)
+                .ok_or_else(|| format!("R4 dependent material {material_id} handle missing"))?;
+            require!(
+                material.texture_asset_ids[0] == Some(r4_tex),
+                "R4 dependent material {material_id} lost intended texture slot id"
+            );
+            require!(
+                material.texture_revisions[0] == 0,
+                "R4 dependent material {material_id} did not install fallback view (rev {})",
+                material.texture_revisions[0]
+            );
+            require!(
+                material.alpha_mode == AlphaMode::Opaque,
+                "R4 fallback rebind changed material {material_id} semantics"
+            );
+        }
+        renderer.process_gpu_cleanup(&keys);
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "R4 repeated cleanup re-queued pending rebinds"
+        );
+        renderer.process_gpu_cleanup(&keys);
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "R4 third cleanup re-queued pending rebinds"
+        );
+        Ok(())
+    });
+
+    reporter.run("R4_recovery_main_all_draw_fallback", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r4_mat_a, r4_mat_b, control_mat];
+        let report = p574_stage_c_render_main(renderer, &snapshot, &targets)?;
+        for material in [r4_mat_a, r4_mat_b] {
+            let draws: Vec<_> =
+                p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, material).collect();
+            let skips: Vec<_> =
+                p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, material).collect();
+            require!(
+                !draws.is_empty(),
+                "R4 recovered Main dependent {material} did not draw; skips={skips:?}"
+            );
+            require!(
+                draws.iter().all(|draw| draw.mesh_id == r4_mesh
+                    && draw.instances >= 1
+                    && draw.material_lifecycle == Some(2)
+                    && draw.material_revision == Some(1)
+                    && draw.material_texture_revision_0 == 0),
+                "R4 Main dependent {material} recovery did not use fallback bind group: {draws:?}"
+            );
+            require!(
+                skips.is_empty(),
+                "R4 recovered Main dependent {material} skipped: {skips:?}"
+            );
+        }
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R4 recovered Main control did not draw"
+        );
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "R4 Main recovery left pending rebinds"
+        );
+        Ok(())
+    });
+
+    reporter.run("R4_recovery_viewport_all_draw_fallback", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r4_mat_a, r4_mat_b, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, &snapshot, &targets)?;
+        for material in [r4_mat_a, r4_mat_b] {
+            let draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, material).collect();
+            let skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::Viewport, material).collect();
+            require!(!draws.is_empty(), "R4 recovered Viewport dependent {material} did not draw; skips={skips:?}");
+            require!(
+                draws.iter().all(|draw| draw.mesh_id == r4_mesh
+                    && draw.instances >= 1
+                    && draw.material_lifecycle == Some(2)
+                    && draw.material_revision == Some(1)
+                    && draw.material_texture_revision_0 == 0),
+                "R4 Viewport dependent {material} recovery did not use fallback bind group: {draws:?}"
+            );
+            require!(skips.is_empty(), "R4 recovered Viewport dependent {material} skipped: {skips:?}");
+        }
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(!control_draws.is_empty(), "R4 recovered Viewport control did not draw");
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "R4 Viewport recovery left pending rebinds"
+        );
+        Ok(())
+    });
+
+    reporter.run("R5_prepared_snapshot_captured_before_delete", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        require!(
+            snapshot
+                .renderables
+                .iter()
+                .any(|instance| instance.entity == r5_entity
+                    && instance.renderable.mesh == r5_mesh_handle
+                    && instance.renderable.material == r5_mat_handle),
+            "R5 production snapshot does not contain the drawable target"
+        );
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        require!(
+            material_drawable(
+                &renderer.material_assets,
+                &renderer.pending_material_rebinds,
+                r5_mat_handle,
+            ),
+            "R5 target material is not drawable before snapshot capture"
+        );
+        renderer.update(&snapshot, 0.0);
+        let has_model_group = renderer
+            .mesh_assets
+            .get_ref(r5_mesh_handle)
+            .is_some_and(|mesh| {
+                mesh.model_bind_groups
+                    .contains_key(&(r5_mesh_handle.id(), r5_entity.to_bits()))
+            });
+        require!(
+            has_model_group,
+            "R5 prepared model bind group is missing before delete"
+        );
+        r5_prepared_snapshot = Some(snapshot);
+        Ok(())
+    });
+
+    reporter.run("R5_baseline_main_old_snapshot_draws", || {
+        let snapshot = r5_prepared_snapshot
+            .as_ref()
+            .ok_or("R5 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r5_mat, control_mat];
+        let report = p574_stage_c_render_main(renderer, snapshot, &targets)?;
+        let draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, r5_mat).collect();
+        require!(
+            draws.iter().any(|draw| draw.kind == DrawKind::Instanced
+                && draw.mesh_id == r5_mesh
+                && draw.instances >= 1
+                && draw.material_lifecycle == Some(3)
+                && draw.material_revision == Some(1)
+                && draw.material_texture_revision_0 == 0),
+            "R5 prepared snapshot target did not draw on Main before delete: {draws:?}"
+        );
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R5 Main control did not draw before delete"
+        );
+        Ok(())
+    });
+
+    reporter.run("R5_baseline_viewport_old_snapshot_draws", || {
+        let snapshot = r5_prepared_snapshot
+            .as_ref()
+            .ok_or("R5 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r5_mat, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, snapshot, &targets)?;
+        let draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, r5_mat).collect();
+        require!(
+            draws.iter().any(|draw| draw.kind == DrawKind::Instanced
+                && draw.mesh_id == r5_mesh
+                && draw.instances >= 1
+                && draw.material_lifecycle == Some(3)
+                && draw.material_revision == Some(1)
+                && draw.material_texture_revision_0 == 0),
+            "R5 prepared snapshot target did not draw on Viewport before delete: {draws:?}"
+        );
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R5 Viewport control did not draw before delete"
+        );
+        Ok(())
+    });
+
+    reporter.run("R5_delete_after_snapshot_preserves_old_data", || {
+        {
+            let editor = app.editor.as_mut().ok_or("editor missing")?;
+            let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+            editor.queue_gpu_unloads([r5_mat, r5_mesh]);
+            editor.drain_gpu_unloads_to(renderer);
+        }
+        let renderer = app.renderer.as_ref().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_material_live(r5_mat) && !renderer.diagnostic_mesh_live(r5_mesh),
+            "R5 target resources stayed live after production unload drain"
+        );
+        require!(
+            renderer.diagnostic_asset_tombstoned(r5_mat)
+                && renderer.diagnostic_asset_tombstoned(r5_mesh),
+            "R5 deleted target resources were not tombstoned"
+        );
+        let snapshot = r5_prepared_snapshot
+            .as_ref()
+            .ok_or("R5 prepared snapshot missing")?;
+        require!(
+            snapshot
+                .renderables
+                .iter()
+                .any(|instance| instance.entity == r5_entity
+                    && instance.renderable.mesh == r5_mesh_handle
+                    && instance.renderable.material == r5_mat_handle),
+            "R5 retained prepared snapshot lost the deleted target"
+        );
+        require!(
+            !material_drawable(
+                &renderer.material_assets,
+                &renderer.pending_material_rebinds,
+                r5_mat_handle,
+            ),
+            "R5 deleted target material is still production-drawable"
+        );
+        Ok(())
+    });
+
+    reporter.run("R5_stale_main_snapshot_suppressed", || {
+        let snapshot = r5_prepared_snapshot
+            .as_ref()
+            .ok_or("R5 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r5_mat, control_mat];
+        let report = p574_stage_c_render_main(renderer, snapshot, &targets)?;
+        let all_draws: Vec<_> = report
+            .submissions
+            .iter()
+            .filter(|draw| draw.material_id == r5_mat)
+            .collect();
+        require!(
+            all_draws.is_empty(),
+            "R5 stale prepared snapshot target still reached Main draw_indexed: {all_draws:?}"
+        );
+        let skips: Vec<_> =
+            p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, r5_mat).collect();
+        require!(
+            skips
+                .iter()
+                .any(|skip| skip.reason == DrawSkipReason::MaterialMissing
+                    && skip.mesh_id == r5_mesh),
+            "R5 Main stale snapshot did not record pre-submission material-missing skip: {skips:?}"
+        );
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R5 Main control stopped drawing after target delete"
+        );
+        Ok(())
+    });
+
+    reporter.run("R5_stale_viewport_snapshot_suppressed", || {
+        let snapshot = r5_prepared_snapshot
+            .as_ref()
+            .ok_or("R5 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r5_mat, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, snapshot, &targets)?;
+        let all_draws: Vec<_> = report
+            .submissions
+            .iter()
+            .filter(|draw| draw.material_id == r5_mat)
+            .collect();
+        require!(
+            all_draws.is_empty(),
+            "R5 stale prepared snapshot target still reached Viewport draw_indexed: {all_draws:?}"
+        );
+        let skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::Viewport, r5_mat).collect();
+        require!(
+            skips.iter().any(|skip| skip.reason == DrawSkipReason::MaterialMissing
+                && skip.mesh_id == r5_mesh),
+            "R5 Viewport stale snapshot did not record pre-submission material-missing skip: {skips:?}"
+        );
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(!control_draws.is_empty(), "R5 Viewport control stopped drawing after target delete");
+        Ok(())
+    });
+
+    reporter.run("R6_invalidation_only_keeps_old_resident", || {
+        let snapshot = crate::renderer::collect_render_snapshot(&mut app.ecs.world);
+        require!(
+            snapshot
+                .renderables
+                .iter()
+                .any(|instance| instance.entity == r6_entity
+                    && instance.renderable.mesh == r6_mesh_handle
+                    && instance.renderable.material == r6_mat_handle),
+            "R6 pre-invalidation production snapshot is missing the target"
+        );
+        r6_prepared_snapshot = Some(snapshot);
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        require!(
+            renderer.diagnostic_texture_live(r6_tex)
+                && renderer.diagnostic_material_live(r6_mat)
+                && renderer.diagnostic_mesh_live(r6_mesh),
+            "R6 target resources missing before invalidation"
+        );
+        renderer.invalidate_asset(r6_mat);
+        renderer.invalidate_asset(r6_tex);
+        require!(
+            renderer.diagnostic_texture_live(r6_tex)
+                && renderer.diagnostic_material_live(r6_mat)
+                && renderer.diagnostic_mesh_live(r6_mesh),
+            "R6 invalidation-only did not keep the old resident resources alive"
+        );
+        require!(
+            renderer
+                .material_assets
+                .get_ref(r6_mat_handle)
+                .is_some_and(|material| material.texture_revisions[0] == 1),
+            "R6 invalidation-only changed the resident material bind group revision"
+        );
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "R6 invalidation-only queued pending rebinds"
+        );
+        let snapshot = r6_prepared_snapshot
+            .as_ref()
+            .ok_or("R6 prepared snapshot missing")?;
+        let targets = [r6_mat, control_mat];
+        let report_main = p574_stage_c_render_main(renderer, snapshot, &targets)?;
+        let main_draws: Vec<_> =
+            p574_stage_c_draws(&report_main, DrawDiagnosticPath::MainSurface, r6_mat).collect();
+        require!(
+            !main_draws.is_empty()
+                && main_draws.iter().all(|draw| draw.material_id == r6_mat
+                    && draw.mesh_id == r6_mesh
+                    && draw.material_lifecycle == Some(4)
+                    && draw.material_revision == Some(10)
+                    && draw.material_texture_revision_0 == 1),
+            "R6 invalidation-only Main semantics changed: {main_draws:?}"
+        );
+        let report_viewport = p574_stage_c_render_viewport(renderer, snapshot, &targets)?;
+        let viewport_draws: Vec<_> =
+            p574_stage_c_draws(&report_viewport, DrawDiagnosticPath::Viewport, r6_mat).collect();
+        require!(
+            !viewport_draws.is_empty()
+                && viewport_draws.iter().all(|draw| draw.material_id == r6_mat
+                    && draw.mesh_id == r6_mesh
+                    && draw.material_lifecycle == Some(4)
+                    && draw.material_revision == Some(10)
+                    && draw.material_texture_revision_0 == 1),
+            "R6 invalidation-only Viewport semantics changed: {viewport_draws:?}"
+        );
+        Ok(())
+    });
+
+    reporter.run("R6_replacement_completed_rebinds_new_revision", || {
+        let mut updated_material =
+            p574_stage_c_material_data("r6 replacement", Some(r6_tex), [0.25, 0.75, 0.5, 1.0]);
+        updated_material.metallic_factor = 0.25;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        renderer
+            .upload_texture_for_lifecycle(
+                r6_tex,
+                2,
+                4,
+                &p574_stage_c_texture_data("r6 replacement", [32, 255, 64, 255]),
+            )
+            .map_err(|error| format!("R6 replacement texture upload failed: {error}"))?;
+        let _ = renderer.upload_material_for_lifecycle(r6_mat, 11, 4, &updated_material);
+        require!(
+            renderer.diagnostic_texture_live(r6_tex) && renderer.diagnostic_material_live(r6_mat),
+            "R6 replacement assets missing after upload"
+        );
+        require!(
+            renderer
+                .gpu_registry
+                .get(r6_tex)
+                .is_some_and(|entry| entry.revision == 2)
+                && renderer
+                    .gpu_registry
+                    .get(r6_mat)
+                    .is_some_and(|entry| entry.revision == 11),
+            "R6 replacement registry revisions did not advance"
+        );
+        let material = renderer
+            .material_assets
+            .get_ref(r6_mat_handle)
+            .ok_or("R6 replaced material missing")?;
+        require!(
+            material.base_color_factor == updated_material.base_color_factor,
+            "R6 replacement resident material did not take the new content"
+        );
+        require!(
+            material.texture_revisions[0] == 2,
+            "R6 replacement material did not bind the new texture revision (rev {})",
+            material.texture_revisions[0]
+        );
+        require!(
+            renderer.diagnostic_pending_material_rebinds_len() == 0,
+            "R6 replacement left pending rebinds"
+        );
+        let snapshot = r6_prepared_snapshot
+            .as_ref()
+            .ok_or("R6 prepared snapshot missing")?;
+        require!(
+            snapshot
+                .renderables
+                .iter()
+                .any(|instance| instance.entity == r6_entity
+                    && instance.renderable.material == r6_mat_handle),
+            "R6 old prepared snapshot no longer references the replaced target handle"
+        );
+        Ok(())
+    });
+
+    reporter.run("R6_replacement_old_snapshot_draws_new_main", || {
+        let snapshot = r6_prepared_snapshot
+            .as_ref()
+            .ok_or("R6 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r6_mat, control_mat];
+        let report = p574_stage_c_render_main(renderer, snapshot, &targets)?;
+        let draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, r6_mat).collect();
+        require!(
+            !draws.is_empty()
+                && draws.iter().all(|draw| draw.material_id == r6_mat
+                    && draw.mesh_id == r6_mesh
+                    && draw.instances >= 1
+                    && draw.material_lifecycle == Some(4)
+                    && draw.material_revision == Some(11)
+                    && draw.material_texture_revision_0 == 2),
+            "R6 old snapshot Main did not resolve the completed replacement revision: {draws:?}"
+        );
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R6 Main control did not draw after replacement"
+        );
+        Ok(())
+    });
+
+    reporter.run("R6_replacement_old_snapshot_draws_new_viewport", || {
+        let snapshot = r6_prepared_snapshot
+            .as_ref()
+            .ok_or("R6 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r6_mat, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, snapshot, &targets)?;
+        let draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, r6_mat).collect();
+        require!(
+            !draws.is_empty()
+                && draws.iter().all(|draw| draw.material_id == r6_mat
+                    && draw.mesh_id == r6_mesh
+                    && draw.instances >= 1
+                    && draw.material_lifecycle == Some(4)
+                    && draw.material_revision == Some(11)
+                    && draw.material_texture_revision_0 == 2),
+            "R6 old snapshot Viewport did not resolve the completed replacement revision: {draws:?}"
+        );
+        let control_draws: Vec<_> =
+            p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(
+            !control_draws.is_empty(),
+            "R6 Viewport control did not draw after replacement"
+        );
+        Ok(())
+    });
+
+    reporter.run("R6_confirmed_delete_target_unloaded", || {
+        {
+            let editor = app.editor.as_mut().ok_or("editor missing")?;
+            let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+            editor.queue_gpu_unloads([r6_mat, r6_mesh, r6_tex]);
+            editor.drain_gpu_unloads_to(renderer);
+        }
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        require!(
+            !renderer.diagnostic_material_live(r6_mat)
+                && !renderer.diagnostic_mesh_live(r6_mesh)
+                && !renderer.diagnostic_texture_live(r6_tex),
+            "R6 target resources stayed live after production unload drain"
+        );
+        require!(
+            renderer.diagnostic_asset_tombstoned(r6_mat)
+                && renderer.diagnostic_asset_tombstoned(r6_mesh)
+                && renderer.diagnostic_asset_tombstoned(r6_tex),
+            "R6 deleted target resources were not tombstoned"
+        );
+        let stale_data =
+            p574_stage_c_material_data("r6 stale upload", Some(r6_tex), [0.9, 0.1, 0.1, 1.0]);
+        let rejected = renderer.upload_material_for_lifecycle(r6_mat, 10, 4, &stale_data);
+        require!(
+            rejected == renderer.cube_material(),
+            "R6 old lifecycle upload was not rejected after confirmed delete"
+        );
+        require!(
+            !renderer.diagnostic_material_live(r6_mat),
+            "R6 rejected stale upload recreated the deleted target material"
+        );
+        let snapshot = r6_prepared_snapshot
+            .as_ref()
+            .ok_or("R6 prepared snapshot missing")?;
+        require!(
+            snapshot
+                .renderables
+                .iter()
+                .any(|instance| instance.entity == r6_entity
+                    && instance.renderable.mesh == r6_mesh_handle
+                    && instance.renderable.material == r6_mat_handle),
+            "R6 old prepared snapshot lost the deleted target"
+        );
+        require!(
+            !material_drawable(
+                &renderer.material_assets,
+                &renderer.pending_material_rebinds,
+                r6_mat_handle,
+            ),
+            "R6 deleted target material is still production-drawable"
+        );
+        Ok(())
+    });
+
+    reporter.run("R6_deleted_old_snapshot_suppressed_main", || {
+        let snapshot = r6_prepared_snapshot
+            .as_ref()
+            .ok_or("R6 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r6_mat, control_mat];
+        let report = p574_stage_c_render_main(renderer, snapshot, &targets)?;
+        let all_draws: Vec<_> = report
+            .submissions
+            .iter()
+            .filter(|draw| draw.material_id == r6_mat)
+            .collect();
+        require!(
+            all_draws.is_empty(),
+            "R6 deleted old snapshot target reached Main draw_indexed: {all_draws:?}"
+        );
+        let skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::MainSurface, r6_mat).collect();
+        require!(
+            skips.iter().any(|skip| skip.reason == DrawSkipReason::MaterialMissing
+                && skip.mesh_id == r6_mesh),
+            "R6 Main deleted snapshot did not record pre-submission material-missing skip: {skips:?}"
+        );
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::MainSurface, control_mat).collect();
+        require!(!control_draws.is_empty(), "R6 Main control stopped drawing after target delete");
+        Ok(())
+    });
+
+    reporter.run("R6_deleted_old_snapshot_suppressed_viewport", || {
+        let snapshot = r6_prepared_snapshot
+            .as_ref()
+            .ok_or("R6 prepared snapshot missing")?;
+        let renderer = app.renderer.as_mut().ok_or("renderer missing")?;
+        let targets = [r6_mat, control_mat];
+        let report = p574_stage_c_render_viewport(renderer, snapshot, &targets)?;
+        let all_draws: Vec<_> = report
+            .submissions
+            .iter()
+            .filter(|draw| draw.material_id == r6_mat)
+            .collect();
+        require!(
+            all_draws.is_empty(),
+            "R6 deleted old snapshot target reached Viewport draw_indexed: {all_draws:?}"
+        );
+        let skips: Vec<_> = p574_stage_c_skips(&report, DrawDiagnosticPath::Viewport, r6_mat).collect();
+        require!(
+            skips.iter().any(|skip| skip.reason == DrawSkipReason::MaterialMissing
+                && skip.mesh_id == r6_mesh),
+            "R6 Viewport deleted snapshot did not record pre-submission material-missing skip: {skips:?}"
+        );
+        let control_draws: Vec<_> = p574_stage_c_draws(&report, DrawDiagnosticPath::Viewport, control_mat).collect();
+        require!(!control_draws.is_empty(), "R6 Viewport control stopped drawing after target delete");
+        Ok(())
+    });
 }
 
 #[cfg(test)]
