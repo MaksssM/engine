@@ -2,13 +2,12 @@
 //!
 //! This module provides the runtime-facing building blocks shared by the
 //! editor and future standalone game runtime: stable object ids, ECS
-//! components/resources, a staged system scheduler, and a frame lifecycle.
+//! components/resources, native schedule phases, and a frame lifecycle.
 
 pub mod components;
 pub mod game_object;
 pub mod lifecycle;
 pub mod resources;
-pub mod systems;
 pub mod uid;
 
 #[allow(unused_imports)]
@@ -20,6 +19,5 @@ pub mod prelude {
         EngineConfig, EngineInput, EngineMode, EngineTime, PersistentIdRegistry, RegistryError,
         RendererConfiguration,
     };
-    pub use super::systems::{FnSystem, System, SystemScheduler, SystemStage};
     pub use super::uid::Uid;
 }

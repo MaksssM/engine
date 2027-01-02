@@ -327,6 +327,28 @@ fn should_reuse_frame_snapshot(world_modified_this_frame: bool, synced_renderabl
     !world_modified_this_frame && synced_renderables == 0
 }
 
+/// Play viewport camera derived from the RenderSnapshot camera (the Runtime
+/// World's scene camera, or the view-only Editor camera fallback).
+fn viewport_camera_from_render_camera(
+    camera: &crate::camera::Camera3D,
+    transform: &crate::transform::GlobalTransform,
+) -> ViewportCamera {
+    let position = transform.0.transform_point3(Vec3::ZERO);
+    let forward = transform
+        .0
+        .transform_vector3(Vec3::NEG_Z)
+        .normalize_or(Vec3::NEG_Z);
+    ViewportCamera {
+        position,
+        target: position + forward,
+        fov_y: camera.fov,
+        near: camera.near,
+        far: camera.far,
+        orthographic: false,
+        ortho_scale: 1.0,
+    }
+}
+
 /// Snap a vector component-wise to the given step. A step of `0` disables snapping.
 fn apply_snap(value: Vec3, step: f32) -> Vec3 {
     if step <= 0.0 {
@@ -2085,6 +2107,19 @@ fn canonicalize_scene_refs_impl(
     diagnostics
 }
 
+/// Runtime control intent emitted by the Editor toolbar and consumed by
+/// EngineApp on the next frame. The Editor never mutates the Runtime World or
+/// lifecycle state directly; it only displays the authoritative state pushed
+/// by EngineApp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorPlaybackRequest {
+    Play,
+    Stop,
+    Pause,
+    Resume,
+    Step,
+}
+
 pub struct Editor {
     context: Context,
     platform: Option<egui_winit::State>,
@@ -2132,8 +2167,11 @@ pub struct Editor {
     /// while RMB is held and preserved across fly sessions.
     pub fly_speed_factor: f32,
     pub last_view_mode: ViewMode,
-    /// Track previous engine mode to detect play mode transitions
-    pub last_engine_mode: crate::core::resources::EngineMode,
+    /// Authoritative runtime state mirrored from EngineApp. Stopped means Edit
+    /// mode; Running/Paused mean the Runtime World is the active render source.
+    runtime_state: crate::runtime::RuntimeLifecycleState,
+    /// Pending Play/Pause/Resume/Step/Stop intent for EngineApp next frame.
+    playback_request: Option<EditorPlaybackRequest>,
 
     // Docking & Workspaces
     pub dock_state: Option<DockState<EditorTab>>,
@@ -2237,6 +2275,11 @@ pub struct Editor {
     /// Set by `draw_viewport` so the offscreen scene pass can be skipped when
     /// the viewport panel is not visible (e.g. Asset Editing workspace).
     viewport_panel_drawn: bool,
+    /// P6.5: last drawn gameplay viewport rect in egui points and its layer.
+    /// Used to let gameplay pointer input through only over the viewport while
+    /// keeping Editor panels/controls captured.
+    viewport_rect_pts: Option<egui::Rect>,
+    viewport_layer: Option<egui::LayerId>,
     /// Set by `draw_performance_monitor` on frames where the panel is actually
     /// drawn, so its statistics are not collected while it is hidden.
     performance_panel_drawn: bool,
@@ -2586,20 +2629,101 @@ impl Editor {
             viewport_texture_size: (0, 0),
             viewport_texture_generation: 0,
             viewport_panel_drawn: false,
+            viewport_rect_pts: None,
+            viewport_layer: None,
             performance_panel_drawn: false,
             hovered_entity: None,
             gizmo_drag_start_transform: None,
             gizmo_drag_start_world: None,
             gizmo_drag_parent_inverse: None,
             history: HistoryManager::new(DEFAULT_HISTORY_CAPACITY),
-            last_engine_mode: crate::core::resources::EngineMode::Editor,
+            runtime_state: crate::runtime::RuntimeLifecycleState::Stopped,
+            playback_request: None,
             transform_edit_start: None,
         }
     }
+    /// Push the authoritative runtime lifecycle state from EngineApp. The
+    /// Editor keeps only this display mirror and never runs its own runtime
+    /// state machine.
+    pub fn set_runtime_state(&mut self, state: crate::runtime::RuntimeLifecycleState) {
+        let was_stopped = self.runtime_state == crate::runtime::RuntimeLifecycleState::Stopped;
+        self.runtime_state = state;
+        if was_stopped && state != crate::runtime::RuntimeLifecycleState::Stopped {
+            // Entering Play never carries a half-finished viewport gesture into
+            // the frozen Editor World.
+            self.gizmo_interaction = None;
+            self.gizmo_drag_start = None;
+            self.gizmo_drag_start_transform = None;
+            self.gizmo_drag_start_world = None;
+            self.gizmo_drag_parent_inverse = None;
+            self.hovered_entity = None;
+        }
+    }
+
+    pub fn runtime_state(&self) -> crate::runtime::RuntimeLifecycleState {
+        self.runtime_state
+    }
+
+    pub fn runtime_running(&self) -> bool {
+        !matches!(
+            self.runtime_state,
+            crate::runtime::RuntimeLifecycleState::Stopped
+                | crate::runtime::RuntimeLifecycleState::Starting
+        )
+    }
+
+    /// Safe UI policy for Play/Paused: scene-mutating Editor panels/shortcuts
+    /// stay disabled while the Runtime World is active. Panels remain bound to
+    /// the Editor World, which is never modified by runtime systems.
+    pub fn mode_edit_allowed(&self) -> bool {
+        self.runtime_state == crate::runtime::RuntimeLifecycleState::Stopped
+    }
+
+    pub fn take_playback_request(&mut self) -> Option<EditorPlaybackRequest> {
+        self.playback_request.take()
+    }
+
+    fn effective_ui_mode(&self, world: &World) -> Option<crate::core::resources::EngineMode> {
+        match self.runtime_state {
+            crate::runtime::RuntimeLifecycleState::Running => {
+                Some(crate::core::resources::EngineMode::Playing)
+            }
+            crate::runtime::RuntimeLifecycleState::Paused => {
+                Some(crate::core::resources::EngineMode::Paused)
+            }
+            crate::runtime::RuntimeLifecycleState::Stopped
+            | crate::runtime::RuntimeLifecycleState::Starting => world
+                .get_resource::<crate::core::resources::EngineMode>()
+                .copied(),
+        }
+    }
+
     pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
         self.platform
             .as_mut()
             .is_some_and(|p| p.on_window_event(window, event).consumed)
+    }
+
+    /// P6.5 gameplay pointer capture test: true only when the physical cursor
+    /// is inside the last drawn viewport image and no higher egui layer (menu,
+    /// popup, dialog, tooltip) is over that position. Editor panels and
+    /// controls return false, so their pointer events are captured by the UI.
+    pub fn pointer_over_viewport_physical(&self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let (Some(rect), Some(layer)) = (self.viewport_rect_pts, self.viewport_layer) else {
+            return false;
+        };
+        let pixels_per_point = self.context.pixels_per_point();
+        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+            return false;
+        }
+        let pos = egui::pos2(
+            (x / pixels_per_point as f64) as f32,
+            (y / pixels_per_point as f64) as f32,
+        );
+        rect.contains(pos) && self.context.layer_id_at(pos) == Some(layer)
     }
 
     /// Queue confirmed deleted asset ids for the renderer unload pass.
@@ -2727,6 +2851,13 @@ impl Editor {
     /// was applied, so callers can gate success-only side effects
     /// (selection changes, success toasts) on real success.
     fn push_command(&mut self, command: Box<dyn EditorCommand>, world: &mut World) -> bool {
+        if !self.mode_edit_allowed() {
+            self.report_command_error(
+                "Play Mode",
+                "Scene editing is disabled while the gameplay runtime is active",
+            );
+            return false;
+        }
         if let Err(e) = self.health.gate("Scene changes") {
             self.report_command_error("Editor Degraded", &e);
             return false;
@@ -2749,6 +2880,9 @@ impl Editor {
     /// history leaves dirty/world-modified alone, and a failed undo
     /// reports an error instead of silently dropping the command.
     fn undo_history(&mut self, world: &mut World) -> Option<String> {
+        if !self.mode_edit_allowed() {
+            return None;
+        }
         if let Err(e) = self.health.gate("Undo") {
             self.report_command_error("Editor Degraded", &e);
             return None;
@@ -2768,6 +2902,9 @@ impl Editor {
 
     /// Single redo dispatch (see [`Self::undo_history`]).
     fn redo_history(&mut self, world: &mut World) -> Option<String> {
+        if !self.mode_edit_allowed() {
+            return None;
+        }
         if let Err(e) = self.health.gate("Redo") {
             self.report_command_error("Editor Degraded", &e);
             return None;
@@ -3065,6 +3202,7 @@ impl Editor {
         world: &mut World,
         frame_snapshot: &crate::renderer::RenderSnapshot,
         asset_database: &crate::asset_database::AssetDatabase,
+        runtime_play: bool,
     ) -> Option<ViewportTextureState> {
         // Apply confirmed deletions before this viewport pass resolves
         // assets, so no stale GPU resource is drawn in the same frame.
@@ -3084,7 +3222,7 @@ impl Editor {
         // frame start: the UI pass (gizmo drag, panel edits, undo) changed it,
         // or the renderable sync inserted something.
         let reuse_frame_snapshot =
-            should_reuse_frame_snapshot(self.world_modified_this_frame, synced);
+            runtime_play || should_reuse_frame_snapshot(self.world_modified_this_frame, synced);
         let refreshed;
         let snapshot = if reuse_frame_snapshot {
             frame_snapshot
@@ -3093,7 +3231,14 @@ impl Editor {
             refreshed = crate::renderer::collect_render_snapshot(world);
             &refreshed
         };
-        let camera = self.viewport_camera(world);
+        let camera = if runtime_play {
+            snapshot
+                .camera
+                .map(|(camera, transform)| viewport_camera_from_render_camera(&camera, &transform))
+                .unwrap_or_else(|| self.viewport_camera(world))
+        } else {
+            self.viewport_camera(world)
+        };
 
         // Size the offscreen target from the previous frame's panel rect; the
         // first frame has no rect yet, so start at a sane default.
@@ -3283,6 +3428,11 @@ impl Editor {
         }
     }
 
+    /// Draw the editor UI and viewport.
+    ///
+    /// `world` is always the Editor World (panels, selection, history).
+    /// `render_world` is `Some(runtime_world)` during Play and `None` in Edit
+    /// (where the viewport uses `world`). The two Worlds are never merged.
     pub fn draw(
         &mut self,
         window: &Window,
@@ -3290,6 +3440,7 @@ impl Editor {
         view: &wgpu::TextureView,
         renderer: &mut crate::renderer::Renderer,
         world: &mut World,
+        mut render_world: Option<&mut World>,
         perf: &mut crate::performance::PerformanceMonitor,
         _history: (),
         fps: f32,
@@ -3309,11 +3460,21 @@ impl Editor {
                 width: self.viewport_texture_size.0,
                 height: self.viewport_texture_size.1,
             });
-        self.process_pending_reimport(renderer, asset_database, asset_context_load_failed);
+        let runtime_play = render_world.is_some();
+        if self.mode_edit_allowed() {
+            self.process_pending_reimport(renderer, asset_database, asset_context_load_failed);
+        }
 
         if self.reload_requested {
             self.reload_requested = false;
-            self.prompt_reload_scene(world, &asset_database.registry);
+            if self.mode_edit_allowed() {
+                self.prompt_reload_scene(world, &asset_database.registry);
+            } else {
+                self.notifications.warning(
+                    "Reload Blocked",
+                    "Scene reload is disabled while Play is active",
+                );
+            }
         }
 
         self.viewport_panel_drawn = false;
@@ -3335,7 +3496,17 @@ impl Editor {
         // Re-render at the size and camera the viewport panel reported this
         // frame. `draw_ui` only needs the stable texture id.
         if self.viewport_panel_drawn {
-            match self.prepare_viewport_texture(renderer, world, render_snapshot, asset_database) {
+            let viewport_world: &mut World = match render_world.as_mut() {
+                Some(runtime_world) => &mut **runtime_world,
+                None => world,
+            };
+            match self.prepare_viewport_texture(
+                renderer,
+                viewport_world,
+                render_snapshot,
+                asset_database,
+                runtime_play,
+            ) {
                 Some(_) => self.viewport_prepare_failed = false,
                 None => {
                     if !self.viewport_prepare_failed {
@@ -3430,12 +3601,14 @@ impl Editor {
     ) {
         // Reset before the UI can mutate the world; the viewport pass reads it.
         self.world_modified_this_frame = false;
+        let edit_allowed = self.mode_edit_allowed();
+        let runtime_state = self.runtime_state;
 
         // Handle Undo/Redo keyboard shortcuts. When a text widget has focus,
         // egui owns these keys (text undo), so the scene history must not
-        // react to them as well.
+        // react to them as well. History shortcuts are disabled during Play.
         let keyboard_captured = ctx.wants_keyboard_input();
-        let history_action = if keyboard_captured {
+        let history_action = if !edit_allowed || keyboard_captured {
             None
         } else {
             ctx.input(|i| {
@@ -3464,25 +3637,6 @@ impl Editor {
             None => {}
         }
 
-        // Detect play mode transitions and clear history
-        let current_mode = world
-            .get_resource::<crate::core::resources::EngineMode>()
-            .copied()
-            .unwrap_or_default();
-        if self.last_engine_mode != current_mode {
-            // Mode changed - clear history on play mode enter/exit
-            if current_mode == crate::core::resources::EngineMode::Playing
-                || self.last_engine_mode == crate::core::resources::EngineMode::Playing
-            {
-                self.history.clear();
-                self.log_info(&format!(
-                    "History cleared (mode change: {:?} -> {:?})",
-                    self.last_engine_mode, current_mode
-                ));
-            }
-            self.last_engine_mode = current_mode;
-        }
-
         let mut style = (*ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = Color32::from_rgb(30, 31, 34);
@@ -3490,152 +3644,158 @@ impl Editor {
         style.spacing.item_spacing = Vec2::new(6.0, 5.0);
         ctx.set_style(style);
 
-        // Process pending asset-open requests (e.g. "Open in Scene Editor" button
-        // in the Asset Preview panel, which runs outside the world-consuming code path).
-        if let Some(path) = self.open_asset_pending.take() {
-            self.request_open_scene(world, &path, &asset_database.registry);
-        }
+        // Pending scene/file operations are deferred while Play is active so a
+        // request queued before Play cannot mutate the Editor World during it.
+        if self.mode_edit_allowed() {
+            // Process pending asset-open requests (e.g. "Open in Scene Editor" button
+            // in the Asset Preview panel, which runs outside the world-consuming code path).
+            if let Some(path) = self.open_asset_pending.take() {
+                self.request_open_scene(world, &path, &asset_database.registry);
+            }
 
-        // Process pending model instantiation requests: ensure the
-        // model is imported into the registry FIRST (importing only
-        // when not already imported, diagnostics surfaced on import),
-        // then build the hierarchy from the registered root.
-        // Unsupported formats and import failures spawn nothing.
-        if let Some(path) = self.pending_instantiate_model.take() {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_string();
-            match import_support(&ext) {
-                ImportSupport::Unsupported => {
-                    let message = format!(
-                        "unsupported model format '.{ext}': only glTF/GLB models can be added to the scene"
-                    );
-                    self.log.push(("ERROR".into(), message.clone()));
-                    self.notifications.error("Instantiation Failed", message);
-                }
-                ImportSupport::Supported => {
-                    let storage = crate::asset_storage::AssetStorage::new(
-                        self.project_paths.storage_config(),
-                    );
-                    match storage {
-                        Err(error) => {
-                            let message = format!("failed to open asset storage: {error}");
-                            self.log.push(("ERROR".into(), message.clone()));
-                            self.notifications.error("Instantiation Failed", message);
-                        }
-                        Ok(storage) => {
-                            let previous_ids: std::collections::HashSet<
-                                crate::asset_database::AssetId,
-                            > = asset_database.registry.iter().map(|(id, _)| *id).collect();
-                            match ensure_model_root_imported(
-                                &mut asset_database.registry,
-                                storage,
-                                &path,
-                                &self.project_paths,
-                            ) {
-                                Err(err) => {
-                                    self.log.push((
-                                        "ERROR".into(),
-                                        format!(
-                                            "Failed to import model before instantiation: {err}"
-                                        ),
-                                    ));
-                                    self.notifications.error("Instantiation Failed", err);
-                                }
-                                Ok((root_id, imported)) => {
-                                    if imported.is_some() {
-                                        let dropped = dropped_asset_ids(
-                                            &previous_ids,
-                                            &asset_database.registry,
-                                        );
-                                        if !dropped.is_empty() {
-                                            self.queue_gpu_unloads(dropped);
-                                        }
+            // Process pending model instantiation requests: ensure the
+            // model is imported into the registry FIRST (importing only
+            // when not already imported, diagnostics surfaced on import),
+            // then build the hierarchy from the registered root.
+            // Unsupported formats and import failures spawn nothing.
+            if let Some(path) = self.pending_instantiate_model.take() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                match import_support(&ext) {
+                    ImportSupport::Unsupported => {
+                        let message = format!(
+                            "unsupported model format '.{ext}': only glTF/GLB models can be added to the scene"
+                        );
+                        self.log.push(("ERROR".into(), message.clone()));
+                        self.notifications.error("Instantiation Failed", message);
+                    }
+                    ImportSupport::Supported => {
+                        let storage = crate::asset_storage::AssetStorage::new(
+                            self.project_paths.storage_config(),
+                        );
+                        match storage {
+                            Err(error) => {
+                                let message = format!("failed to open asset storage: {error}");
+                                self.log.push(("ERROR".into(), message.clone()));
+                                self.notifications.error("Instantiation Failed", message);
+                            }
+                            Ok(storage) => {
+                                let previous_ids: std::collections::HashSet<
+                                    crate::asset_database::AssetId,
+                                > = asset_database.registry.iter().map(|(id, _)| *id).collect();
+                                match ensure_model_root_imported(
+                                    &mut asset_database.registry,
+                                    storage,
+                                    &path,
+                                    &self.project_paths,
+                                ) {
+                                    Err(err) => {
+                                        self.log.push((
+                                            "ERROR".into(),
+                                            format!(
+                                                "Failed to import model before instantiation: {err}"
+                                            ),
+                                        ));
+                                        self.notifications.error("Instantiation Failed", err);
                                     }
-                                    if let Some(result) = &imported {
-                                        for diagnostic in &result.diagnostics {
-                                            self.log.push((
-                                                "WARN".into(),
-                                                format!(
-                                                    "Import diagnostic [{:?}]: {}",
-                                                    diagnostic.kind, diagnostic.message
-                                                ),
-                                            ));
+                                    Ok((root_id, imported)) => {
+                                        if imported.is_some() {
+                                            let dropped = dropped_asset_ids(
+                                                &previous_ids,
+                                                &asset_database.registry,
+                                            );
+                                            if !dropped.is_empty() {
+                                                self.queue_gpu_unloads(dropped);
+                                            }
                                         }
-                                        for warning in &result.warnings {
-                                            self.log.push((
-                                                "WARN".into(),
-                                                format!("Import warning: {warning}"),
-                                            ));
-                                        }
-                                        observe_imported_lifecycle_epochs(
-                                            renderer,
-                                            &asset_database.registry,
-                                            result,
-                                        );
-                                        renderer.invalidate_asset(result.asset_id);
-                                        for dependency in &result.dependencies {
-                                            renderer.invalidate_asset(*dependency);
-                                        }
-                                        let relative = self.project_paths.project_relative(&path);
-                                        renderer.forget_meshes_for_source(&relative);
-                                        let saved = save_asset_database(
-                                            asset_database,
-                                            asset_context_load_failed,
-                                            &self.project_paths,
-                                        );
-                                        if !saved {
-                                            self.log.push((
+                                        if let Some(result) = &imported {
+                                            for diagnostic in &result.diagnostics {
+                                                self.log.push((
+                                                    "WARN".into(),
+                                                    format!(
+                                                        "Import diagnostic [{:?}]: {}",
+                                                        diagnostic.kind, diagnostic.message
+                                                    ),
+                                                ));
+                                            }
+                                            for warning in &result.warnings {
+                                                self.log.push((
+                                                    "WARN".into(),
+                                                    format!("Import warning: {warning}"),
+                                                ));
+                                            }
+                                            observe_imported_lifecycle_epochs(
+                                                renderer,
+                                                &asset_database.registry,
+                                                result,
+                                            );
+                                            renderer.invalidate_asset(result.asset_id);
+                                            for dependency in &result.dependencies {
+                                                renderer.invalidate_asset(*dependency);
+                                            }
+                                            let relative =
+                                                self.project_paths.project_relative(&path);
+                                            renderer.forget_meshes_for_source(&relative);
+                                            let saved = save_asset_database(
+                                                asset_database,
+                                                asset_context_load_failed,
+                                                &self.project_paths,
+                                            );
+                                            if !saved {
+                                                self.log.push((
                                                 "WARN".into(),
                                                 "Asset database NOT saved (load failed or IO error)"
                                                     .into(),
                                             ));
+                                            }
                                         }
-                                    }
-                                    let import_warning_count =
-                                        imported.as_ref().map_or(0, |result| {
-                                            result.diagnostics.len() + result.warnings.len()
-                                        });
-                                    match instantiate_model_from_root_in_project(
-                                        world,
-                                        &mut self.history,
-                                        &asset_database.registry,
-                                        root_id,
-                                        &self.project_paths,
-                                    ) {
-                                        Ok(count) => {
-                                            self.mark_dirty();
-                                            let model_name = path
-                                                .file_stem()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("Model")
-                                                .to_string();
-                                            self.log_info(&format!(
+                                        let import_warning_count =
+                                            imported.as_ref().map_or(0, |result| {
+                                                result.diagnostics.len() + result.warnings.len()
+                                            });
+                                        match instantiate_model_from_root_in_project(
+                                            world,
+                                            &mut self.history,
+                                            &asset_database.registry,
+                                            root_id,
+                                            &self.project_paths,
+                                        ) {
+                                            Ok(count) => {
+                                                self.mark_dirty();
+                                                let model_name = path
+                                                    .file_stem()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("Model")
+                                                    .to_string();
+                                                self.log_info(&format!(
                                                 "Instantiated model '{model_name}' ({count} entities)"
                                             ));
-                                            let message = format!(
-                                                "Added '{model_name}' with {count} entity(ies) to scene"
-                                            );
-                                            if import_warning_count > 0 {
-                                                self.notifications.warning(
+                                                let message = format!(
+                                                    "Added '{model_name}' with {count} entity(ies) to scene"
+                                                );
+                                                if import_warning_count > 0 {
+                                                    self.notifications.warning(
                                                     "Model Instantiated With Warnings",
                                                     format!(
                                                         "{message} ({import_warning_count} import warning(s); see log)"
                                                     ),
                                                 );
-                                            } else {
-                                                self.notifications
-                                                    .success("Model Instantiated", message);
+                                                } else {
+                                                    self.notifications
+                                                        .success("Model Instantiated", message);
+                                                }
                                             }
-                                        }
-                                        Err(err) => {
-                                            self.log.push((
-                                                "ERROR".into(),
-                                                format!("Failed to instantiate model: {err}"),
-                                            ));
-                                            self.notifications.error("Instantiation Failed", err);
+                                            Err(err) => {
+                                                self.log.push((
+                                                    "ERROR".into(),
+                                                    format!("Failed to instantiate model: {err}"),
+                                                ));
+                                                self.notifications
+                                                    .error("Instantiation Failed", err);
+                                            }
                                         }
                                     }
                                 }
@@ -3645,7 +3805,6 @@ impl Editor {
                 }
             }
         }
-
         // Reimport requests are drained in `draw`, where the renderer is in scope.
 
         let mut dock_state = self
@@ -3674,24 +3833,34 @@ impl Editor {
                         );
                     });
                     ui.separator();
-                    // Save button (always visible)
+                    // Save button: disabled during Play (Save targets the Editor World).
                     if ui
-                        .button(
-                            RichText::new(format!("{} Save", Icons::SAVE))
-                                .size(11.0)
-                                .color(Color32::WHITE),
+                        .add_enabled(
+                            edit_allowed,
+                            egui::Button::new(
+                                RichText::new(format!("{} Save", Icons::SAVE))
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            ),
                         )
                         .engine_tooltip("Save Scene", "Save current scene to disk", Some("Ctrl+S"))
                         .clicked()
                     {
                         self.save_scene(world, &asset_database.registry);
                     }
-                    // Play controls
+                    // Play controls: Editor emits requests only; EngineApp owns
+                    // the Runtime World lifecycle and confirms/pushes the state.
+                    // Play is valid in Edit; Pause in Running; Resume/Step in
+                    // Paused; Stop in Running and Paused.
                     if ui
-                        .button(
-                            RichText::new(Icons::PLAY)
-                                .size(12.0)
-                                .color(Color32::from_rgb(80, 200, 100)),
+                        .add_enabled(
+                            edit_allowed
+                                && runtime_state == crate::runtime::RuntimeLifecycleState::Stopped,
+                            egui::Button::new(
+                                RichText::new(Icons::PLAY)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(80, 200, 100)),
+                            ),
                         )
                         .engine_tooltip("Play", "Start simulation mode", None)
                         .clicked()
@@ -3699,25 +3868,73 @@ impl Editor {
                         if let Err(e) = self.health.gate("Play") {
                             self.report_gate_error(e);
                         } else {
-                            // No success toast here: the app-level play
-                            // sync confirms (or refuses) the transition
-                            // and reports failures itself.
-                            crate::core::lifecycle::GameLoop::set_playing(world, true);
+                            self.playback_request = Some(EditorPlaybackRequest::Play);
                         }
                     }
                     if ui
-                        .button(
-                            RichText::new(Icons::STOP)
-                                .size(12.0)
-                                .color(Color32::from_rgb(200, 80, 80)),
+                        .add_enabled(
+                            runtime_state == crate::runtime::RuntimeLifecycleState::Running,
+                            egui::Button::new(
+                                RichText::new(Icons::PAUSE)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(230, 200, 100)),
+                            ),
                         )
-                        .engine_tooltip("Stop", "Stop simulation", None)
+                        .engine_tooltip("Pause", "Pause simulation without destroying runtime", None)
                         .clicked()
                     {
-                        // Stop stays available while degraded (safe
-                        // direction). The app sync reports failures;
-                        // no success toast before it confirms.
-                        crate::core::lifecycle::GameLoop::set_playing(world, false);
+                        self.playback_request = Some(EditorPlaybackRequest::Pause);
+                    }
+                    if ui
+                        .add_enabled(
+                            runtime_state == crate::runtime::RuntimeLifecycleState::Paused,
+                            egui::Button::new(
+                                RichText::new(format!("{} Resume", Icons::PLAY))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(80, 200, 100)),
+                            ),
+                        )
+                        .engine_tooltip("Resume", "Resume the same runtime world", None)
+                        .clicked()
+                    {
+                        self.playback_request = Some(EditorPlaybackRequest::Resume);
+                    }
+                    if ui
+                        .add_enabled(
+                            runtime_state == crate::runtime::RuntimeLifecycleState::Paused,
+                            egui::Button::new(
+                                RichText::new("Step")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(160, 190, 230)),
+                            ),
+                        )
+                        .engine_tooltip(
+                            "Single Step",
+                            "Run one FixedUpdate and PostUpdate while staying paused",
+                            None,
+                        )
+                        .clicked()
+                    {
+                        self.playback_request = Some(EditorPlaybackRequest::Step);
+                    }
+                    if ui
+                        .add_enabled(
+                            matches!(
+                                runtime_state,
+                                crate::runtime::RuntimeLifecycleState::Running
+                                    | crate::runtime::RuntimeLifecycleState::Paused
+                            ),
+                            egui::Button::new(
+                                RichText::new(Icons::STOP)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(200, 80, 80)),
+                            ),
+                        )
+                        .engine_tooltip("Stop", "Stop simulation and return to Editor World", None)
+                        .clicked()
+                    {
+                        // Stop stays available while degraded/paused (safe direction).
+                        self.playback_request = Some(EditorPlaybackRequest::Stop);
                     }
                     ui.separator();
                     // Menu buttons with icons
@@ -3861,7 +4078,7 @@ impl Editor {
                                 }
                                 "Edit" => {
                                     // Undo/Redo at top
-                                    let can_undo = self.history.can_undo();
+                                    let can_undo = edit_allowed && self.history.can_undo();
                                     if ui
                                         .add_enabled(
                                             can_undo,
@@ -3893,7 +4110,7 @@ impl Editor {
                                         ui.close();
                                     }
 
-                                    let can_redo = self.history.can_redo();
+                                    let can_redo = edit_allowed && self.history.can_redo();
                                     if ui
                                         .add_enabled(
                                             can_redo,
@@ -3977,7 +4194,13 @@ impl Editor {
                                     }
                                     ui.separator();
                                     if ui
-                                        .button(format!("{} Focus Selected (F)", Icons::CAMERA))
+                                        .add_enabled(
+                                            edit_allowed,
+                                            egui::Button::new(format!(
+                                                "{} Focus Selected (F)",
+                                                Icons::CAMERA
+                                            )),
+                                        )
                                         .clicked()
                                     {
                                         if let Some(e) = self.selected {
@@ -4077,7 +4300,13 @@ impl Editor {
                                     }
                                     ui.separator();
                                     if ui
-                                        .button(format!("{} Reset Camera Orbit", Icons::CAMERA))
+                                        .add_enabled(
+                                            edit_allowed,
+                                            egui::Button::new(format!(
+                                                "{} Reset Camera Orbit",
+                                                Icons::CAMERA
+                                            )),
+                                        )
                                         .clicked()
                                     {
                                         self.orbit_target = Vec3::ZERO;
@@ -4240,10 +4469,13 @@ impl Editor {
                     ui.separator();
                     // Add Actor with icon
                     if ui
-                        .button(
-                            RichText::new(format!("{} Add Actor", Icons::ADD))
-                                .size(11.0)
-                                .color(Color32::WHITE),
+                        .add_enabled(
+                            edit_allowed,
+                            egui::Button::new(
+                                RichText::new(format!("{} Add Actor", Icons::ADD))
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            ),
                         )
                         .engine_tooltip(
                             "Add Actor",
@@ -4256,10 +4488,13 @@ impl Editor {
                     }
                     // Save with icon
                     if ui
-                        .button(
-                            RichText::new(format!("{} Save", Icons::SAVE))
-                                .size(11.0)
-                                .color(Color32::WHITE),
+                        .add_enabled(
+                            edit_allowed,
+                            egui::Button::new(
+                                RichText::new(format!("{} Save", Icons::SAVE))
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            ),
                         )
                         .engine_tooltip(
                             "Save Scene",
@@ -4272,7 +4507,7 @@ impl Editor {
                     }
                     ui.separator();
                     // Undo/Redo buttons with icons
-                    let can_undo = self.history.can_undo();
+                    let can_undo = edit_allowed && self.history.can_undo();
                     if ui
                         .add_enabled(
                             can_undo,
@@ -4309,7 +4544,7 @@ impl Editor {
                         }
                     }
 
-                    let can_redo = self.history.can_redo();
+                    let can_redo = edit_allowed && self.history.can_redo();
                     if ui
                         .add_enabled(
                             can_redo,
@@ -4706,13 +4941,13 @@ impl Editor {
                     if i.key_pressed(Key::H) {
                         actions.push(DockAction::Open(EditorTab::History));
                     }
-                    if i.key_pressed(Key::S) {
+                    if i.key_pressed(Key::S) && edit_allowed {
                         self.save_scene(world, &asset_database.registry);
                     }
-                    if i.key_pressed(Key::A) {
+                    if i.key_pressed(Key::A) && edit_allowed {
                         self.select_all(world);
                     }
-                    if i.key_pressed(Key::D) && !cb_owns_asset_keys {
+                    if i.key_pressed(Key::D) && !cb_owns_asset_keys && edit_allowed {
                         self.duplicate_selected(world);
                     }
                 }
@@ -4731,10 +4966,10 @@ impl Editor {
                     if i.key_pressed(Key::R) && tools_active {
                         self.active_tool = 3;
                     }
-                    if i.key_pressed(Key::Delete) && !cb_owns_asset_keys {
+                    if i.key_pressed(Key::Delete) && !cb_owns_asset_keys && edit_allowed {
                         self.prompt_delete_selected(world);
                     }
-                    if i.key_pressed(Key::F) && tools_active {
+                    if i.key_pressed(Key::F) && tools_active && edit_allowed {
                         if let Some(e) = self.selected {
                             if let Some(t) = Self::world_transform_of(world, e) {
                                 self.orbit_target = t.translation;
@@ -4742,7 +4977,7 @@ impl Editor {
                             }
                         }
                     }
-                    if i.key_pressed(Key::Escape) {
+                    if i.key_pressed(Key::Escape) && edit_allowed {
                         match escape_action(gizmo_active) {
                             EscapeAction::CancelGizmo => {
                                 if let Some((entity, _, _, _)) = self.gizmo_interaction {
@@ -4805,7 +5040,11 @@ impl Editor {
 
         let mut close_dialog = false;
         if let Some(dialog) = self.confirm_dialog.take() {
-            if let Some(res) = dialog.show(ctx) {
+            if !self.mode_edit_allowed() {
+                // Keep a pending confirmation untouched while Play is active;
+                // it can be answered after Stop.
+                self.confirm_dialog = Some(dialog);
+            } else if let Some(res) = dialog.show(ctx) {
                 match res {
                     DialogResult::Confirmed => {
                         match dialog {
@@ -5270,6 +5509,7 @@ impl Editor {
         viewport_state: Option<ViewportTextureState>,
         renderer: &crate::renderer::Renderer,
     ) {
+        let edit_allowed = self.mode_edit_allowed();
         // The viewport image must start on the pixel immediately below this
         // toolbar. `ui.available_size()` is *not* suitable here: the layout
         // cursor is advanced by the toolbar height *plus* `item_spacing.y`, so
@@ -5331,10 +5571,13 @@ impl Editor {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(
-                            RichText::new(format!("{} Reset Camera", Icons::RESET))
-                                .size(11.0)
-                                .color(Color32::WHITE),
+                        .add_enabled(
+                            edit_allowed,
+                            egui::Button::new(
+                                RichText::new(format!("{} Reset Camera", Icons::RESET))
+                                    .size(11.0)
+                                    .color(Color32::WHITE),
+                            ),
                         )
                         .engine_tooltip("Reset Camera", "Reset camera to default position", None)
                         .clicked()
@@ -5345,10 +5588,13 @@ impl Editor {
                     }
                     if let Some(e) = self.selected {
                         if ui
-                            .button(
-                                RichText::new(format!("{} Focus (F)", Icons::FOCUS))
-                                    .size(11.0)
-                                    .color(Color32::WHITE),
+                            .add_enabled(
+                                edit_allowed,
+                                egui::Button::new(
+                                    RichText::new(format!("{} Focus (F)", Icons::FOCUS))
+                                        .size(11.0)
+                                        .color(Color32::WHITE),
+                                ),
                             )
                             .engine_tooltip(
                                 "Focus Actor",
@@ -5383,6 +5629,12 @@ impl Editor {
         );
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         self.viewport_panel_drawn = true;
+        // P6.5: the dock tab body UI may report a rect larger than the visible
+        // tab area; store the visible clipped rect so gameplay pointer input is
+        // limited to the actual viewport image (not side/bottom panels).
+        let visible_rect = response.rect.intersect(ui.clip_rect());
+        self.viewport_rect_pts = Some(visible_rect);
+        self.viewport_layer = Some(ui.layer_id());
 
         // Update the offscreen viewport texture dimensions for subsequent frames.
         // Use physical pixels so the viewport stays sharp on HiDPI displays.
@@ -5398,7 +5650,7 @@ impl Editor {
             height: rect.height(),
         };
 
-        let hovered = response.hovered();
+        let hovered = edit_allowed && response.hovered();
         if hovered {
             // Context-sensitive keyboard navigation: with an empty
             // selection WASD/QE move the editor camera (RMB not
@@ -5408,9 +5660,7 @@ impl Editor {
             let rmb_held = ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
             let selection_empty = selection_is_empty(self.selected, &self.selected_entities);
             let nav_active = keyboard_navigation_active(
-                world
-                    .get_resource::<crate::core::resources::EngineMode>()
-                    .copied(),
+                self.effective_ui_mode(world),
                 hovered,
                 ui.ctx().wants_keyboard_input(),
                 self.gizmo_interaction.is_some(),
@@ -5494,7 +5744,7 @@ impl Editor {
         }
 
         // Click picking uses the same camera/projection as the rendered image.
-        if response.clicked() {
+        if edit_allowed && response.clicked() {
             let camera = self.viewport_camera(world);
             let hit = response
                 .interact_pointer_pos()
@@ -5512,7 +5762,7 @@ impl Editor {
         }
 
         // Hover highlight follows the same ray cast as picking.
-        self.hovered_entity = if response.hovered() {
+        self.hovered_entity = if edit_allowed && response.hovered() {
             response.hover_pos().and_then(|pos| {
                 let camera = self.viewport_camera(world);
                 self.pick_entity(world, renderer, &camera, viewport_rect, pos)
@@ -5523,7 +5773,7 @@ impl Editor {
 
         // Gizmo drag start: only begin a transform gesture when the pointer
         // actually grabbed one of the axis handles.
-        if response.drag_started_by(egui::PointerButton::Primary) {
+        if edit_allowed && response.drag_started_by(egui::PointerButton::Primary) {
             self.gizmo_interaction = None;
             self.gizmo_drag_start_transform = None;
             self.gizmo_drag_start_world = None;
@@ -5556,7 +5806,7 @@ impl Editor {
 
         // Gizmo drag: compute an absolute transform from the gesture start so
         // the object follows the cursor instead of accumulating every frame.
-        if response.dragged_by(egui::PointerButton::Primary) {
+        if edit_allowed && response.dragged_by(egui::PointerButton::Primary) {
             if let (
                 Some((entity, tool, axis, space)),
                 Some(start_pos),
@@ -5672,7 +5922,7 @@ impl Editor {
         }
 
         // Gizmo drag end: commit the whole gesture as one undoable command.
-        if response.drag_stopped_by(egui::PointerButton::Primary) {
+        if edit_allowed && response.drag_stopped_by(egui::PointerButton::Primary) {
             if let Some((entity, _, _, _)) = self.gizmo_interaction {
                 if let Some(start_transform) = self.gizmo_drag_start_transform.take() {
                     if let Some(current_transform) = world.get::<Transform>(entity).copied() {
@@ -5696,6 +5946,10 @@ impl Editor {
             self.gizmo_drag_parent_inverse = None;
         }
         response.context_menu(|ui| {
+            if !self.mode_edit_allowed() {
+                ui.close();
+                return;
+            }
             ui.label(RichText::new(format!("{} Viewport", Icons::VIEW)).strong());
             ui.separator();
             if ui.button(format!("{} Show Grid", Icons::GRID)).clicked() {
@@ -5747,7 +6001,7 @@ impl Editor {
         // Project the gizmo and selection markers with the same camera used for
         // the scene so the overlay stays aligned with the rendered geometry.
         let overlay_camera = self.viewport_camera(world);
-        let gizmo_overlay = if self.show_gizmos && self.active_tool != 0 {
+        let gizmo_overlay = if edit_allowed && self.show_gizmos && self.active_tool != 0 {
             self.gizmo_transform(world)
                 .and_then(|(_entity, origin, basis, _scale)| {
                     let origin_screen =
@@ -5787,20 +6041,23 @@ impl Editor {
         } else {
             None
         };
-        let selection_markers: Vec<egui::Pos2> = self
-            .selected_entities
-            .iter()
-            .filter_map(|&entity| {
-                let transform = Self::world_transform_of(world, entity)?;
-                let screen = crate::viewport::world_to_screen(
-                    &overlay_camera,
-                    viewport_rect,
-                    transform.translation,
-                )?;
-                let pos = egui::pos2(screen.x, screen.y);
-                rect.contains(pos).then_some(pos)
-            })
-            .collect();
+        let selection_markers: Vec<egui::Pos2> = if edit_allowed {
+            self.selected_entities
+                .iter()
+                .filter_map(|&entity| {
+                    let transform = Self::world_transform_of(world, entity)?;
+                    let screen = crate::viewport::world_to_screen(
+                        &overlay_camera,
+                        viewport_rect,
+                        transform.translation,
+                    )?;
+                    let pos = egui::pos2(screen.x, screen.y);
+                    rect.contains(pos).then_some(pos)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let hover_marker = self.hovered_entity.and_then(|entity| {
             if self.selected_entities.contains(&entity) {
                 return None;
@@ -5960,7 +6217,7 @@ impl Editor {
         // the model for instantiation вЂ” the exact pending path the CB
         // context menu uses. (The CB's own internal file-move drag is
         // unaffected: its drop zone lives in the CB panel.)
-        if let Some(payload) = response.dnd_release_payload::<PathBuf>() {
+        if edit_allowed && let Some(payload) = response.dnd_release_payload::<PathBuf>() {
             self.pending_instantiate_model = Some(payload.as_ref().clone());
         }
     }
@@ -8907,6 +9164,13 @@ impl Editor {
         world: &mut World,
         registry: &crate::asset_database::AssetRegistry,
     ) {
+        if !self.mode_edit_allowed() {
+            self.notifications.warning(
+                "Reload Blocked",
+                "Scene reload is disabled while Play is active",
+            );
+            return;
+        }
         match open_request_decision(self.dirty, self.confirm_dialog.is_some()) {
             OpenRequestDecision::ExecuteNow => self.load_scene(world, registry),
             OpenRequestDecision::AskDirty => {
@@ -8936,6 +9200,13 @@ impl Editor {
         path: &Path,
         registry: &crate::asset_database::AssetRegistry,
     ) {
+        if !self.mode_edit_allowed() {
+            self.notifications.warning(
+                "Scene Open Blocked",
+                "Scene open is disabled while Play is active",
+            );
+            return;
+        }
         if let Err(e) = self.health.gate("Scene open") {
             self.report_gate_error(e);
             return;
@@ -8965,6 +9236,13 @@ impl Editor {
     /// Centralized New Scene request (same dirty workflow as
     /// [`Self::request_open_scene`]).
     pub fn request_new_scene(&mut self, world: &mut World) {
+        if !self.mode_edit_allowed() {
+            self.notifications.warning(
+                "New Scene Blocked",
+                "New scene is disabled while Play is active",
+            );
+            return;
+        }
         if let Err(e) = self.health.gate("New scene") {
             self.report_gate_error(e);
             return;
@@ -9309,6 +9587,13 @@ impl Editor {
         world: &mut World,
         registry: &crate::asset_database::AssetRegistry,
     ) -> bool {
+        if !self.mode_edit_allowed() {
+            self.notifications.warning(
+                "Save Blocked",
+                "Saving the scene is disabled while Play is active",
+            );
+            return false;
+        }
         if let Err(e) = self.health.gate("Save") {
             self.report_gate_error(e);
             return false;
@@ -9554,6 +9839,13 @@ impl Editor {
         world: &mut World,
         registry: &crate::asset_database::AssetRegistry,
     ) -> bool {
+        if !self.mode_edit_allowed() {
+            self.notifications.warning(
+                "Save As Blocked",
+                "Saving the scene is disabled while Play is active",
+            );
+            return false;
+        }
         match Self::save_as_scene(
             &self.health,
             &self.project_paths,
@@ -9654,11 +9946,8 @@ impl Editor {
         perf: &mut crate::performance::PerformanceMonitor,
     ) {
         self.performance_panel_drawn = true;
-        // Read EngineMode from the world
-        let mode = world
-            .get_resource::<crate::core::resources::EngineMode>()
-            .copied()
-            .unwrap_or_default();
+        // UI mode: Play while the app owns a Runtime World, else the world's mode.
+        let mode = self.effective_ui_mode(world).unwrap_or_default();
 
         // Use the PerformanceMonitor passed directly from App as the single source of truth.
         // This eliminates the clone-sync problem where Clear History wouldn't persist.
@@ -11124,22 +11413,35 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        // Edit-mode policy: scene-authoring panels are disabled while the
+        // gameplay runtime owns the scene. Read-only panels stay usable.
+        let edit_allowed = self.editor.mode_edit_allowed();
         match tab {
             EditorTab::Viewport => {
                 self.editor
                     .draw_viewport(ui, self.world, self.viewport_state, self.renderer)
             }
-            EditorTab::WorldOutliner => self.editor.draw_world_outliner(ui, self.world),
-            EditorTab::Details => {
-                self.editor
-                    .draw_details(ui, self.world, &self.asset_database.registry)
+            EditorTab::WorldOutliner => {
+                ui.add_enabled_ui(edit_allowed, |ui| {
+                    self.editor.draw_world_outliner(ui, self.world)
+                });
             }
-            EditorTab::ContentBrowser => self.editor.draw_content_browser(
-                ui,
-                self.world,
-                self.asset_database,
-                self.asset_context_load_failed,
-            ),
+            EditorTab::Details => {
+                ui.add_enabled_ui(edit_allowed, |ui| {
+                    self.editor
+                        .draw_details(ui, self.world, &self.asset_database.registry)
+                });
+            }
+            EditorTab::ContentBrowser => {
+                ui.add_enabled_ui(edit_allowed, |ui| {
+                    self.editor.draw_content_browser(
+                        ui,
+                        self.world,
+                        self.asset_database,
+                        self.asset_context_load_failed,
+                    )
+                });
+            }
             EditorTab::AssetPreview => self.editor.draw_asset_preview(ui),
             EditorTab::AssetDetails => self.editor.draw_asset_details(ui),
             EditorTab::OutputLog => self.editor.draw_output_log(ui),
@@ -11148,7 +11450,11 @@ impl<'a> egui_dock::TabViewer for EditorTabViewer<'a> {
             EditorTab::PerformanceMonitor => self
                 .editor
                 .draw_performance_monitor(ui, self.world, self.perf),
-            EditorTab::History => self.editor.draw_history_panel(ui, self.world),
+            EditorTab::History => {
+                ui.add_enabled_ui(edit_allowed, |ui| {
+                    self.editor.draw_history_panel(ui, self.world)
+                });
+            }
         }
     }
 
@@ -12139,27 +12445,22 @@ mod tests {
 
     #[test]
     fn play_snapshot_gate_rejects_cyclic_live_hierarchy() {
-        // The app builds its Play snapshot through serialize_live_scene;
-        // a refusal there must keep Play off (snapshot None) and leave
-        // the live world intact.
+        // Play builds the Runtime World from serialize_live_scene; a refusal
+        // there must return a typed error, keep the runtime stopped, and leave
+        // the Editor World intact.
         let mut world = World::new();
         let a = spawn_named_actor(&mut world, "a", None);
         let b = spawn_named_actor(&mut world, "b", Some(a));
         world.entity_mut(a).insert(crate::transform::Parent(b));
 
-        let snapshot = match Editor::serialize_live_scene(&mut world) {
-            Ok((scene, _)) => Some(scene),
-            Err(_) => None,
-        };
-        assert!(snapshot.is_none(), "cyclic hierarchy must not snapshot");
-
-        let mut manager = crate::scene::SceneManager::default();
-        let playing = crate::app::sync_play_mode_with(&mut manager, &mut world, true, snapshot);
+        let mut runtime = None;
+        let err = crate::app::start_runtime_session(&mut runtime, &mut world, None, None)
+            .expect_err("cyclic hierarchy must refuse Play");
+        assert!(runtime.is_none(), "failed Play must not leave a runtime");
         assert!(
-            playing.is_err(),
-            "play without a snapshot must be an explicit error, not a silent no-op"
+            matches!(err, crate::runtime::RuntimePlayError::Snapshot(_)),
+            "unexpected error: {err}"
         );
-        assert!(!manager.is_playing());
         assert!(world.get::<Name>(a).is_some());
         assert!(world.get::<Name>(b).is_some());
     }

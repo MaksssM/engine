@@ -4,23 +4,30 @@ use glam::Vec3;
 use tracing::{info, warn};
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, MouseButton, StartCause, WindowEvent},
+    event::{ElementState, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::PhysicalKey,
+    keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
 };
 
 use crate::{
     camera::{Camera3D, CameraController},
-    core::{lifecycle::GameLoop, resources::init_core_resources, systems::SystemStage},
+    core::{
+        lifecycle::{GameLoop, LoopTimings},
+        resources::init_core_resources,
+    },
     ecs::Ecs,
     editor::Editor,
     events::{EventCursor, Events},
-    input::{MouseButton as EngineMouseButton, UiInput},
+    input::UiInput,
     performance::{Metric, PerformanceMonitor},
     quality::QualityPreset,
     renderer::{
         GpuMemorySnapshot, RenderSnapshot, Renderable, Renderer, collect_renderable_gpu_keys_into,
+    },
+    runtime::{
+        GameplayRuntime, GameplayRuntimeConfig, InputCollector, InputFrame, RuntimeControlError,
+        RuntimeLifecycleState, RuntimePlayError, RuntimeStopOutcome, stop_runtime_session,
     },
     time::{Clock, FixedTimestep, FpsMeter},
     transform::Transform,
@@ -96,8 +103,24 @@ pub(crate) struct EngineApp {
     // UI state - now handled by renderer's UI system
     quality_preset_index: usize,
     editor: Option<Editor>,
-    /// Runtime system lifecycle shared by editor and future game mode.
+    /// Editor World's own native transform schedule (P6.2 GameLoop).
+    /// P6.3 never runs gameplay phases on the Editor World.
     game_loop: GameLoop,
+    /// Active Play session. `None` is the explicit Stopped state; `Some` owns
+    /// the separate Runtime World, its fresh schedules and lifecycle metadata.
+    runtime: Option<GameplayRuntime>,
+    /// Registration recipe reused to build fresh schedules for every Play.
+    runtime_registration: Option<crate::runtime::RuntimeRegistration>,
+    /// P6.4 runtime loop configuration (fixed step, frame clamp, catch-up cap).
+    runtime_config: GameplayRuntimeConfig,
+    /// P6.5 platform input collector: the only reader of OS device events.
+    input_collector: InputCollector,
+    /// Mouse buttons whose press was captured by the Editor UI and not yet
+    /// released. Keeps pointer capture while the cursor leaves the UI control.
+    ui_captured_buttons: Vec<winit::event::MouseButton>,
+    /// Last physical cursor position observed from `CursorMoved`; used to
+    /// classify mouse button/wheel events for the Editor UI capture policy.
+    last_cursor_physical: Option<(f64, f64)>,
     window_event_cursor: EventCursor,
     performance: PerformanceMonitor,
     /// Project asset database, loaded once at startup (before the
@@ -137,6 +160,36 @@ impl EngineApp {
         app
     }
 
+    /// Store the gameplay registration recipe and rebuild fresh native
+    /// schedules. Call before the first frame so no initialized schedule
+    /// state is discarded. P6.3 reuses this recipe for each Play session.
+    pub(crate) fn set_runtime_registration(
+        &mut self,
+        registration: impl Fn(&mut crate::runtime::RuntimeSchedules) + Send + Sync + 'static,
+    ) {
+        let registration = crate::runtime::RuntimeRegistration::new(registration);
+        self.set_runtime_registration_object(registration);
+    }
+
+    /// Store a prebuilt registration recipe, including P6.6 message types
+    /// registered with `RuntimeRegistration::add_message::<T>()`. The recipe is
+    /// kept for every Play session; message resources are created only in the
+    /// fresh Runtime World, never in the Editor World.
+    pub(crate) fn set_runtime_registration_object(
+        &mut self,
+        registration: crate::runtime::RuntimeRegistration,
+    ) {
+        self.game_loop.set_registration(Some(&registration));
+        self.runtime_registration = Some(registration);
+    }
+
+    /// Set the P6.4 runtime loop configuration used by the next Play session.
+    /// Invalid configuration is rejected atomically by `start_playback` with a
+    /// typed `RuntimeInitError::Config` error.
+    pub(crate) fn set_runtime_config(&mut self, config: GameplayRuntimeConfig) {
+        self.runtime_config = config;
+    }
+
     fn initialize_with_window(&mut self, window: Window) {
         {
             {
@@ -144,11 +197,8 @@ impl EngineApp {
                 self.ecs
                     .world
                     .insert_resource(Events::<WindowEvent>::default());
-                self.game_loop.scheduler.add_fn(
-                    "Transform propagation",
-                    SystemStage::PostUpdate,
-                    |world| crate::transform::propagate_transforms(world),
-                );
+                // Built-in Transform propagation is registered once by
+                // RuntimeSchedules::new() in PostUpdate/TransformPropagationSet.
                 self.window_id = Some(window.id());
                 let window = Arc::new(window);
                 let preset = QualityPreset::from_environment();
@@ -330,14 +380,31 @@ impl ApplicationHandler for EngineApp {
             return;
         }
 
-        if let (Some(editor), Some(window)) = (self.editor.as_mut(), self.window.as_ref()) {
-            if editor.on_window_event(window, &event) {
-                return;
-            }
+        let editor_consumed =
+            if let (Some(editor), Some(window)) = (self.editor.as_mut(), self.window.as_ref()) {
+                editor.on_window_event(window, &event)
+            } else {
+                false
+            };
+        // P6.5: the platform collector sees every device event. The Editor UI
+        // capture decision suppresses gameplay presses/deltas/scroll without
+        // stopping physical state tracking or Editor event handling.
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            self.last_cursor_physical = Some((position.x, position.y));
+        }
+        let captured_by_ui = self.ui_captures_input_event(&event, editor_consumed);
+        self.input_collector
+            .process_window_event(&event, captured_by_ui);
+        if editor_consumed {
+            return;
         }
 
         match event {
             WindowEvent::CloseRequested => {
+                // P6.3: an active Play session gets Shutdown once before exit.
+                if let Some(runtime) = self.runtime.take() {
+                    runtime.shutdown();
+                }
                 info!("shutting down engine");
                 event_loop.exit();
             }
@@ -352,14 +419,7 @@ impl ApplicationHandler for EngineApp {
                     .world
                     .get_resource_mut::<crate::core::resources::EngineInput>()
                 {
-                    let button = match button {
-                        MouseButton::Left => EngineMouseButton::Left,
-                        MouseButton::Right => EngineMouseButton::Right,
-                        MouseButton::Middle => EngineMouseButton::Middle,
-                        MouseButton::Back => EngineMouseButton::Other(3),
-                        MouseButton::Forward => EngineMouseButton::Other(4),
-                        MouseButton::Other(value) => EngineMouseButton::Other(value),
-                    };
+                    let button = crate::runtime::input::mouse_button_from_winit(button);
                     if matches!(state, ElementState::Pressed) {
                         input.state.press_mouse(button);
                     } else {
@@ -484,41 +544,137 @@ fn load_asset_context_at(
     }
 }
 
-/// Play-mode transition core over `(&mut SceneManager, &mut World)`:
-/// enters play from `snapshot` (when supplied) or stops play,
-/// matching `want_playing` against the manager state. Returns
-/// whether play is active afterwards. (`SceneManager::enter_play` /
-/// `stop_play` are already free-standing; this is the glue the app's
-/// `EngineMode` resource sync delegates to.)
-pub(crate) fn sync_play_mode_with(
-    manager: &mut crate::scene::SceneManager,
-    world: &mut bevy_ecs::world::World,
-    want_playing: bool,
-    snapshot: Option<crate::scene::Scene>,
-) -> Result<bool, String> {
-    if want_playing && !manager.is_playing() {
-        match snapshot {
-            Some(snapshot) => {
-                if !manager.enter_play(world, snapshot) {
-                    return Err(manager
-                        .take_last_play_error()
-                        .unwrap_or_else(|| "enter_play failed".into()));
-                }
-            }
-            None => {
-                return Err(
-                    "play requested without a scene snapshot (serialization failed)".into(),
-                );
-            }
-        }
-    } else if !want_playing && manager.is_playing() {
-        if !manager.stop_play(world) {
-            return Err(manager
-                .take_last_play_error()
-                .unwrap_or_else(|| "stop_play failed".into()));
-        }
+/// Start a fresh Play session: snapshot the live Editor World, build a fresh
+/// Runtime World from it, and activate the session only after every mandatory
+/// step succeeds. Any error leaves `runtime` empty (Stopped) and the Editor
+/// World untouched.
+pub(crate) fn start_runtime_session(
+    runtime: &mut Option<GameplayRuntime>,
+    editor_world: &mut bevy_ecs::world::World,
+    registration: Option<&crate::runtime::RuntimeRegistration>,
+    degraded_reason: Option<String>,
+) -> Result<(), RuntimePlayError> {
+    start_runtime_session_with_config(
+        runtime,
+        editor_world,
+        registration,
+        degraded_reason,
+        GameplayRuntimeConfig::default(),
+    )
+}
+
+/// Start a fresh Play session with an explicit P6.4 runtime loop config.
+/// Invalid config fails before any snapshot/runtime is created and leaves both
+/// the Editor World and the runtime slot untouched.
+pub(crate) fn start_runtime_session_with_config(
+    runtime: &mut Option<GameplayRuntime>,
+    editor_world: &mut bevy_ecs::world::World,
+    registration: Option<&crate::runtime::RuntimeRegistration>,
+    degraded_reason: Option<String>,
+    config: GameplayRuntimeConfig,
+) -> Result<(), RuntimePlayError> {
+    start_runtime_session_with_config_and_input(
+        runtime,
+        editor_world,
+        registration,
+        degraded_reason,
+        config,
+        InputFrame::default(),
+    )
+}
+
+/// Start a fresh Play session with an explicit P6.4 runtime loop config
+/// and an initial P6.5 input snapshot. The runtime keeps only the held
+/// state of `input`; edges and deltas are discarded before Startup.
+pub(crate) fn start_runtime_session_with_config_and_input(
+    runtime: &mut Option<GameplayRuntime>,
+    editor_world: &mut bevy_ecs::world::World,
+    registration: Option<&crate::runtime::RuntimeRegistration>,
+    degraded_reason: Option<String>,
+    config: GameplayRuntimeConfig,
+    input: InputFrame,
+) -> Result<(), RuntimePlayError> {
+    if runtime.is_some() {
+        return Err(RuntimePlayError::AlreadyRunning);
     }
-    Ok(manager.is_playing())
+    if let Some(reason) = degraded_reason {
+        return Err(RuntimePlayError::EditorDegraded(reason));
+    }
+    config
+        .validate()
+        .map_err(|error| RuntimePlayError::Init(crate::runtime::RuntimeInitError::Config(error)))?;
+    let (scene, _) = crate::editor::Editor::serialize_live_scene(editor_world)
+        .map_err(RuntimePlayError::Snapshot)?;
+    let fresh = GameplayRuntime::with_config_and_input(&scene, registration, config, input)
+        .map_err(RuntimePlayError::Init)?;
+    *runtime = Some(fresh);
+    Ok(())
+}
+
+/// Which World is the single active source for sync/extraction/rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderWorldSource {
+    Editor,
+    Runtime,
+}
+
+/// Single active-render-World selector: Edit uses the Editor World, Play uses
+/// the Runtime World, Stop leaves `runtime == None` and selects Editor again.
+pub(crate) fn active_render_world<'a>(
+    runtime: &'a mut Option<GameplayRuntime>,
+    editor_world: &'a mut bevy_ecs::world::World,
+) -> (RenderWorldSource, &'a mut bevy_ecs::world::World) {
+    match runtime.as_mut() {
+        Some(runtime) => (RenderWorldSource::Runtime, runtime.world_mut()),
+        None => (RenderWorldSource::Editor, editor_world),
+    }
+}
+
+/// Read the editor camera pose as a view-only fallback for runtime extraction.
+/// Reads the Editor World only; never inserts the camera into the Runtime World.
+pub(crate) fn editor_camera_fallback(
+    editor_world: &mut bevy_ecs::world::World,
+) -> Option<(Camera3D, crate::transform::GlobalTransform)> {
+    // The visible editor viewport derives its pose from Transform.translation +
+    // CameraController.forward(); mirror that exact pose in a view-only
+    // GlobalTransform so Play with no scene camera keeps the Edit framing.
+    let rig = {
+        let mut query = editor_world.query::<(&Camera3D, &Transform, &CameraController)>();
+        query
+            .iter(editor_world)
+            .next()
+            .map(|(camera, transform, controller)| {
+                // GlobalTransform is a camera-to-World matrix (its local -Z is the
+                // view direction), matching the editor camera entity's convention.
+                let rotation = glam::Quat::from_rotation_y(controller.yaw)
+                    * glam::Quat::from_rotation_x(controller.pitch);
+                (
+                    *camera,
+                    crate::transform::GlobalTransform(glam::Mat4::from_rotation_translation(
+                        rotation,
+                        transform.translation,
+                    )),
+                )
+            })
+    };
+    if rig.is_some() {
+        return rig;
+    }
+    editor_world
+        .query::<(&Camera3D, &crate::transform::GlobalTransform)>()
+        .iter(editor_world)
+        .next()
+        .map(|(camera, transform)| (*camera, *transform))
+}
+
+/// Entity/renderable counts for the active render World (diagnostics only).
+pub(crate) fn active_world_counts(world: &mut bevy_ecs::world::World) -> (usize, usize) {
+    let entities = world
+        .query::<bevy_ecs::entity::Entity>()
+        .iter(world)
+        .count();
+    let renderables = world.query::<&Renderable>().iter(world).count();
+    (entities, renderables)
 }
 
 /// Reload core over `(&mut SceneManager, &mut World)`: pure unload +
@@ -537,98 +693,277 @@ pub(crate) fn reload_active_scene_from(
 }
 
 impl EngineApp {
-    fn sync_play_mode(&mut self) {
-        let requested = self
-            .ecs
-            .world
-            .get_resource::<crate::core::resources::EngineMode>()
-            .copied()
-            .is_some_and(|mode| {
-                matches!(
-                    mode,
-                    crate::core::resources::EngineMode::Playing
-                        | crate::core::resources::EngineMode::Paused
-                )
-            });
-        // Snapshot the live editor world (not the stored scene
-        // description) so Play starts from the current edited state
-        // and Stop restores exactly that state.
-        let mut play_error: Option<String> = None;
-        // Degraded fail-stop: Play is gated while the editor world may
-        // be inconsistent. Stop is never gated (safe direction).
-        let degraded_play = requested
-            && !self.scene_manager.is_playing()
-            && self
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.is_degraded());
-        let snapshot = if degraded_play {
-            play_error = Some(
-                self.editor
-                    .as_ref()
-                    .and_then(|editor| editor.degraded_cause())
-                    .map(|cause| format!("Play blocked: editor is degraded ({cause})"))
-                    .unwrap_or_else(|| "Play blocked: editor is degraded".to_string()),
-            );
-            None
-        } else if requested && !self.scene_manager.is_playing() {
-            // A live hierarchy that cannot be serialized faithfully must
-            // not enter Play from a silently demoted snapshot: `None`
-            // leaves play inactive and the mode reset below runs — but
-            // the refusal is now reported to the user, not just logged.
-            match crate::editor::Editor::serialize_live_scene(&mut self.ecs.world) {
-                Ok((scene, _)) => Some(scene),
-                Err(e) => {
-                    tracing::error!("play snapshot refused: {e}");
-                    play_error = Some(format!("Play refused: {e}"));
-                    None
+    /// Explicit lifecycle state exposed for diagnostics/tests.
+    pub(crate) fn runtime_state(&self) -> RuntimeLifecycleState {
+        match self.runtime.as_ref() {
+            Some(runtime) => runtime.state(),
+            None => RuntimeLifecycleState::Stopped,
+        }
+    }
+
+    /// Take a Play/Stop request from the Editor UI (or a programmatic caller)
+    /// and execute it. Stop is never gated; Play is rejected while degraded.
+    fn sync_playback(&mut self) {
+        let request = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.take_playback_request());
+        match request {
+            Some(crate::editor::EditorPlaybackRequest::Play) => {
+                let _ = self.start_playback();
+            }
+            Some(crate::editor::EditorPlaybackRequest::Stop) => {
+                let _ = self.stop_playback();
+            }
+            Some(crate::editor::EditorPlaybackRequest::Pause) => {
+                let _ = self.pause_playback();
+            }
+            Some(crate::editor::EditorPlaybackRequest::Resume) => {
+                let _ = self.resume_playback();
+            }
+            Some(crate::editor::EditorPlaybackRequest::Step) => {
+                let _ = self.step_playback();
+            }
+            None => {}
+        }
+    }
+
+    /// Push the authoritative runtime state into the Editor UI mirror.
+    fn sync_editor_runtime_state(&mut self) {
+        let state = self.runtime_state();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.set_runtime_state(state);
+        }
+    }
+
+    /// Report the outcome of a runtime control command and sync the Editor
+    /// state from the authoritative `GameplayRuntime` state.
+    fn finish_runtime_control(
+        &mut self,
+        result: Result<(), RuntimeControlError>,
+        success_status: &str,
+        success_log: String,
+    ) -> Result<(), RuntimeControlError> {
+        match &result {
+            Ok(()) => {
+                tracing::info!(status = success_status, "{success_log}");
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.log_info(&success_log);
+                    editor.status = success_status.into();
                 }
             }
-        } else {
-            None
-        };
-        // Degraded Play never reaches the transition core: sync as
-        // "not requested" so no spurious snapshot error replaces the
-        // degraded reason; the mode-reset below still runs.
-        let effective_requested = if degraded_play { false } else { requested };
-        let playing = match sync_play_mode_with(
-            &mut self.scene_manager,
-            &mut self.ecs.world,
-            effective_requested,
-            snapshot,
-        ) {
-            Ok(playing) => playing,
-            Err(e) => {
-                // Never a silent no-op: the click that asked for Play
-                // (or Stop) gets an explicit, user-visible refusal.
-                // A failed Stop keeps the play session alive, so the
-                // next frame retries; identical toasts coalesce.
-                tracing::error!("play mode transition refused: {e}");
-                play_error = Some(e);
-                self.scene_manager.is_playing()
+            Err(error) => {
+                tracing::warn!(%error, "runtime control refused");
+                if let Some(editor) = self.editor.as_mut() {
+                    editor
+                        .notifications
+                        .error("Runtime Control Failed", error.to_string());
+                    editor.log.push(("WARN".into(), error.to_string()));
+                }
             }
+        }
+        self.sync_editor_runtime_state();
+        result
+    }
+
+    /// P6.5 Editor UI capture policy for one window event. Computed before the
+    /// collector processes the event; also tracks captured mouse buttons so a
+    /// drag that leaves a UI control stays captured until release.
+    fn ui_captures_input_event(&mut self, event: &WindowEvent, editor_consumed: bool) -> bool {
+        let pointer_over_viewport = |x: f64, y: f64| {
+            self.editor
+                .as_ref()
+                .is_some_and(|editor| editor.pointer_over_viewport_physical(x, y))
         };
-        if let Some(message) = play_error {
-            if let Some(editor) = self.editor.as_mut() {
-                let title = if requested {
-                    "Play Failed"
+        match event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                if editor_consumed {
+                    return true;
+                }
+                match event.physical_key {
+                    PhysicalKey::Code(key) => {
+                        matches!(key, KeyCode::F1 | KeyCode::F2 | KeyCode::F5 | KeyCode::Tab)
+                    }
+                    _ => false,
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let over_viewport = self
+                    .last_cursor_physical
+                    .is_some_and(|(x, y)| pointer_over_viewport(x, y));
+                if matches!(state, ElementState::Pressed) {
+                    let captured =
+                        editor_consumed || !self.ui_captured_buttons.is_empty() || !over_viewport;
+                    if captured && !self.ui_captured_buttons.contains(button) {
+                        self.ui_captured_buttons.push(*button);
+                    }
+                    captured
                 } else {
-                    "Stop Play Failed"
-                };
-                editor.notifications.error(title, message.clone());
-                editor.status = "Play transition failed".into();
-                editor.log.push(("ERROR".into(), message));
+                    let was_captured = self.ui_captured_buttons.contains(button);
+                    self.ui_captured_buttons.retain(|held| held != button);
+                    editor_consumed || was_captured || !over_viewport
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                !self.ui_captured_buttons.is_empty()
+                    || !pointer_over_viewport(position.x, position.y)
+            }
+            WindowEvent::MouseWheel { .. } => {
+                let over_viewport = self
+                    .last_cursor_physical
+                    .is_some_and(|(x, y)| pointer_over_viewport(x, y));
+                !self.ui_captured_buttons.is_empty() || !over_viewport
+            }
+            _ => editor_consumed,
+        }
+    }
+
+    /// Pause the active Runtime World. Valid only in Running; Paused keeps the
+    /// same Runtime World, schedules and render source, and stops automatic
+    /// FixedUpdate/Update execution without adding paused time.
+    /// P6.5: held input is synchronized and pending edges/deltas are dropped.
+    pub(crate) fn pause_playback(&mut self) -> Result<(), RuntimeControlError> {
+        let result = match self.runtime.as_mut() {
+            Some(runtime) => runtime.pause(),
+            None => Err(RuntimeControlError::PauseWhileStopped),
+        };
+        if result.is_ok() {
+            self.input_collector.sync_gameplay_held_only();
+            let held_only = self.input_collector.held_only_frame();
+            if let Some(runtime) = self.runtime.as_mut() {
+                runtime.publish_input_frame(held_only);
             }
         }
-        if requested && !playing {
-            if let Some(mut mode) = self
-                .ecs
-                .world
-                .get_resource_mut::<crate::core::resources::EngineMode>()
-            {
-                *mode = crate::core::resources::EngineMode::Editor;
+        self.finish_runtime_control(
+            result,
+            "Paused (Runtime World)",
+            "Play paused on the same Runtime World".into(),
+        )
+    }
+
+    /// Resume the same Runtime World from Paused. Does not rerun Startup or
+    /// rebuild schedules and does not add paused time to the accumulator.
+    pub(crate) fn resume_playback(&mut self) -> Result<(), RuntimeControlError> {
+        let result = match self.runtime.as_mut() {
+            Some(runtime) => runtime.resume(),
+            None => Err(RuntimeControlError::ResumeWhileStopped),
+        };
+        if result.is_ok() {
+            // P6.5: paused edges/deltas never replay; held devices are synced.
+            self.input_collector.sync_gameplay_held_only();
+            let held_only = self.input_collector.held_only_frame();
+            if let Some(runtime) = self.runtime.as_mut() {
+                runtime.publish_input_frame(held_only);
             }
         }
+        self.finish_runtime_control(
+            result,
+            "Playing (Runtime World)",
+            "Play resumed on the same Runtime World".into(),
+        )
+    }
+
+    /// Execute one fixed tick + PostUpdate while staying Paused.
+    /// P6.5: the tick sees the current held device state with no edges from
+    /// paused input or from the Editor UI Step click.
+    pub(crate) fn step_playback(&mut self) -> Result<(), RuntimeControlError> {
+        let result = match self.runtime.as_mut() {
+            Some(runtime) => {
+                if runtime.state() == RuntimeLifecycleState::Paused {
+                    self.input_collector.sync_gameplay_held_only();
+                    let held_only = self.input_collector.held_only_frame();
+                    runtime.publish_input_frame(held_only);
+                }
+                runtime.step().map(|_| ())
+            }
+            None => Err(RuntimeControlError::StepWhileStopped),
+        };
+        let tick = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.time().fixed_tick)
+            .unwrap_or(0);
+        self.finish_runtime_control(
+            result,
+            "Paused (Runtime World)",
+            format!("Stepped one fixed tick ({tick})"),
+        )
+    }
+
+    /// Play: snapshot live Editor World, build fresh Runtime World with fresh
+    /// schedules, run Startup + initial PostUpdate, then switch the active
+    /// render source. Failure is atomic: runtime stays None, Editor stays Edit.
+    pub(crate) fn start_playback(&mut self) -> Result<(), RuntimePlayError> {
+        let degraded_reason = self.editor.as_ref().and_then(|editor| {
+            editor.is_degraded().then(|| {
+                editor
+                    .degraded_cause()
+                    .unwrap_or("unknown cause")
+                    .to_string()
+            })
+        });
+        let config = self.runtime_config;
+        // P6.5: Play starts from physically held devices only, with no old
+        // edges or deltas.
+        let initial_input = self.input_collector.held_only_frame();
+        let result = start_runtime_session_with_config_and_input(
+            &mut self.runtime,
+            &mut self.ecs.world,
+            self.runtime_registration.as_ref(),
+            degraded_reason,
+            config,
+            initial_input,
+        );
+        match &result {
+            Ok(()) => {
+                self.input_collector.sync_gameplay_held_only();
+                self.ui_captured_buttons.clear();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.on_active_world_changed();
+                }
+                self.gpu_keys.clear();
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.set_runtime_state(RuntimeLifecycleState::Running);
+                    editor.log_info("Play started on a fresh Runtime World");
+                    editor.status = "Playing (Runtime World)".into();
+                }
+            }
+            Err(error) => {
+                tracing::error!("play transition refused: {error}");
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.notifications.error("Play Failed", error.to_string());
+                    editor.status = "Play failed".into();
+                    editor.log.push(("ERROR".into(), error.to_string()));
+                    editor.set_runtime_state(RuntimeLifecycleState::Stopped);
+                }
+            }
+        }
+        result
+    }
+
+    /// Stop: destroy the Runtime World, run Shutdown once, clear entity-keyed
+    /// renderer caches, and return to the untouched Editor World. Repeated Stop
+    /// is safe and never runs Shutdown twice.
+    pub(crate) fn stop_playback(&mut self) -> RuntimeStopOutcome {
+        let outcome = stop_runtime_session(&mut self.runtime);
+        if outcome == RuntimeStopOutcome::Stopped {
+            // P6.5: drop gameplay edges/deltas and re-sync held state for the
+            // next Play; Runtime input resources are gone with the World.
+            self.input_collector.sync_gameplay_held_only();
+            self.ui_captured_buttons.clear();
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.on_active_world_changed();
+            }
+            self.gpu_keys.clear();
+            if let Some(editor) = self.editor.as_mut() {
+                editor.set_runtime_state(RuntimeLifecycleState::Stopped);
+                editor.log_info("Play stopped; Runtime World destroyed");
+                editor.status = "Ready".into();
+            }
+        } else if let Some(editor) = self.editor.as_mut() {
+            editor.set_runtime_state(RuntimeLifecycleState::Stopped);
+        }
+        outcome
     }
 
     fn update(&mut self) {
@@ -671,12 +1006,40 @@ impl EngineApp {
         self.performance.record(Metric::InputProcessingMs, input_ms);
         self.performance
             .record_stage(crate::performance::CpuStage::Input, input_ms);
-        self.sync_play_mode();
+        self.sync_playback();
+        // P6.5: one gameplay input snapshot per application frame. Running
+        // publishes it before FixedUpdate/Update/PostUpdate; non-Running drops
+        // edges and deltas so paused/stopped input cannot replay.
+        let frame_input = self.input_collector.take_frame();
+        if let Some(runtime) = self.runtime.as_mut()
+            && runtime.state() == RuntimeLifecycleState::Running
+        {
+            runtime.publish_input_frame(frame_input);
+        }
+        let playing = self.runtime.is_some();
 
-        let step_seconds = self.game_loop.fixed_step as f32;
-        let loop_timings = self
-            .game_loop
-            .tick(&mut self.ecs.world, frame_time.as_secs_f64());
+        let step_seconds = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.config().fixed_timestep as f32)
+            .unwrap_or(self.game_loop.fixed_step as f32);
+        // P6.3/P6.4: in Play mode (Running or Paused) the Editor World is
+        // completely frozen. The Runtime World runs the P6.4 frame loop from
+        // the same authoritative frame delta (`Clock::tick`); Paused is a
+        // no-op and Editor World ticks only when Stopped.
+        let loop_timings: LoopTimings = if let Some(runtime) = self.runtime.as_mut() {
+            let stats = runtime.advance_frame(frame_time.as_secs_f64());
+            LoopTimings {
+                editor_ms: 0.0,
+                fixed_ms: stats.fixed_ms,
+                update_ms: stats.update_ms,
+                post_ms: stats.post_ms,
+                steps: stats.fixed_steps,
+            }
+        } else {
+            self.game_loop
+                .tick(&mut self.ecs.world, frame_time.as_secs_f64())
+        };
         self.performance
             .record(Metric::EditorUpdateMs, loop_timings.editor_ms);
         self.performance
@@ -703,33 +1066,51 @@ impl EngineApp {
         );
         self.performance.add_fixed_updates(loop_timings.steps);
 
-        // Rendering resource preparation is once per frame; simulation timing is
-        // owned by GameLoop so FixedUpdate cannot be executed twice.
-        self.update_camera_controller(step_seconds);
-        // Apply view-mode camera changes before extracting the render snapshot
-        // so the surface pass uses the same orientation as the editor viewport.
-        if let Some(editor) = self.editor.as_mut() {
-            editor.apply_view_camera(&mut self.ecs.world);
+        // Editor camera flight and view-camera writes target the Editor World;
+        // during Play they are skipped so the Editor World stays untouched.
+        if !playing {
+            self.update_camera_controller(step_seconds);
+            // Apply view-mode camera changes before extracting the render
+            // snapshot so the surface pass matches the editor viewport.
+            if let Some(editor) = self.editor.as_mut() {
+                editor.apply_view_camera(&mut self.ecs.world);
+            }
         }
         // P5.7.1: drain confirmed asset deletions queued by the editor
         // before renderer preparation and ECS resolution for this frame.
         if let (Some(editor), Some(renderer)) = (self.editor.as_mut(), self.renderer.as_mut()) {
             editor.drain_gpu_unloads_to(renderer);
         }
-        // Resolve MeshFilter/MeshRenderer refs and upload on demand
-        // BEFORE snapshot extraction, so entities spawned or edited
-        // this frame (scene load, undo, gizmo/panel edits) render
-        // with their real assets in the same frame. The project asset
-        // context is app-owned and always present; the editor's
-        // viewport pass syncs again later in the frame (idempotent).
-        if let (Some(renderer), Some(project_paths)) =
-            (self.renderer.as_mut(), self.project_paths.as_ref())
+        // Resolve MeshFilter/MeshRenderer refs and upload on demand BEFORE
+        // snapshot extraction. The active render World is the Runtime World in
+        // Play and the Editor World in Edit; only that World is synced.
+        let fallback_camera = if playing {
+            // Use the same vertical FOV as the visible editor viewport so the
+            // view-only fallback does not change framing on Play.
+            let editor_fov = self
+                .editor
+                .as_ref()
+                .map(|editor| editor.camera_fov.to_radians());
+            editor_camera_fallback(&mut self.ecs.world).map(|(mut camera, transform)| {
+                if let Some(fov) = editor_fov {
+                    camera.fov = fov;
+                }
+                (camera, transform)
+            })
+        } else {
+            None
+        };
         {
-            renderer.sync_world_renderables(
-                &mut self.ecs.world,
-                Some(&self.asset_context.registry),
-                project_paths,
-            );
+            let (_, render_world) = active_render_world(&mut self.runtime, &mut self.ecs.world);
+            if let (Some(renderer), Some(project_paths)) =
+                (self.renderer.as_mut(), self.project_paths.as_ref())
+            {
+                renderer.sync_world_renderables(
+                    render_world,
+                    Some(&self.asset_context.registry),
+                    project_paths,
+                );
+            }
         }
         // Apply the editor's VSync preference to the live surface
         // before any frame is acquired. Also runs on the first frame
@@ -747,7 +1128,15 @@ impl EngineApp {
         // Take the snapshot out of `self` so its renderable buffer can be
         // reused; put it back at the end of the frame.
         let mut render_snapshot = std::mem::take(&mut self.render_snapshot);
-        render_snapshot.collect_from(&mut self.ecs.world);
+        {
+            let (render_source, render_world) =
+                active_render_world(&mut self.runtime, &mut self.ecs.world);
+            render_snapshot.collect_for_active_world(
+                render_world,
+                render_source == RenderWorldSource::Runtime,
+                fallback_camera,
+            );
+        }
         let extraction_ms = extraction_started.elapsed().as_secs_f64() * 1000.0;
         self.performance
             .record(Metric::RendererExtractionMs, extraction_ms);
@@ -770,14 +1159,15 @@ impl EngineApp {
         let prep_started = std::time::Instant::now();
         if let Some(renderer) = self.renderer.as_mut() {
             // Apply the current camera before building this frame's uniforms,
-            // otherwise the surface render lags the editor camera by a frame.
+            // otherwise the surface render lags the active camera by a frame.
             if let Some((camera, transform)) = render_snapshot.camera {
                 renderer.set_camera(&camera, &transform);
             }
 
-            // Keep GPU resources for every living Renderable, including entities that are
-            // hidden or later frustum-culled. Visibility only controls drawing.
-            collect_renderable_gpu_keys_into(&mut self.ecs.world, &mut self.gpu_keys);
+            // Keep GPU resources for every living Renderable in the active
+            // render World, including hidden or frustum-culled ones.
+            let (_, render_world) = active_render_world(&mut self.runtime, &mut self.ecs.world);
+            collect_renderable_gpu_keys_into(render_world, &mut self.gpu_keys);
             renderer.process_gpu_cleanup(&self.gpu_keys);
             renderer.update(&render_snapshot, step_seconds);
         }
@@ -791,19 +1181,8 @@ impl EngineApp {
         // log line; do not scan the world for them every frame.
         let counts_needed = perf_panel_visible || self.fps.will_log(frame_time);
         let (entity_count, renderable_count) = if counts_needed {
-            let entity_count = self
-                .ecs
-                .world
-                .query::<bevy_ecs::entity::Entity>()
-                .iter(&self.ecs.world)
-                .count();
-            let renderable_count = self
-                .ecs
-                .world
-                .query::<&Renderable>()
-                .iter(&self.ecs.world)
-                .count();
-            (entity_count, renderable_count)
+            let (_, render_world) = active_render_world(&mut self.runtime, &mut self.ecs.world);
+            active_world_counts(render_world)
         } else {
             (0, 0)
         };
@@ -839,18 +1218,13 @@ impl EngineApp {
             self.performance.set_renderer(renderer_stats);
 
             if perf_panel_visible {
-                let systems_info = self
-                    .game_loop
-                    .scheduler
-                    .timings()
-                    .iter()
-                    .map(|t| {
-                        (
-                            t.name.clone(),
-                            format!("{:?} ({:.3} ms)", t.stage, t.last_ms),
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                // P6.2 removes the old per-system timing shim; the panel now
+                // lists native schedule systems by phase without fabricated
+                // timings. P6.6 adds real scheduler diagnostics.
+                let systems_info = match self.runtime.as_ref() {
+                    Some(runtime) => runtime.schedules().system_infos(),
+                    None => self.game_loop.schedules().system_infos(),
+                };
                 let ecs_stats =
                     crate::performance::collect_ecs_statistics(&mut self.ecs.world, &systems_info);
                 self.performance.set_ecs(ecs_stats);
@@ -909,12 +1283,17 @@ impl EngineApp {
                             .unwrap_or(0);
                         editor.renderer_last_effective_msaa = renderer.msaa_samples;
                         editor.renderer_present_mode = format!("{:?}", renderer.present_mode());
+                        // Panels stay bound to the Editor World; the viewport
+                        // renders the active render World (Runtime during Play).
+                        let runtime_world =
+                            self.runtime.as_mut().map(|runtime| runtime.world_mut());
                         editor.draw(
                             window,
                             frame,
                             &view,
                             renderer,
                             &mut self.ecs.world,
+                            runtime_world,
                             &mut self.performance,
                             (),
                             fps as f32,
@@ -3751,6 +4130,50 @@ mod tests {
     use crate::core::resources::EngineMode;
 
     #[test]
+    fn set_runtime_registration_rebuilds_native_schedules_from_recipe() {
+        use crate::runtime::RuntimePhase;
+        use bevy_ecs::resource::Resource;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Resource, Default)]
+        struct Runs(usize);
+
+        let mut app = EngineApp::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runs_for_recipe = runs.clone();
+        app.set_runtime_registration(move |schedules| {
+            let runs = runs_for_recipe.clone();
+            schedules.add_systems(
+                RuntimePhase::Update,
+                move |mut state: bevy_ecs::system::ResMut<Runs>| {
+                    state.0 += 1;
+                    runs.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+
+        let mut world = bevy_ecs::world::World::new();
+        init_core_resources(&mut world);
+        world.insert_resource(Runs::default());
+        GameLoop::set_playing(&mut world, true);
+        app.game_loop.tick(&mut world, 0.0);
+        app.game_loop.tick(&mut world, 0.0);
+
+        assert_eq!(world.resource::<Runs>().0, 2);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(
+            app.game_loop
+                .schedules()
+                .system_infos()
+                .iter()
+                .any(|(name, phase)| name.contains("propagate_transforms") && phase == "PostUpdate")
+        );
+    }
+
+    #[test]
     fn gpu_memory_refresh_hidden_panel_does_not_build_snapshot() {
         let mut monitor = PerformanceMonitor::new(4);
         let previous = GpuMemorySnapshot {
@@ -3913,23 +4336,73 @@ mod tests {
 
     #[test]
     fn play_request_without_snapshot_or_active_scene_is_an_error_not_a_noop() {
-        // No active scene: enter_play must surface WHY, previously
-        // swallowed by `let _ =`.
+        let scene = p4_play_scene();
         let mut manager = crate::scene::SceneManager::default();
+        manager.insert("main", scene.clone());
+        assert!(manager.activate("main"));
+
         let mut world = bevy_ecs::world::World::new();
         world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
-        let err = sync_play_mode_with(&mut manager, &mut world, true, Some(p4_play_scene()))
-            .expect_err("play without an active scene must fail loudly");
-        assert!(err.contains("no active scene"), "unexpected error: {err}");
-        assert!(!manager.is_playing());
+        let spawned = manager.spawn_active(&mut world).expect("scene must spawn");
+        let editor_entities: Vec<_> = spawned.to_vec();
+        let initial_refs = p4_refs_by_uid(&mut world);
+        let initial_count = world
+            .query::<bevy_ecs::entity::Entity>()
+            .iter(&world)
+            .count();
 
-        // Play requested with no snapshot at all is likewise an error.
-        let err = sync_play_mode_with(&mut manager, &mut world, true, None)
-            .expect_err("play without snapshot must fail loudly");
-        assert!(
-            err.contains("without a scene snapshot"),
-            "unexpected: {err}"
+        // Play builds a separate Runtime World from the in-memory snapshot.
+        let mut runtime = None;
+        start_runtime_session(&mut runtime, &mut world, None, None).expect("Play must start");
+        {
+            let runtime = runtime.as_mut().expect("running runtime");
+            assert_eq!(runtime.state(), RuntimeLifecycleState::Running);
+            assert_eq!(runtime.scene_entities().len(), 2);
+            assert_eq!(p4_refs_by_uid(runtime.world_mut()), initial_refs);
+        }
+        // Editor World entities and refs are untouched by Play.
+        assert_eq!(
+            p4_refs_by_uid(&mut world),
+            initial_refs,
+            "enter must not rewrite editor refs"
         );
+        assert_eq!(
+            world
+                .query::<bevy_ecs::entity::Entity>()
+                .iter(&world)
+                .count(),
+            initial_count
+        );
+        for entity in &editor_entities {
+            assert!(world.get::<crate::ecs::Name>(*entity).is_some());
+        }
+
+        // A second Play while running is refused with a typed error.
+        let err = start_runtime_session(&mut runtime, &mut world, None, None)
+            .expect_err("second Play must be refused");
+        assert!(matches!(err, RuntimePlayError::AlreadyRunning));
+
+        // Stop destroys the Runtime World; repeated Stop is safe.
+        assert_eq!(
+            stop_runtime_session(&mut runtime),
+            RuntimeStopOutcome::Stopped
+        );
+        assert_eq!(
+            stop_runtime_session(&mut runtime),
+            RuntimeStopOutcome::AlreadyStopped
+        );
+        assert!(runtime.is_none());
+        assert_eq!(
+            p4_refs_by_uid(&mut world),
+            initial_refs,
+            "stop must not rewrite editor refs"
+        );
+
+        // Degraded editor refuses Play atomically.
+        let err = start_runtime_session(&mut runtime, &mut world, None, Some("boom".into()))
+            .expect_err("degraded editor must refuse Play");
+        assert!(matches!(err, RuntimePlayError::EditorDegraded(_)));
+        assert!(runtime.is_none());
     }
 
     #[test]
@@ -3949,20 +4422,30 @@ mod tests {
         let initial = p4_refs_by_uid(&mut world);
         assert_eq!(initial.len(), 2);
 
-        // Enter Play from a snapshot of the same scene: respawned
-        // entities (new Entity ids, same UIDs) carry identical refs.
-        let playing =
-            sync_play_mode_with(&mut manager, &mut world, true, Some(scene.clone())).unwrap();
-        assert!(playing);
+        // Play snapshots the Editor World into a fresh Runtime World: the
+        // runtime entities (new Entity ids, same UIDs) carry identical refs.
+        let mut runtime = None;
+        start_runtime_session(&mut runtime, &mut world, None, None).unwrap();
+        {
+            let runtime = runtime.as_mut().unwrap();
+            assert_eq!(
+                p4_refs_by_uid(runtime.world_mut()),
+                initial,
+                "runtime snapshot must preserve refs"
+            );
+        }
         assert_eq!(
             p4_refs_by_uid(&mut world),
             initial,
-            "enter must not rewrite refs"
+            "editor refs must survive Play"
         );
 
-        // Stop restores the editor scene with identical refs.
-        let playing = sync_play_mode_with(&mut manager, &mut world, false, None).unwrap();
-        assert!(!playing);
+        // Stop destroys the runtime and leaves the editor scene intact.
+        assert_eq!(
+            stop_runtime_session(&mut runtime),
+            RuntimeStopOutcome::Stopped
+        );
+        assert!(runtime.is_none());
         assert_eq!(
             p4_refs_by_uid(&mut world),
             initial,
@@ -3977,6 +4460,695 @@ mod tests {
             initial,
             "reload must not rewrite refs"
         );
+    }
+
+    // --- P6.3 Runtime World ownership and Play/Stop lifecycle ------
+
+    #[test]
+    fn engine_app_play_stop_lifecycle_is_atomic_and_repeatable() {
+        use crate::runtime::{RuntimePhase, RuntimeRegistration};
+        use bevy_ecs::resource::Resource;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Resource, Default)]
+        struct Marker(usize);
+
+        let mut app = EngineApp::default();
+        let startup_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let startup_for_recipe = startup_count.clone();
+        let shutdown_for_recipe = shutdown_count.clone();
+        let registration = RuntimeRegistration::new(move |schedules| {
+            let startup = startup_for_recipe.clone();
+            schedules.add_systems(
+                RuntimePhase::Startup,
+                move |mut commands: bevy_ecs::system::Commands| {
+                    startup.fetch_add(1, Ordering::SeqCst);
+                    commands.insert_resource(Marker(1));
+                },
+            );
+            let shutdown = shutdown_for_recipe.clone();
+            schedules.add_systems(RuntimePhase::Shutdown, move || {
+                shutdown.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        app.set_runtime_registration(move |schedules| registration.register(schedules));
+
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+        for cycle in 0..3 {
+            app.start_playback().expect("Play must start");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+            assert_eq!(startup_count.load(Ordering::SeqCst), cycle + 1);
+            assert_eq!(shutdown_count.load(Ordering::SeqCst), cycle);
+            assert_eq!(
+                app.runtime
+                    .as_ref()
+                    .unwrap()
+                    .world()
+                    .get_resource::<Marker>()
+                    .map(|marker| marker.0),
+                Some(1),
+                "each Play owns a fresh Runtime World"
+            );
+
+            let error = app
+                .start_playback()
+                .expect_err("second Play while running must be refused");
+            assert!(matches!(error, RuntimePlayError::AlreadyRunning));
+            assert_eq!(startup_count.load(Ordering::SeqCst), cycle + 1);
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+
+            assert_eq!(app.stop_playback(), RuntimeStopOutcome::Stopped);
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+            assert!(app.runtime.is_none());
+            assert_eq!(shutdown_count.load(Ordering::SeqCst), cycle + 1);
+
+            assert_eq!(app.stop_playback(), RuntimeStopOutcome::AlreadyStopped);
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+            assert_eq!(shutdown_count.load(Ordering::SeqCst), cycle + 1);
+        }
+    }
+
+    #[test]
+    fn active_render_world_selection_and_editor_fallback_camera() {
+        use crate::camera::{Camera3D, CameraController};
+        use crate::core::components::{MeshFilter, MeshRenderer};
+        use crate::transform::GlobalTransform;
+        use glam::Mat4;
+
+        let mut editor_world = bevy_ecs::world::World::new();
+        init_core_resources(&mut editor_world);
+        let controller = CameraController::default();
+        let expected_forward = controller.forward();
+        editor_world.spawn((
+            Camera3D {
+                fov: 0.9,
+                near: 0.1,
+                far: 100.0,
+            },
+            controller,
+            crate::transform::Transform::from_translation(Vec3::new(0.0, 3.0, 6.0)),
+            GlobalTransform(Mat4::from_translation(Vec3::new(0.0, 3.0, 6.0))),
+        ));
+
+        let mut scene = crate::scene::Scene::new();
+        let actor = scene.add_entity("actor", Vec3::new(1.0, 2.0, 3.0), None);
+        scene.entities[actor].components.mesh_filter = Some(MeshFilter {
+            mesh_path: "builtin/cube".into(),
+        });
+        scene.entities[actor].components.mesh_renderer = Some(MeshRenderer {
+            material_path: "builtin/red".into(),
+            ..Default::default()
+        });
+        let spawned = crate::scene::spawn_scene_into_world(&scene, &mut editor_world)
+            .expect("editor actor spawns");
+        assert_eq!(spawned.len(), 1);
+
+        let fallback = editor_camera_fallback(&mut editor_world).expect("editor camera fallback");
+        assert!((fallback.0.fov - 0.9).abs() < 1e-6);
+        assert!((fallback.1.0.transform_point3(Vec3::ZERO).y - 3.0).abs() < 1e-5);
+        assert!(
+            (fallback.1.0.transform_vector3(Vec3::NEG_Z) - expected_forward).length() < 1e-5,
+            "fallback must look along the editor viewport camera direction"
+        );
+
+        let mut runtime = None;
+        start_runtime_session(&mut runtime, &mut editor_world, None, None)
+            .expect("Play must start");
+        {
+            let (source, world) = active_render_world(&mut runtime, &mut editor_world);
+            assert_eq!(source, RenderWorldSource::Runtime);
+            assert_eq!(world.query::<&crate::ecs::Name>().iter(world).count(), 1);
+            assert_eq!(
+                world.query::<&Camera3D>().iter(world).count(),
+                0,
+                "Editor World camera is not copied into the Runtime World"
+            );
+            assert_eq!(world.query::<&CameraController>().iter(world).count(), 0);
+
+            // Runtime extraction uses the editor camera pose as a view-only
+            // fallback so Play stays visible without inventing a runtime camera.
+            let mut snapshot = RenderSnapshot::default();
+            snapshot.collect_for_active_world(world, true, Some(fallback));
+            let (camera, transform) = snapshot
+                .camera
+                .expect("fallback camera keeps runtime extraction visible");
+            assert!((camera.fov - 0.9).abs() < 1e-6);
+            assert!((transform.0.transform_point3(Vec3::ZERO).z - 6.0).abs() < 1e-5);
+            assert_eq!(
+                world.query::<&Camera3D>().iter(world).count(),
+                0,
+                "fallback camera stays view-only"
+            );
+        }
+        assert_eq!(
+            stop_runtime_session(&mut runtime),
+            RuntimeStopOutcome::Stopped
+        );
+        assert!(runtime.is_none());
+        {
+            let (source, world) = active_render_world(&mut runtime, &mut editor_world);
+            assert_eq!(source, RenderWorldSource::Editor);
+            assert_eq!(world.query::<&Camera3D>().iter(world).count(), 1);
+            assert_eq!(world.query::<&CameraController>().iter(world).count(), 1);
+            assert_eq!(world.query::<&crate::ecs::Name>().iter(world).count(), 1);
+        }
+
+        // Give the editor actor a scene camera: runtime extraction must prefer
+        // the Runtime World scene camera over the editor camera fallback.
+        editor_world.entity_mut(spawned[0]).insert(Camera3D {
+            fov: 2.0,
+            near: 0.1,
+            far: 100.0,
+        });
+        let fallback = editor_camera_fallback(&mut editor_world).expect("editor camera fallback");
+        assert!(
+            (fallback.0.fov - 0.9).abs() < 1e-6,
+            "fallback still comes from the editor camera rig"
+        );
+        start_runtime_session(&mut runtime, &mut editor_world, None, None)
+            .expect("second Play must start");
+        {
+            let (source, world) = active_render_world(&mut runtime, &mut editor_world);
+            assert_eq!(source, RenderWorldSource::Runtime);
+            let mut snapshot = RenderSnapshot::default();
+            snapshot.collect_for_active_world(world, true, Some(fallback));
+            let (camera, transform) = snapshot.camera.expect("scene camera selected");
+            assert!(
+                (camera.fov - 2.0).abs() < 1e-6,
+                "Runtime World scene camera must win over the fallback"
+            );
+            assert!((transform.0.w_axis.x - 1.0).abs() < 1e-5);
+            assert_eq!(
+                world.query::<&CameraController>().iter(world).count(),
+                0,
+                "scene camera has no editor controller"
+            );
+        }
+        assert_eq!(
+            stop_runtime_session(&mut runtime),
+            RuntimeStopOutcome::Stopped
+        );
+    }
+
+    #[test]
+    fn start_runtime_session_init_error_leaves_editor_world_and_runtime_untouched() {
+        use crate::runtime::{RuntimeInitError, RuntimePhase, RuntimeRegistration};
+        use bevy_ecs::schedule::IntoScheduleConfigs;
+
+        fn a() {}
+        fn b() {}
+        let registration = RuntimeRegistration::new(|schedules| {
+            schedules.add_systems(RuntimePhase::Update, (a.before(b), b.before(a)));
+        });
+
+        let mut world = bevy_ecs::world::World::new();
+        init_core_resources(&mut world);
+        let scene = p4_play_scene();
+        crate::scene::spawn_scene_into_world(&scene, &mut world).expect("scene spawns");
+        let (before_scene, before_ids) =
+            crate::editor::Editor::serialize_live_scene(&mut world).unwrap();
+
+        let mut runtime = None;
+        let error = start_runtime_session(&mut runtime, &mut world, Some(&registration), None)
+            .expect_err("schedule build failure must refuse Play");
+        assert!(
+            matches!(error, RuntimePlayError::Init(RuntimeInitError::Schedule(_))),
+            "unexpected error: {error}"
+        );
+        assert!(runtime.is_none(), "failed Play must not leave a runtime");
+        let (after_scene, after_ids) =
+            crate::editor::Editor::serialize_live_scene(&mut world).unwrap();
+        assert_eq!(after_scene, before_scene);
+        assert_eq!(after_ids, before_ids);
+    }
+
+    // --- P6.6 gameplay messaging ----------------------------------
+
+    #[test]
+    fn p66_play_creates_message_resources_only_in_runtime_world_and_restarts_clean() {
+        use crate::runtime::{RuntimePhase, RuntimeRegistration};
+        use bevy_ecs::event::{Event, EventReader, EventWriter, Events};
+        use bevy_ecs::resource::Resource;
+
+        #[derive(Event, Debug, PartialEq)]
+        struct AppPing(u32);
+
+        #[derive(Resource, Default)]
+        struct AppLog(Vec<u32>);
+
+        let mut registration = RuntimeRegistration::new(|schedules| {
+            schedules.add_systems(RuntimePhase::Startup, |mut writer: EventWriter<AppPing>| {
+                writer.write(AppPing(1));
+            });
+            schedules.add_systems(
+                RuntimePhase::Update,
+                |mut reader: EventReader<AppPing>, mut log: bevy_ecs::system::ResMut<AppLog>| {
+                    for message in reader.read() {
+                        log.0.push(message.0);
+                    }
+                },
+            );
+        });
+        registration.add_message::<AppPing>();
+        assert_eq!(registration.message_count(), 1);
+
+        let mut app = EngineApp::default();
+        app.set_runtime_registration_object(registration);
+        let scene = p64_test_scene();
+        p64_editor_world_with_scene(&mut app, &scene);
+        assert!(
+            !app.ecs.world.contains_resource::<Events<AppPing>>(),
+            "Editor World never receives gameplay message resources"
+        );
+
+        for cycle in 0..3 {
+            app.start_playback().expect("Play must start");
+            assert!(!app.ecs.world.contains_resource::<Events<AppPing>>());
+            let fixed = {
+                let runtime = app.runtime.as_mut().unwrap();
+                assert!(runtime.world().contains_resource::<Events<AppPing>>());
+                runtime.world_mut().insert_resource(AppLog::default());
+                runtime.config().fixed_timestep
+            };
+            app.runtime.as_mut().unwrap().advance_frame(fixed * 0.25);
+            assert_eq!(
+                app.runtime.as_ref().unwrap().world().resource::<AppLog>().0,
+                vec![1],
+                "cycle {cycle}: fresh Runtime World gets the Startup message once"
+            );
+            app.stop_playback();
+            assert!(app.runtime.is_none());
+            assert!(!app.ecs.world.contains_resource::<Events<AppPing>>());
+        }
+    }
+
+    // --- P6.4 fixed-timestep runtime loop and Pause/Resume/Step ----
+
+    fn p64_test_scene() -> crate::scene::Scene {
+        let mut scene = crate::scene::Scene::new();
+        let actor = scene.add_entity("actor", Vec3::new(1.0, 0.0, 0.0), None);
+        scene.entities[actor].components.mesh_filter = Some(crate::core::components::MeshFilter {
+            mesh_path: "builtin/cube".into(),
+        });
+        scene.entities[actor].components.mesh_renderer =
+            Some(crate::core::components::MeshRenderer {
+                material_path: "builtin/red".into(),
+                ..Default::default()
+            });
+        scene
+    }
+
+    fn p64_editor_world_with_scene(app: &mut EngineApp, scene: &crate::scene::Scene) {
+        app.ecs
+            .world
+            .insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        crate::scene::spawn_scene_into_world(scene, &mut app.ecs.world).expect("editor spawns");
+    }
+
+    #[test]
+    fn engine_app_pause_resume_step_invalid_transitions_and_paused_render_source() {
+        use crate::runtime::{
+            RuntimeControlError, RuntimeLifecycleState, RuntimePhase, RuntimeRegistration,
+            RuntimeTime,
+        };
+        use bevy_ecs::resource::Resource;
+        use bevy_ecs::system::Res;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Resource, Default)]
+        struct Counters {
+            fixed: usize,
+            update: usize,
+            post: usize,
+        }
+
+        let startup_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let startup_for_recipe = startup_count.clone();
+        let shutdown_for_recipe = shutdown_count.clone();
+        let registration = RuntimeRegistration::new(move |schedules| {
+            let startup = startup_for_recipe.clone();
+            schedules.add_systems(
+                RuntimePhase::Startup,
+                move |mut commands: bevy_ecs::system::Commands| {
+                    startup.fetch_add(1, Ordering::SeqCst);
+                    commands.insert_resource(Counters::default());
+                },
+            );
+            schedules.add_systems(
+                RuntimePhase::FixedUpdate,
+                |mut counters: bevy_ecs::system::ResMut<Counters>| counters.fixed += 1,
+            );
+            schedules.add_systems(
+                RuntimePhase::Update,
+                |time: Res<RuntimeTime>, mut counters: bevy_ecs::system::ResMut<Counters>| {
+                    let _ = time;
+                    counters.update += 1;
+                },
+            );
+            schedules.add_systems(
+                RuntimePhase::PostUpdate,
+                |mut counters: bevy_ecs::system::ResMut<Counters>| counters.post += 1,
+            );
+            let shutdown = shutdown_for_recipe.clone();
+            schedules.add_systems(RuntimePhase::Shutdown, move || {
+                shutdown.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        let mut app = EngineApp::default();
+        app.set_runtime_registration(move |schedules| registration.register(schedules));
+        let scene = p64_test_scene();
+        p64_editor_world_with_scene(&mut app, &scene);
+
+        // Stopped-state invalid commands are typed and change nothing.
+        assert_eq!(
+            app.pause_playback().unwrap_err(),
+            RuntimeControlError::PauseWhileStopped
+        );
+        assert_eq!(
+            app.resume_playback().unwrap_err(),
+            RuntimeControlError::ResumeWhileStopped
+        );
+        assert_eq!(
+            app.step_playback().unwrap_err(),
+            RuntimeControlError::StepWhileStopped
+        );
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+        assert!(app.runtime.is_none());
+        assert_eq!(startup_count.load(Ordering::SeqCst), 0);
+
+        app.start_playback().expect("Play must start");
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+        assert_eq!(startup_count.load(Ordering::SeqCst), 1);
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+        {
+            let runtime = app.runtime.as_ref().unwrap();
+            let counters = runtime.world().resource::<Counters>();
+            assert_eq!(counters.fixed, 0);
+            assert_eq!(counters.update, 0);
+            assert_eq!(counters.post, 1, "only initial P6.3 PostUpdate ran");
+        }
+
+        // Running-state invalid commands leave state/time/runtime untouched.
+        let before = app.runtime.as_ref().unwrap().time().clone();
+        assert_eq!(
+            app.resume_playback().unwrap_err(),
+            RuntimeControlError::ResumeWhileRunning
+        );
+        assert_eq!(
+            app.step_playback().unwrap_err(),
+            RuntimeControlError::StepWhileRunning
+        );
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+        assert_eq!(app.runtime.as_ref().unwrap().time(), &before);
+
+        app.pause_playback().expect("Pause from Running");
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Paused);
+        assert_eq!(
+            app.pause_playback().unwrap_err(),
+            RuntimeControlError::PauseWhilePaused
+        );
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Paused);
+        assert_eq!(app.runtime.as_ref().unwrap().time(), &before);
+
+        // Paused keeps the Runtime World as the active render source and
+        // automatic frame advances are complete no-ops.
+        {
+            let (source, world) = active_render_world(&mut app.runtime, &mut app.ecs.world);
+            assert_eq!(source, RenderWorldSource::Runtime);
+            assert_eq!(world.query::<&crate::ecs::Name>().iter(world).count(), 1);
+        }
+        {
+            let runtime = app.runtime.as_mut().unwrap();
+            let fixed = runtime.config().fixed_timestep;
+            assert_eq!(
+                runtime.advance_frame(fixed * 3.0),
+                crate::runtime::RuntimeFrameStats::default()
+            );
+            assert_eq!(runtime.time(), &before);
+            assert_eq!(runtime.world().resource::<Counters>().fixed, 0);
+            assert_eq!(runtime.world().resource::<Counters>().update, 0);
+        }
+
+        let fixed = app.runtime.as_ref().unwrap().config().fixed_timestep;
+        app.step_playback().expect("Step from Paused");
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Paused);
+        {
+            let runtime = app.runtime.as_ref().unwrap();
+            let time = runtime.time();
+            assert_eq!(time.fixed_tick, 1);
+            assert_eq!(time.fixed_steps_this_frame, 1);
+            assert_eq!(time.frame_number, 1);
+            assert_eq!(time.elapsed, 0.0);
+            assert!((time.fixed_elapsed - fixed).abs() < 1e-12);
+            let counters = runtime.world().resource::<Counters>();
+            assert_eq!(counters.fixed, 1);
+            assert_eq!(counters.update, 0, "Step never runs variable Update");
+            assert_eq!(counters.post, 2, "one initial + one step PostUpdate");
+        }
+
+        app.resume_playback().expect("Resume from Paused");
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+        assert_eq!(startup_count.load(Ordering::SeqCst), 1);
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 0);
+        let stats = app.runtime.as_mut().unwrap().advance_frame(fixed);
+        assert_eq!(stats.fixed_steps, 1);
+        {
+            let runtime = app.runtime.as_ref().unwrap();
+            assert_eq!(runtime.time().fixed_tick, 2);
+            assert_eq!(runtime.time().frame_number, 2);
+            assert!((runtime.time().elapsed - fixed).abs() < 1e-12);
+            let counters = runtime.world().resource::<Counters>();
+            assert_eq!(counters.fixed, 2);
+            assert_eq!(counters.update, 1);
+            assert_eq!(counters.post, 3);
+        }
+
+        // Stop works from Paused and returns to the Editor World.
+        app.pause_playback().unwrap();
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Paused);
+        assert_eq!(app.stop_playback(), RuntimeStopOutcome::Stopped);
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+        assert!(app.runtime.is_none());
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
+        {
+            let (source, _) = active_render_world(&mut app.runtime, &mut app.ecs.world);
+            assert_eq!(source, RenderWorldSource::Editor);
+        }
+        assert!(matches!(
+            app.pause_playback(),
+            Err(RuntimeControlError::PauseWhileStopped)
+        ));
+        assert_eq!(app.stop_playback(), RuntimeStopOutcome::AlreadyStopped);
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
+
+        // The Editor World still has its original one scene entity.
+        assert_eq!(
+            app.ecs
+                .world
+                .query::<&crate::ecs::Name>()
+                .iter(&app.ecs.world)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn engine_app_ten_play_pause_step_resume_stop_cycles_keep_editor_world_isolated() {
+        use crate::runtime::{
+            RuntimeLifecycleState, RuntimePhase, RuntimeRegistration, RuntimeTime,
+        };
+        use bevy_ecs::system::{Query, Res};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let startup_count = Arc::new(AtomicUsize::new(0));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let startup_for_recipe = startup_count.clone();
+        let shutdown_for_recipe = shutdown_count.clone();
+        let registration = RuntimeRegistration::new(move |schedules| {
+            let startup = startup_for_recipe.clone();
+            schedules.add_systems(RuntimePhase::Startup, move || {
+                startup.fetch_add(1, Ordering::SeqCst);
+            });
+            schedules.add_systems(
+                RuntimePhase::FixedUpdate,
+                |time: Res<RuntimeTime>, mut query: Query<&mut Transform>| {
+                    let _ = time;
+                    for mut transform in query.iter_mut() {
+                        transform.translation.x += 1.0;
+                    }
+                },
+            );
+            let shutdown = shutdown_for_recipe.clone();
+            schedules.add_systems(RuntimePhase::Shutdown, move || {
+                shutdown.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        let mut app = EngineApp::default();
+        app.set_runtime_registration(move |schedules| registration.register(schedules));
+        let scene = p64_test_scene();
+        p64_editor_world_with_scene(&mut app, &scene);
+        let (editor_scene_before, editor_ids_before) =
+            crate::editor::Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+        let editor_entity_count = app
+            .ecs
+            .world
+            .query::<bevy_ecs::entity::Entity>()
+            .iter(&app.ecs.world)
+            .count();
+
+        for cycle in 0..10 {
+            app.start_playback().expect("Play must start");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+            assert_eq!(startup_count.load(Ordering::SeqCst), cycle + 1);
+            assert_eq!(shutdown_count.load(Ordering::SeqCst), cycle);
+            let fixed = app.runtime.as_ref().unwrap().config().fixed_timestep;
+            {
+                let runtime = app.runtime.as_ref().unwrap();
+                let time = runtime.time();
+                assert_eq!(time.elapsed, 0.0);
+                assert_eq!(time.fixed_tick, 0);
+                assert_eq!(time.frame_number, 0);
+                assert_eq!(time.accumulator, 0.0);
+                let actor = runtime.scene_entities()[0];
+                assert_eq!(
+                    runtime
+                        .world()
+                        .get::<Transform>(actor)
+                        .unwrap()
+                        .translation
+                        .x,
+                    1.0,
+                    "each Play starts a fresh Runtime World"
+                );
+            }
+
+            app.pause_playback().expect("Pause");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Paused);
+            app.step_playback().expect("Step");
+            {
+                let runtime = app.runtime.as_ref().unwrap();
+                let actor = runtime.scene_entities()[0];
+                assert_eq!(runtime.time().fixed_tick, 1);
+                assert_eq!(
+                    runtime
+                        .world()
+                        .get::<Transform>(actor)
+                        .unwrap()
+                        .translation
+                        .x,
+                    2.0
+                );
+            }
+            app.resume_playback().expect("Resume");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+            let stats = app.runtime.as_mut().unwrap().advance_frame(fixed);
+            assert_eq!(stats.fixed_steps, 1);
+            {
+                let runtime = app.runtime.as_ref().unwrap();
+                let actor = runtime.scene_entities()[0];
+                assert_eq!(runtime.time().fixed_tick, 2);
+                assert_eq!(
+                    runtime
+                        .world()
+                        .get::<Transform>(actor)
+                        .unwrap()
+                        .translation
+                        .x,
+                    3.0
+                );
+            }
+            assert_eq!(app.stop_playback(), RuntimeStopOutcome::Stopped);
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+            assert!(app.runtime.is_none());
+            assert_eq!(shutdown_count.load(Ordering::SeqCst), cycle + 1);
+            assert_eq!(startup_count.load(Ordering::SeqCst), cycle + 1);
+
+            let (editor_scene_after, editor_ids_after) =
+                crate::editor::Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+            assert_eq!(editor_scene_after, editor_scene_before);
+            assert_eq!(editor_ids_after, editor_ids_before);
+            assert_eq!(
+                app.ecs
+                    .world
+                    .query::<bevy_ecs::entity::Entity>()
+                    .iter(&app.ecs.world)
+                    .count(),
+                editor_entity_count
+            );
+        }
+        assert_eq!(startup_count.load(Ordering::SeqCst), 10);
+        assert_eq!(shutdown_count.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn engine_app_invalid_runtime_config_refuses_play_atomically() {
+        use crate::runtime::{
+            GameplayRuntimeConfig, RuntimeConfigError, RuntimeInitError, RuntimeLifecycleState,
+            RuntimePhase, RuntimeRegistration,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let startup_count = Arc::new(AtomicUsize::new(0));
+        let startup_for_recipe = startup_count.clone();
+        let registration = RuntimeRegistration::new(move |schedules| {
+            let startup = startup_for_recipe.clone();
+            schedules.add_systems(RuntimePhase::Startup, move || {
+                startup.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        let mut app = EngineApp::default();
+        app.set_runtime_registration(move |schedules| registration.register(schedules));
+        let scene = p64_test_scene();
+        p64_editor_world_with_scene(&mut app, &scene);
+        let (before_scene, before_ids) =
+            crate::editor::Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+
+        for (config, expected) in [
+            (
+                GameplayRuntimeConfig::new(0.0, 0.25, 8),
+                RuntimeConfigError::FixedTimestepNotPositive,
+            ),
+            (
+                GameplayRuntimeConfig::new(f64::NAN, 0.25, 8),
+                RuntimeConfigError::FixedTimestepNotFinite,
+            ),
+            (
+                GameplayRuntimeConfig::new(1.0 / 60.0, 0.0, 8),
+                RuntimeConfigError::MaxFrameDeltaNotPositive,
+            ),
+            (
+                GameplayRuntimeConfig::new(1.0 / 60.0, 0.25, 0),
+                RuntimeConfigError::MaxFixedStepsZero,
+            ),
+        ] {
+            app.set_runtime_config(config);
+            let error = app
+                .start_playback()
+                .expect_err("invalid config must refuse Play");
+            match error {
+                RuntimePlayError::Init(RuntimeInitError::Config(actual)) => {
+                    assert_eq!(actual, expected);
+                }
+                other => panic!("expected typed Config error, got {other:?}"),
+            }
+            assert!(app.runtime.is_none());
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+            assert_eq!(startup_count.load(Ordering::SeqCst), 0);
+            let (after_scene, after_ids) =
+                crate::editor::Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+            assert_eq!(after_scene, before_scene);
+            assert_eq!(after_ids, before_ids);
+        }
+
+        app.set_runtime_config(GameplayRuntimeConfig::default());
+        app.start_playback().expect("valid default config starts");
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+        assert_eq!(startup_count.load(Ordering::SeqCst), 1);
+        assert_eq!(app.stop_playback(), RuntimeStopOutcome::Stopped);
     }
 
     // --- RE-005 P5.2.4: startup persistence reconciliation ---------
@@ -4153,6 +5325,542 @@ mod tests {
         assert!(
             crashed_path.exists(),
             "reconciliation must never delete payload files"
+        );
+    }
+
+    // --- P6.9 gameplay runtime vertical slice ----------------------
+
+    fn p69_editor_scene() -> crate::scene::Scene {
+        let mut scene = crate::scene::Scene::new();
+        let root = scene.add_entity("editor_root", Vec3::new(10.0, 0.0, 0.0), None);
+        scene.add_entity("editor_child", Vec3::new(2.0, 0.0, 0.0), Some(root));
+        scene.add_entity("editor_prop", Vec3::new(-3.0, 1.0, 0.0), None);
+        scene.entities[root].components.mesh_filter = Some(crate::core::components::MeshFilter {
+            mesh_path: "builtin/cube".into(),
+        });
+        scene.entities[root].components.mesh_renderer =
+            Some(crate::core::components::MeshRenderer {
+                material_path: "builtin/red".into(),
+                ..Default::default()
+            });
+        scene
+    }
+
+    fn p69_entity_named(
+        world: &mut bevy_ecs::world::World,
+        name: &str,
+    ) -> bevy_ecs::entity::Entity {
+        let mut query = world.query::<(bevy_ecs::entity::Entity, &crate::ecs::Name)>();
+        query
+            .iter(world)
+            .find(|(_, entity_name)| entity_name.0 == name)
+            .map(|(entity, _)| entity)
+            .unwrap_or_else(|| panic!("missing editor entity {name}"))
+    }
+
+    fn p69_sorted_ids(world: &mut bevy_ecs::world::World) -> Vec<bevy_ecs::entity::Entity> {
+        let mut ids: Vec<bevy_ecs::entity::Entity> = world
+            .query::<bevy_ecs::entity::Entity>()
+            .iter(world)
+            .collect();
+        ids.sort_by_key(|entity| entity.to_bits());
+        ids
+    }
+
+    #[test]
+    fn p69_vertical_slice_editor_world_isolation_undo_redo_and_save_reload() {
+        use crate::commands::{HistoryManager, SetTransformCommand};
+        use crate::runtime::vertical_slice::{
+            ActorMoved, ActorState, DynamicActor, PlayerActor, gameplay_registration,
+        };
+        use crate::runtime::{
+            FixedInput, InputFrame, PlatformInputEvent, RuntimeLifecycleState, RuntimeStopOutcome,
+        };
+        use bevy_ecs::event::Events;
+        use bevy_ecs::query::With;
+        use winit::keyboard::KeyCode;
+
+        let mut app = EngineApp::default();
+        app.set_runtime_registration_object(gameplay_registration());
+        let scene = p69_editor_scene();
+        p64_editor_world_with_scene(&mut app, &scene);
+        let editor_root = p69_entity_named(&mut app.ecs.world, "editor_root");
+        let editor_child = p69_entity_named(&mut app.ecs.world, "editor_child");
+        let _editor_prop = p69_entity_named(&mut app.ecs.world, "editor_prop");
+
+        // Unsaved Editor World modifications and hierarchy before Play.
+        app.ecs
+            .world
+            .get_mut::<Transform>(editor_root)
+            .unwrap()
+            .translation = Vec3::new(20.0, 1.0, 0.0);
+        app.ecs
+            .world
+            .get_mut::<Transform>(editor_child)
+            .unwrap()
+            .translation = Vec3::new(3.0, 0.0, 0.0);
+        assert_eq!(
+            app.ecs
+                .world
+                .get::<crate::transform::Parent>(editor_child)
+                .map(|p| p.0),
+            Some(editor_root)
+        );
+
+        // Undo/Redo history entry on the Editor World before Play.
+        let mut history = HistoryManager::default();
+        let edited_root = Transform::from_translation(Vec3::new(25.0, 1.0, 0.0));
+        let command = SetTransformCommand::new(&app.ecs.world, editor_root, edited_root)
+            .expect("transform differs");
+        history
+            .push(Box::new(command), &mut app.ecs.world)
+            .expect("history push must succeed");
+        assert_eq!(history.undo_count(), 1);
+        assert_eq!(
+            app.ecs
+                .world
+                .get::<Transform>(editor_root)
+                .unwrap()
+                .translation
+                .x,
+            25.0
+        );
+
+        let editor_count = app
+            .ecs
+            .world
+            .query::<bevy_ecs::entity::Entity>()
+            .iter(&app.ecs.world)
+            .count();
+        let editor_ids_before = p69_sorted_ids(&mut app.ecs.world);
+        let (scene_before, ids_before) = Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+        let root_before = *app.ecs.world.get::<Transform>(editor_root).unwrap();
+        let child_before = *app.ecs.world.get::<Transform>(editor_child).unwrap();
+
+        app.start_playback().expect("Play must start");
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+        assert!(
+            !app.ecs.world.contains_resource::<Events<ActorMoved>>(),
+            "Editor World never receives gameplay messages"
+        );
+        assert!(!app.ecs.world.contains_resource::<InputFrame>());
+        assert!(!app.ecs.world.contains_resource::<FixedInput>());
+        assert!(!app.ecs.world.contains_resource::<ActorState>());
+        {
+            let runtime = app.runtime.as_mut().unwrap();
+            let world = runtime.world_mut();
+            assert!(world.contains_resource::<Events<ActorMoved>>());
+            assert!(world.contains_resource::<InputFrame>());
+            assert!(world.contains_resource::<FixedInput>());
+            assert!(world.contains_resource::<ActorState>());
+            assert_eq!(
+                world
+                    .query_filtered::<bevy_ecs::entity::Entity, With<PlayerActor>>()
+                    .iter(world)
+                    .count(),
+                1
+            );
+        }
+
+        // Simulate real input in the Runtime World: D moves the player, E
+        // spawns a dynamic entity through Commands.
+        app.input_collector.process_event(
+            PlatformInputEvent::KeyPressed {
+                key: KeyCode::KeyD,
+                repeat: false,
+            },
+            false,
+        );
+        let frame = app.input_collector.take_frame();
+        app.runtime.as_mut().unwrap().publish_input_frame(frame);
+        let fixed = app.runtime.as_ref().unwrap().config().fixed_timestep;
+        app.runtime.as_mut().unwrap().advance_frame(fixed + 1e-12);
+        app.input_collector.process_event(
+            PlatformInputEvent::KeyPressed {
+                key: KeyCode::KeyE,
+                repeat: false,
+            },
+            false,
+        );
+        let frame = app.input_collector.take_frame();
+        app.runtime.as_mut().unwrap().publish_input_frame(frame);
+        app.runtime.as_mut().unwrap().advance_frame(fixed + 1e-12);
+        {
+            let runtime = app.runtime.as_mut().unwrap();
+            let world = runtime.world_mut();
+            let mut players = world.query_filtered::<&Transform, With<PlayerActor>>();
+            let player = players.iter(world).next().copied().unwrap();
+            assert!((player.translation.x - 1.2).abs() < 1e-4);
+            drop(players);
+            let mut dynamic =
+                world.query_filtered::<bevy_ecs::entity::Entity, With<DynamicActor>>();
+            assert_eq!(dynamic.iter(world).count(), 1);
+            drop(dynamic);
+            let state = world.resource::<ActorState>();
+            assert_eq!(state.emitted.len(), 2);
+            assert_eq!(state.observed_moves, state.emitted);
+        }
+
+        // While Play is active the Editor World stays byte-for-byte unchanged:
+        // no runtime entities, components, messages or transform edits.
+        assert_eq!(
+            app.ecs
+                .world
+                .query::<bevy_ecs::entity::Entity>()
+                .iter(&app.ecs.world)
+                .count(),
+            editor_count
+        );
+        assert_eq!(p69_sorted_ids(&mut app.ecs.world), editor_ids_before);
+        let (scene_during, ids_during) = Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+        assert_eq!(scene_during, scene_before);
+        assert_eq!(ids_during, ids_before);
+        assert_eq!(
+            *app.ecs.world.get::<Transform>(editor_root).unwrap(),
+            root_before
+        );
+        assert_eq!(
+            *app.ecs.world.get::<Transform>(editor_child).unwrap(),
+            child_before
+        );
+        assert_eq!(
+            app.ecs
+                .world
+                .get::<crate::transform::Parent>(editor_child)
+                .map(|p| p.0),
+            Some(editor_root)
+        );
+        assert_eq!(
+            app.ecs
+                .world
+                .query_filtered::<bevy_ecs::entity::Entity, With<PlayerActor>>()
+                .iter(&app.ecs.world)
+                .count(),
+            0
+        );
+        assert_eq!(
+            app.ecs
+                .world
+                .query_filtered::<bevy_ecs::entity::Entity, With<DynamicActor>>()
+                .iter(&app.ecs.world)
+                .count(),
+            0
+        );
+
+        // Stop destroys the Runtime World (dynamic entity included), runs
+        // Shutdown once, and returns the untouched Editor World.
+        assert_eq!(app.stop_playback(), RuntimeStopOutcome::Stopped);
+        assert!(app.runtime.is_none());
+        assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+        assert!(!app.ecs.world.contains_resource::<Events<ActorMoved>>());
+        assert_eq!(
+            app.ecs
+                .world
+                .query::<bevy_ecs::entity::Entity>()
+                .iter(&app.ecs.world)
+                .count(),
+            editor_count
+        );
+        assert_eq!(p69_sorted_ids(&mut app.ecs.world), editor_ids_before);
+        let (scene_after, ids_after) = Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+        assert_eq!(scene_after, scene_before);
+        assert_eq!(ids_after, ids_before);
+        assert_eq!(
+            *app.ecs.world.get::<Transform>(editor_root).unwrap(),
+            root_before
+        );
+        assert_eq!(
+            *app.ecs.world.get::<Transform>(editor_child).unwrap(),
+            child_before
+        );
+
+        // Undo/Redo still operate on the Editor World after Stop.
+        let undone = history.undo(&mut app.ecs.world).unwrap();
+        assert_eq!(undone.as_deref(), Some("Set Transform"));
+        assert_eq!(
+            app.ecs
+                .world
+                .get::<Transform>(editor_root)
+                .unwrap()
+                .translation,
+            Vec3::new(20.0, 1.0, 0.0)
+        );
+        assert_eq!(history.redo_count(), 1);
+        let redone = history.redo(&mut app.ecs.world).unwrap();
+        assert_eq!(redone.as_deref(), Some("Set Transform"));
+        assert_eq!(
+            app.ecs
+                .world
+                .get::<Transform>(editor_root)
+                .unwrap()
+                .translation,
+            Vec3::new(25.0, 1.0, 0.0)
+        );
+        assert_eq!(history.undo_count(), 1);
+
+        // Save/Reload after Stop serializes only the Editor World using the
+        // real Scene RON format; runtime entities are absent.
+        let (saved_scene, _) = Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+        let ron = saved_scene.to_ron().expect("scene must serialize");
+        let reloaded =
+            crate::scene::Scene::from_ron_validated(&ron).expect("saved scene must validate");
+        assert_eq!(reloaded, saved_scene);
+        let mut loaded_names: Vec<String> = reloaded
+            .entities
+            .iter()
+            .map(|entity| entity.name.clone())
+            .collect();
+        loaded_names.sort();
+        assert_eq!(
+            loaded_names,
+            vec!["editor_child", "editor_prop", "editor_root"]
+        );
+        let root_index = reloaded
+            .entities
+            .iter()
+            .position(|entity| entity.name == "editor_root")
+            .unwrap();
+        let child_index = reloaded
+            .entities
+            .iter()
+            .position(|entity| entity.name == "editor_child")
+            .unwrap();
+        assert_eq!(reloaded.entities[child_index].parent, Some(root_index));
+        let mut reload_world = bevy_ecs::world::World::new();
+        reload_world.insert_resource(crate::core::resources::PersistentIdRegistry::default());
+        crate::scene::spawn_scene_into_world(&reloaded, &mut reload_world)
+            .expect("reloaded scene spawns");
+        let (reloaded_live, _) = Editor::serialize_live_scene(&mut reload_world).unwrap();
+        assert_eq!(reloaded_live, saved_scene);
+    }
+
+    #[test]
+    fn p69_vertical_slice_app_ten_cycles_pause_step_resume_stop_keep_editor_world_isolated() {
+        use crate::runtime::vertical_slice::{
+            ActorMoved, ActorState, DynamicActor, PlayerActor, gameplay_registration_with_counters,
+        };
+        use crate::runtime::{
+            PlatformInputEvent, RuntimeFrameStats, RuntimeLifecycleState, RuntimeStopOutcome,
+        };
+        use bevy_ecs::event::Events;
+        use bevy_ecs::query::With;
+        use std::sync::atomic::Ordering;
+        use winit::keyboard::KeyCode;
+
+        let (registration, counters) = gameplay_registration_with_counters();
+        let mut app = EngineApp::default();
+        app.set_runtime_registration_object(registration);
+        let scene = p69_editor_scene();
+        p64_editor_world_with_scene(&mut app, &scene);
+        let editor_count = app
+            .ecs
+            .world
+            .query::<bevy_ecs::entity::Entity>()
+            .iter(&app.ecs.world)
+            .count();
+        let editor_ids_before = p69_sorted_ids(&mut app.ecs.world);
+        let (scene_before, ids_before) = Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+
+        for cycle in 0..10usize {
+            // Press D before Play: Play synchronizes held state only (no edge).
+            app.input_collector.process_event(
+                PlatformInputEvent::KeyPressed {
+                    key: KeyCode::KeyD,
+                    repeat: false,
+                },
+                false,
+            );
+            app.start_playback().expect("Play must start");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+            assert_eq!(counters.startup.load(Ordering::SeqCst), cycle + 1);
+            assert_eq!(counters.shutdown.load(Ordering::SeqCst), cycle);
+            assert!(!app.ecs.world.contains_resource::<Events<ActorMoved>>());
+            assert!(!app.ecs.world.contains_resource::<ActorState>());
+
+            let frame = app.input_collector.take_frame();
+            app.runtime.as_mut().unwrap().publish_input_frame(frame);
+            let fixed = app.runtime.as_ref().unwrap().config().fixed_timestep;
+            let stats = app.runtime.as_mut().unwrap().advance_frame(fixed + 1e-12);
+            assert_eq!(stats.fixed_steps, 1);
+
+            // Press E in Running: FixedUpdate Commands spawn a dynamic entity
+            // that the same frame's PostUpdate propagation sees.
+            app.input_collector.process_event(
+                PlatformInputEvent::KeyPressed {
+                    key: KeyCode::KeyE,
+                    repeat: false,
+                },
+                false,
+            );
+            let frame = app.input_collector.take_frame();
+            app.runtime.as_mut().unwrap().publish_input_frame(frame);
+            let stats = app.runtime.as_mut().unwrap().advance_frame(fixed + 1e-12);
+            assert_eq!(stats.fixed_steps, 1);
+            {
+                let runtime = app.runtime.as_mut().unwrap();
+                let world = runtime.world_mut();
+                let mut players = world.query_filtered::<&Transform, With<PlayerActor>>();
+                let player = players.iter(world).next().copied().unwrap();
+                assert!((player.translation.x - 1.2).abs() < 1e-4);
+                drop(players);
+                let mut dynamic =
+                    world.query_filtered::<bevy_ecs::entity::Entity, With<DynamicActor>>();
+                assert_eq!(dynamic.iter(world).count(), 1);
+                drop(dynamic);
+                let state = world.resource::<ActorState>();
+                assert_eq!(state.observed_moves.len(), 2);
+                assert_eq!(state.observed_moves, state.emitted);
+            }
+            app.input_collector.process_event(
+                PlatformInputEvent::KeyReleased { key: KeyCode::KeyE },
+                false,
+            );
+            let frame = app.input_collector.take_frame();
+            app.runtime.as_mut().unwrap().publish_input_frame(frame);
+
+            // Pause: same Runtime World, no automatic gameplay, no state change.
+            app.pause_playback().expect("Pause");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Paused);
+            let frozen_time = app.runtime.as_ref().unwrap().time().clone();
+            let frozen = app
+                .runtime
+                .as_mut()
+                .unwrap()
+                .advance_frame(fixed * 3.0 + 1e-9);
+            assert_eq!(frozen, RuntimeFrameStats::default());
+            assert_eq!(app.runtime.as_ref().unwrap().time(), &frozen_time);
+            {
+                let runtime = app.runtime.as_ref().unwrap();
+                let state = runtime.world().resource::<ActorState>();
+                assert_eq!(state.frame_updates, 2);
+                assert_eq!(state.observed_moves.len(), 2);
+            }
+
+            // Paused Space press/release must not become a gameplay edge.
+            app.input_collector.process_event(
+                PlatformInputEvent::KeyPressed {
+                    key: KeyCode::Space,
+                    repeat: false,
+                },
+                false,
+            );
+            let frame = app.input_collector.take_frame();
+            app.runtime.as_mut().unwrap().publish_input_frame(frame);
+            app.input_collector.process_event(
+                PlatformInputEvent::KeyReleased {
+                    key: KeyCode::Space,
+                },
+                false,
+            );
+            let frame = app.input_collector.take_frame();
+            app.runtime.as_mut().unwrap().publish_input_frame(frame);
+
+            // Step: exactly one fixed tick + PostUpdate, no Update, stays Paused.
+            app.step_playback().expect("Step");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Paused);
+            {
+                let runtime = app.runtime.as_mut().unwrap();
+                let world = runtime.world_mut();
+                let mut players = world.query_filtered::<&Transform, With<PlayerActor>>();
+                let player = players.iter(world).next().copied().unwrap();
+                assert!((player.translation.x - 1.3).abs() < 1e-4);
+                drop(players);
+                let state = world.resource::<ActorState>();
+                assert_eq!(state.frame_updates, 2, "Step never runs variable Update");
+                assert_eq!(state.press_edges, 0);
+                assert_eq!(state.release_edges, 0);
+                assert_eq!(state.observed_moves.len(), 3);
+                assert_eq!(runtime.time().fixed_tick, 3);
+            }
+
+            // Resume: same World and entity IDs, no Startup rerun, no paused burst.
+            app.resume_playback().expect("Resume");
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Running);
+            assert_eq!(counters.startup.load(Ordering::SeqCst), cycle + 1);
+            let stats = app.runtime.as_mut().unwrap().advance_frame(fixed + 1e-12);
+            assert_eq!(stats.fixed_steps, 1);
+            {
+                let runtime = app.runtime.as_mut().unwrap();
+                let world = runtime.world_mut();
+                let mut players = world.query_filtered::<&Transform, With<PlayerActor>>();
+                let player = players.iter(world).next().copied().unwrap();
+                assert!((player.translation.x - 1.4).abs() < 1e-4);
+                drop(players);
+                let state = world.resource::<ActorState>();
+                assert_eq!(state.press_edges, 0);
+                assert_eq!(state.release_edges, 0);
+                assert_eq!(state.observed_moves.len(), 4);
+            }
+
+            // Spawn another dynamic entity before Stop so Stop destroys a
+            // Runtime World that currently holds dynamic entities.
+            app.input_collector.process_event(
+                PlatformInputEvent::KeyPressed {
+                    key: KeyCode::KeyE,
+                    repeat: false,
+                },
+                false,
+            );
+            let frame = app.input_collector.take_frame();
+            app.runtime.as_mut().unwrap().publish_input_frame(frame);
+            app.runtime.as_mut().unwrap().advance_frame(fixed + 1e-12);
+            {
+                let runtime = app.runtime.as_mut().unwrap();
+                let world = runtime.world_mut();
+                let mut dynamic =
+                    world.query_filtered::<bevy_ecs::entity::Entity, With<DynamicActor>>();
+                assert_eq!(dynamic.iter(world).count(), 2);
+                drop(dynamic);
+                let state = world.resource::<ActorState>();
+                assert_eq!(state.observed_moves.len(), 5);
+            }
+
+            assert_eq!(app.stop_playback(), RuntimeStopOutcome::Stopped);
+            assert_eq!(app.runtime_state(), RuntimeLifecycleState::Stopped);
+            assert!(app.runtime.is_none());
+            assert_eq!(counters.shutdown.load(Ordering::SeqCst), cycle + 1);
+            assert!(!app.ecs.world.contains_resource::<Events<ActorMoved>>());
+            assert_eq!(
+                app.ecs
+                    .world
+                    .query::<bevy_ecs::entity::Entity>()
+                    .iter(&app.ecs.world)
+                    .count(),
+                editor_count
+            );
+            assert_eq!(p69_sorted_ids(&mut app.ecs.world), editor_ids_before);
+            let (scene_after, ids_after) =
+                Editor::serialize_live_scene(&mut app.ecs.world).unwrap();
+            assert_eq!(scene_after, scene_before);
+            assert_eq!(ids_after, ids_before);
+
+            // Release physical keys and drop collector transients for a clean
+            // next cycle.
+            for key in [KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyQ] {
+                app.input_collector
+                    .process_event(PlatformInputEvent::KeyReleased { key }, false);
+            }
+            let _ = app.input_collector.take_frame();
+            app.input_collector.sync_gameplay_held_only();
+        }
+
+        assert_eq!(counters.startup.load(Ordering::SeqCst), 10);
+        assert_eq!(counters.shutdown.load(Ordering::SeqCst), 10);
+        assert_eq!(
+            app.ecs
+                .world
+                .query_filtered::<bevy_ecs::entity::Entity, With<PlayerActor>>()
+                .iter(&app.ecs.world)
+                .count(),
+            0
+        );
+        assert_eq!(
+            app.ecs
+                .world
+                .query_filtered::<bevy_ecs::entity::Entity, With<DynamicActor>>()
+                .iter(&app.ecs.world)
+                .count(),
+            0
         );
     }
 }
