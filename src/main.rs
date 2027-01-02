@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+// P6.7 benchmark harness expands a 512-system ordered chain macro.
+#![recursion_limit = "1024"]
 
 mod app;
 mod asset_database;
@@ -22,11 +24,13 @@ mod gltf_importer;
 mod icons;
 mod input;
 mod p574_validation;
+mod p67_bench;
 mod performance;
 mod performance_graph;
 mod project_paths;
 mod quality;
 mod renderer;
+mod runtime;
 mod scene;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -40,6 +44,11 @@ mod viewport;
 pub use crate::assets::AssetData;
 
 fn main() -> Result<(), winit::error::EventLoopError> {
+    // P6.7 Stage A: CPU-only runtime scheduler benchmark and audit CLI.
+    if let Some(mode) = std::env::var_os("P67_BENCH") {
+        let _ = mode;
+        std::process::exit(p67_bench::run_cli());
+    }
     // P5.7.4 Stage B: separate main-thread delete-lifecycle validation CLI.
     if std::env::var_os("P574_BASELINE").as_deref()
         == Some(std::ffi::OsStr::new("delete-integration"))

@@ -1022,6 +1022,12 @@ pub(crate) fn builtin_material_data(name: &str) -> Option<MaterialData> {
 
 type ModelKey = (u64, u64);
 
+/// Keep only entries whose key belongs to the non-entity preview sentinel
+/// (`entity_bits == 0`) when the active render World changes.
+fn retain_preview_sentinel<K, V>(map: &mut HashMap<K, V>, entity_bits: impl Fn(&K) -> u64) {
+    map.retain(|key, _| entity_bits(key) == 0);
+}
+
 pub struct MeshAsset {
     pub(crate) vertex_buffer: wgpu::Buffer,
     pub(crate) index_buffer: wgpu::Buffer,
@@ -2301,14 +2307,10 @@ impl RenderSnapshot {
     /// Rebuild this snapshot in place, reusing the renderable vector's capacity
     /// instead of allocating a fresh `Vec` every frame.
     pub fn collect_from(&mut self, world: &mut World) {
-        self.renderables.clear();
-        collect_visible_renderables_into(world, &mut self.renderables);
         // Deterministic camera choice: in Editor mode prefer the editor
         // rig (the CameraController entity the orbit drives); in
         // Playing/Paused prefer the scene's own camera (no controller).
-        // Ties keep query order, so the pick never depends on hash or
-        // archetype ordering between the two classes.
-        let playing = matches!(
+        let prefer_scene_camera = matches!(
             world
                 .get_resource::<crate::core::resources::EngineMode>()
                 .copied(),
@@ -2317,6 +2319,44 @@ impl RenderSnapshot {
                     | crate::core::resources::EngineMode::Paused
             )
         );
+        self.collect_with_mode(world, prefer_scene_camera, None);
+    }
+
+    /// Runtime World extraction (P6.3): the Runtime World has no `EngineMode`
+    /// resource, so the runtime extraction path explicitly prefers a scene
+    /// camera and accepts a view-only fallback camera pose (the editor camera)
+    /// when the scene contains no `Camera3D`. The fallback is never inserted
+    /// into the World and gameplay queries cannot see it.
+    pub fn collect_from_runtime(
+        &mut self,
+        world: &mut World,
+        fallback_camera: Option<(Camera3D, GlobalTransform)>,
+    ) {
+        self.collect_with_mode(world, true, fallback_camera);
+    }
+
+    /// Single extraction entry point for the app's active render World.
+    /// `prefer_scene_camera` is true in Play and false in Edit; the optional
+    /// fallback is used only when the World contains no camera.
+    pub(crate) fn collect_for_active_world(
+        &mut self,
+        world: &mut World,
+        prefer_scene_camera: bool,
+        fallback_camera: Option<(Camera3D, GlobalTransform)>,
+    ) {
+        self.collect_with_mode(world, prefer_scene_camera, fallback_camera);
+    }
+
+    fn collect_with_mode(
+        &mut self,
+        world: &mut World,
+        prefer_scene_camera: bool,
+        fallback_camera: Option<(Camera3D, GlobalTransform)>,
+    ) {
+        self.renderables.clear();
+        collect_visible_renderables_into(world, &mut self.renderables);
+        // Ties keep query order, so the pick never depends on hash or
+        // archetype ordering between the two classes.
         let mut best_camera: Option<(u8, Camera3D, GlobalTransform)> = None;
         for (camera, transform, marker, visible, controller) in world
             .query::<(
@@ -2334,7 +2374,7 @@ impl RenderSnapshot {
                 continue;
             }
             let has_controller = controller.is_some();
-            let rank = if playing {
+            let rank = if prefer_scene_camera {
                 u8::from(has_controller)
             } else {
                 u8::from(!has_controller)
@@ -2343,7 +2383,9 @@ impl RenderSnapshot {
                 best_camera = Some((rank, *camera, *transform));
             }
         }
-        self.camera = best_camera.map(|(_, camera, transform)| (camera, transform));
+        self.camera = best_camera
+            .map(|(_, camera, transform)| (camera, transform))
+            .or(fallback_camera);
         let selected_light = world
             .query::<(&Light, &GlobalTransform, Option<&Visible>)>()
             .iter(world)
@@ -2372,6 +2414,16 @@ impl RenderSnapshot {
 pub fn collect_render_snapshot(world: &mut World) -> RenderSnapshot {
     let mut snapshot = RenderSnapshot::default();
     snapshot.collect_from(world);
+    snapshot
+}
+
+/// Runtime extraction with an optional view-only fallback camera pose.
+pub fn collect_render_snapshot_runtime(
+    world: &mut World,
+    fallback_camera: Option<(Camera3D, GlobalTransform)>,
+) -> RenderSnapshot {
+    let mut snapshot = RenderSnapshot::default();
+    snapshot.collect_from_runtime(world, fallback_camera);
     snapshot
 }
 
@@ -5717,6 +5769,120 @@ mod tests {
             "playing must pick the scene camera"
         );
         assert!((transform.0.transform_point3(Vec3::ZERO).x - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn runtime_extraction_prefers_scene_camera_and_uses_view_only_fallback() {
+        let fallback = (
+            crate::camera::Camera3D {
+                fov: 1.5,
+                near: 0.1,
+                far: 100.0,
+            },
+            crate::transform::GlobalTransform(Mat4::from_translation(Vec3::new(7.0, 0.0, 0.0))),
+        );
+        // Runtime World has no EngineMode resource (P6.3) and no camera.
+        let mut world = World::new();
+        let mut snapshot = RenderSnapshot::default();
+        snapshot.collect_from_runtime(&mut world, Some(fallback));
+        let (cam, transform) = snapshot
+            .camera
+            .expect("editor camera fallback must keep Play visible");
+        assert!((cam.fov - 1.5).abs() < 1e-6);
+        assert!((transform.0.transform_point3(Vec3::ZERO).x - 7.0).abs() < 1e-6);
+        assert_eq!(
+            world
+                .query::<&crate::camera::Camera3D>()
+                .iter(&world)
+                .count(),
+            0,
+            "fallback camera is view-only and must not exist in the Runtime World"
+        );
+
+        // A runtime scene camera wins over the fallback.
+        world.spawn((
+            crate::camera::Camera3D {
+                fov: 2.0,
+                near: 0.1,
+                far: 100.0,
+            },
+            crate::transform::GlobalTransform(Mat4::from_translation(Vec3::new(20.0, 0.0, 0.0))),
+        ));
+        snapshot.collect_from_runtime(&mut world, Some(fallback));
+        let (cam, transform) = snapshot.camera.expect("runtime scene camera picked");
+        assert!((cam.fov - 2.0).abs() < 1e-6);
+        assert!((transform.0.transform_point3(Vec3::ZERO).x - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn world_switch_clears_entity_keyed_caches_and_preserves_preview_sentinel() {
+        let mut cache = RenderableResolutionCache::default();
+        cache
+            .entries
+            .insert(Entity::from_raw(7), ResolutionCacheEntry::default());
+        cache
+            .negative
+            .insert(None, "missing", false, 0, RefResolution::Missing);
+        cache
+            .scratch
+            .push((Entity::from_raw(7), String::new(), String::new(), None));
+        cache.clear_all();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.negative_len(), 0);
+        assert!(cache.scratch.is_empty());
+
+        let mesh = Handle::<MeshAsset>::from_id(42);
+        let mut model_transforms: HashMap<(Handle<MeshAsset>, ModelKey), (Mat4, bool)> =
+            HashMap::new();
+        model_transforms.insert((mesh, (42, 7)), (Mat4::IDENTITY, false));
+        model_transforms.insert((mesh, (42, 0)), (Mat4::IDENTITY, false));
+        retain_preview_sentinel(&mut model_transforms, |(_, key)| key.1);
+        assert!(!model_transforms.contains_key(&(mesh, (42, 7))));
+        assert!(
+            model_transforms.contains_key(&(mesh, (42, 0))),
+            "preview sentinel key (entity bits 0) must survive a World switch"
+        );
+
+        let mut active_gpu_keys = vec![(42u64, 7u64)];
+        active_gpu_keys.clear();
+        assert!(active_gpu_keys.is_empty());
+    }
+
+    #[test]
+    fn runtime_post_update_propagates_transforms_before_render_extraction() {
+        use crate::runtime::{RuntimePhase, RuntimeSchedules};
+        use crate::transform::{Parent, Transform};
+
+        let mut world = World::new();
+        let root = world
+            .spawn(Transform::from_translation(Vec3::new(4.0, 0.0, 0.0)))
+            .id();
+        let child = world
+            .spawn((
+                Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+                Parent(root),
+                Renderable {
+                    mesh: Handle::<MeshAsset>::from_id(11),
+                    material: Handle::<MaterialAsset>::from_id(22),
+                },
+            ))
+            .id();
+
+        // Runtime schedules built the same way GameplayRuntime builds them:
+        // initialize all phases, then run the one initial PostUpdate.
+        let mut schedules = RuntimeSchedules::new();
+        schedules.initialize(&mut world).unwrap();
+        schedules.run_phase(RuntimePhase::PostUpdate, &mut world);
+
+        let mut snapshot = RenderSnapshot::default();
+        snapshot.collect_for_active_world(&mut world, true, None);
+        assert_eq!(snapshot.renderables.len(), 1);
+        let instance = snapshot.renderables[0];
+        assert_eq!(instance.entity, child);
+        assert!(
+            (instance.global_transform.w_axis.x - 5.0).abs() < 1e-5,
+            "render extraction must see the propagated child world transform"
+        );
     }
 
     #[test]
@@ -18403,6 +18569,14 @@ impl RenderableResolutionCache {
         self.negative.clear();
     }
 
+    /// Drop every entity-keyed resolution entry and negative entry when the
+    /// active render World changes. Shared asset-level GPU state is not here.
+    pub(crate) fn clear_all(&mut self) {
+        self.entries.clear();
+        self.negative.clear();
+        self.scratch.clear();
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -20451,6 +20625,18 @@ impl Renderer {
         self.shadow_state = None;
         self.last_light_uniform = None;
         self.shadow_pass_encoded = false;
+    }
+
+    /// P6.3: active render World changed (Editor -> Play or Stop). Clear only
+    /// entity-keyed caches whose Entity bits belong to a specific World, and
+    /// invalidate the shadow map so the first frame of the new World re-encodes
+    /// it. Shared GPU assets (meshes/materials/textures) are kept.
+    pub(crate) fn on_active_world_changed(&mut self) {
+        self.resolution_cache.clear_all();
+        retain_preview_sentinel(&mut self.pending_model_uploads, |(_, key)| key.1);
+        retain_preview_sentinel(&mut self.model_transforms, |(_, key)| key.1);
+        self.active_gpu_keys.clear();
+        self.invalidate_shadow_map();
     }
 
     /// P5.5.4 benchmark-only shadow cache bypass: forces the next frame to

@@ -431,12 +431,6 @@ pub struct SceneManager {
     scenes: HashMap<String, Scene>,
     active: Option<String>,
     active_entities: Vec<Entity>,
-    play_snapshot: Option<Scene>,
-    play_entities: Vec<Entity>,
-    /// Why the last enter_play/stop_play failed, for the caller to
-    /// surface. Replaces the old `eprintln!`-only reporting: a failed
-    /// Play click must reach the user, not just stderr.
-    last_play_error: Option<String>,
 }
 
 impl SceneManager {
@@ -472,35 +466,13 @@ impl SceneManager {
         self.spawn_scene(scene, world)
     }
 
-    /// Whether `scene` could be spawned into `world` right now: valid
-    /// hierarchy, unique valid UIDs, and no UID already registered to a
-    /// live entity outside `replaceable`. Pure check — mutates nothing,
-    /// so callers can gate despawns on it (play-mode atomicity).
     fn can_spawn_scene(
         &self,
         scene: &Scene,
         world: &bevy_ecs::world::World,
         replaceable: &[Entity],
     ) -> bool {
-        if scene.validate().is_err() {
-            return false;
-        }
-        let mut seen_uids = std::collections::HashSet::with_capacity(scene.entities.len());
-        for item in &scene.entities {
-            let uid = item.uid.unwrap_or_default();
-            if !uid.is_valid() || !seen_uids.insert(uid) {
-                return false;
-            }
-            if let Some(existing) = world
-                .get_resource::<crate::core::resources::PersistentIdRegistry>()
-                .and_then(|registry| registry.resolve(uid))
-            {
-                if !replaceable.contains(&existing) {
-                    return false;
-                }
-            }
-        }
-        true
+        can_spawn_scene_in_world(scene, world, replaceable).is_ok()
     }
 
     pub fn can_spawn(
@@ -519,66 +491,7 @@ impl SceneManager {
         scene: &Scene,
         world: &mut bevy_ecs::world::World,
     ) -> Option<Vec<Entity>> {
-        if !self.can_spawn_scene(scene, world, &[]) {
-            return None;
-        }
-        let mut entities = Vec::with_capacity(scene.entities.len());
-        for item in &scene.entities {
-            let uid = item.uid.unwrap_or_default();
-            let entity = world
-                .spawn((
-                    Name(item.name.clone()),
-                    uid,
-                    Transform {
-                        translation: Vec3::from_array(item.translation),
-                        rotation: glam::Quat::from_xyzw(
-                            item.rotation[0],
-                            item.rotation[1],
-                            item.rotation[2],
-                            item.rotation[3],
-                        ),
-                        scale: Vec3::from_array(item.scale),
-                    },
-                    Visible(item.visible),
-                    Locked(item.locked),
-                ))
-                .id();
-            if let Some(component) = &item.components.mesh_filter {
-                world.entity_mut(entity).insert(component.clone());
-            }
-            if let Some(component) = &item.components.mesh_renderer {
-                world.entity_mut(entity).insert(component.clone());
-            }
-            if let Some(component) = item.components.camera {
-                world.entity_mut(entity).insert(component);
-            }
-            if let Some(component) = item.components.light {
-                world.entity_mut(entity).insert(component);
-            }
-            if let Some(mut registry) =
-                world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
-            {
-                if registry.register(uid, entity).is_err() {
-                    // Roll back the partial spawn: nothing from this
-                    // call may leak into the world on failure.
-                    world.despawn(entity);
-                    Self::despawn_entities(world, &mut entities);
-                    return None;
-                }
-            }
-            entities.push(entity);
-            if let Some(folder) = &item.folder {
-                world.entity_mut(entity).insert(FolderGroup(folder.clone()));
-            }
-        }
-        for (index, item) in scene.entities.iter().enumerate() {
-            if let Some(parent) = item.parent {
-                world
-                    .entity_mut(entities[index])
-                    .insert(crate::transform::Parent(entities[parent]));
-            }
-        }
-        Some(entities)
+        spawn_scene_into_world(scene, world).ok()
     }
 
     pub fn spawn_active(&mut self, world: &mut bevy_ecs::world::World) -> Option<&[Entity]> {
@@ -623,100 +536,119 @@ impl SceneManager {
             }
         }
     }
+}
 
-    /// Enter play mode from the caller-supplied snapshot of the live
-    /// editor world (serialized by the app before the call, so play
-    /// starts from the current edited state). Atomic: the snapshot is
-    /// validated against the world *before* anything is despawned, so
-    /// a failure leaves the editor world fully intact.
-    fn record_play_failure(&mut self, message: String) {
-        tracing::error!("{message}");
-        self.last_play_error = Some(message);
-    }
-
-    /// Take the reason the last Play/Stop transition failed, if any.
-    /// The app layer turns this into a user-visible notification.
-    pub fn take_last_play_error(&mut self) -> Option<String> {
-        self.last_play_error.take()
-    }
-
-    pub fn enter_play(&mut self, world: &mut bevy_ecs::world::World, snapshot: Scene) -> bool {
-        if self.play_snapshot.is_some() {
-            self.record_play_failure("enter_play: already in play mode".into());
-            return false;
-        }
-        let Some(name) = self.active.clone() else {
-            self.record_play_failure("enter_play: no active scene".into());
-            return false;
-        };
-        if !self.can_spawn_scene(&snapshot, world, &self.active_entities) {
-            self.record_play_failure(format!(
-                "enter_play: snapshot scene '{name}' cannot spawn; editor world untouched"
+/// Pure validation of a Scene against a target World: valid hierarchy, unique
+/// valid UIDs, and no UID already registered to a live entity outside
+/// `replaceable`. Mutates nothing.
+pub(crate) fn can_spawn_scene_in_world(
+    scene: &Scene,
+    world: &bevy_ecs::world::World,
+    replaceable: &[Entity],
+) -> Result<(), String> {
+    scene
+        .validate()
+        .map_err(|error| format!("scene validation failed: {error}"))?;
+    let mut seen_uids = std::collections::HashSet::with_capacity(scene.entities.len());
+    for (index, item) in scene.entities.iter().enumerate() {
+        let uid = item.uid.unwrap_or_default();
+        if !uid.is_valid() {
+            return Err(format!(
+                "entity {index} ('{}') has an invalid persistent UID",
+                item.name
             ));
-            return false;
         }
-        Self::despawn_entities(world, &mut self.active_entities);
-        let Some(entities) = self.spawn_scene(&snapshot, world) else {
-            // Precheck passed, so this is unreachable in practice; the
-            // snapshot scene itself is kept by the caller for diagnosis.
-            self.record_play_failure(format!(
-                "enter_play: spawn of '{name}' failed after precheck"
+        if !seen_uids.insert(uid) {
+            return Err(format!(
+                "entity {index} ('{}') duplicates persistent UID {uid}",
+                item.name
             ));
-            return false;
-        };
-        self.play_snapshot = Some(snapshot);
-        self.play_entities = entities;
-        self.last_play_error = None;
-        true
-    }
-
-    pub fn stop_play(&mut self, world: &mut bevy_ecs::world::World) -> bool {
-        let Some(snapshot_ref) = self.play_snapshot.as_ref() else {
-            self.record_play_failure("stop_play: not in play mode".into());
-            return false;
-        };
-        let Some(name) = self.active.clone() else {
-            // Never silently drop the only copy of the editor scene
-            // while a play session is live.
-            self.record_play_failure(
-                "stop_play: no active scene name; play snapshot preserved".into(),
-            );
-            return false;
-        };
-        // Precheck the restored scene before tearing down the play
-        // session: on failure the snapshot and play entities stay
-        // intact and the caller can retry.
-        if !self.can_spawn_scene(snapshot_ref, world, &self.play_entities) {
-            self.record_play_failure(format!(
-                "stop_play: restored scene '{name}' cannot spawn; play session kept"
-            ));
-            return false;
         }
-        let snapshot = self.play_snapshot.take().unwrap();
-        Self::despawn_entities(world, &mut self.play_entities);
-        self.scenes.insert(name.clone(), snapshot);
-        match self.spawn_into(&name, world) {
-            Some(entities) => {
-                self.active_entities = entities;
-                self.last_play_error = None;
-                true
-            }
-            None => {
-                // Precheck passed, so this is unreachable in practice.
-                // Keep the scene recoverable from the stored copy
-                // instead of falsely claiming success with an empty world.
-                self.record_play_failure(format!(
-                    "stop_play: respawn of '{name}' failed after precheck"
+        if let Some(existing) = world
+            .get_resource::<crate::core::resources::PersistentIdRegistry>()
+            .and_then(|registry| registry.resolve(uid))
+        {
+            if !replaceable.contains(&existing) {
+                return Err(format!(
+                    "entity {index} ('{}') persistent UID {uid} is already registered in this world",
+                    item.name
                 ));
-                self.play_snapshot = self.scenes.get(&name).cloned();
-                false
             }
         }
     }
+    Ok(())
+}
 
-    pub fn is_playing(&self) -> bool {
-        self.play_snapshot.is_some()
+/// Spawn `scene` into `world` as a self-contained scene: Name, Uid, Transform,
+/// Visible, Locked, supported scene components and Parent relationships.
+/// Registers UIDs in the World's own `PersistentIdRegistry` when present and
+/// rolls back a partial spawn on failure. This is the single Scene-to-World
+/// spawn path used by both the Editor and the fresh Runtime World.
+pub fn spawn_scene_into_world(
+    scene: &Scene,
+    world: &mut bevy_ecs::world::World,
+) -> Result<Vec<Entity>, String> {
+    can_spawn_scene_in_world(scene, world, &[])?;
+    let mut entities = Vec::with_capacity(scene.entities.len());
+    for item in &scene.entities {
+        let uid = item.uid.unwrap_or_default();
+        let entity = world
+            .spawn((
+                Name(item.name.clone()),
+                uid,
+                Transform {
+                    translation: Vec3::from_array(item.translation),
+                    rotation: glam::Quat::from_xyzw(
+                        item.rotation[0],
+                        item.rotation[1],
+                        item.rotation[2],
+                        item.rotation[3],
+                    ),
+                    scale: Vec3::from_array(item.scale),
+                },
+                Visible(item.visible),
+                Locked(item.locked),
+            ))
+            .id();
+        if let Some(component) = &item.components.mesh_filter {
+            world.entity_mut(entity).insert(component.clone());
+        }
+        if let Some(component) = &item.components.mesh_renderer {
+            world.entity_mut(entity).insert(component.clone());
+        }
+        if let Some(component) = item.components.camera {
+            world.entity_mut(entity).insert(component);
+        }
+        if let Some(component) = item.components.light {
+            world.entity_mut(entity).insert(component);
+        }
+        if let Some(mut registry) =
+            world.get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
+        {
+            if let Err(error) = registry.register(uid, entity) {
+                // Roll back the partial spawn: nothing from this call may
+                // leak into the world on failure.
+                world.despawn(entity);
+                SceneManager::despawn_entities(world, &mut entities);
+                return Err(format!(
+                    "could not register persistent UID {uid} for entity '{}': {error:?}",
+                    item.name
+                ));
+            }
+        }
+        entities.push(entity);
+        if let Some(folder) = &item.folder {
+            world.entity_mut(entity).insert(FolderGroup(folder.clone()));
+        }
     }
+    for (index, item) in scene.entities.iter().enumerate() {
+        if let Some(parent) = item.parent {
+            world
+                .entity_mut(entities[index])
+                .insert(crate::transform::Parent(entities[parent]));
+        }
+    }
+    Ok(entities)
 }
 
 #[cfg(test)]
@@ -1031,83 +963,18 @@ mod tests {
     }
 
     #[test]
-    fn enter_stop_round_trip_preserves_components() {
-        let mut manager = SceneManager::default();
-        manager.insert("test", scene_with_mesh_light_camera());
-        assert!(manager.activate("test"));
+    fn spawn_scene_into_world_rejects_invalid_scene_without_mutating_target() {
         let mut world = mesh_world();
-        manager.spawn_active(&mut world).expect("spawn active");
-        assert_eq!(
-            count_with::<crate::core::components::MeshFilter>(&mut world),
-            1
-        );
-        assert_eq!(count_with::<crate::core::components::Light>(&mut world), 1);
-
-        let snapshot = manager.active().unwrap().clone();
-        assert!(manager.enter_play(&mut world, snapshot));
-        assert!(manager.is_playing());
-        assert_eq!(
-            count_with::<crate::core::components::MeshFilter>(&mut world),
-            1,
-            "play scene must keep exactly one mesh, no duplicates"
-        );
-        assert_eq!(count_with::<crate::core::components::Light>(&mut world), 1);
-        assert_eq!(count_with::<crate::camera::Camera3D>(&mut world), 1);
-        let play_light = world
-            .query::<&crate::core::components::Light>()
-            .iter(&world)
-            .next()
-            .unwrap();
-        assert_eq!(play_light.intensity, 2.5);
-        let play_material = world
-            .query::<&crate::core::components::MeshRenderer>()
-            .iter(&world)
-            .next()
-            .unwrap();
-        assert_eq!(play_material.material_path, "builtin/red");
-
-        assert!(manager.stop_play(&mut world));
-        assert!(!manager.is_playing());
-        assert_eq!(
-            count_with::<crate::core::components::MeshFilter>(&mut world),
-            1
-        );
-        assert_eq!(count_with::<crate::core::components::Light>(&mut world), 1);
-        assert_eq!(count_with::<crate::camera::Camera3D>(&mut world), 1);
-
-        // A second cycle is stable as well (no leaked/duplicated entities).
-        let snapshot = manager.active().unwrap().clone();
-        assert!(manager.enter_play(&mut world, snapshot));
-        assert!(manager.stop_play(&mut world));
-        assert_eq!(
-            count_with::<crate::core::components::MeshFilter>(&mut world),
-            1
-        );
-        assert_eq!(count_with::<crate::transform::Transform>(&mut world), 3);
-    }
-
-    #[test]
-    fn enter_play_failure_leaves_world_intact() {
-        let mut manager = SceneManager::default();
-        manager.insert("test", scene_with_mesh_light_camera());
-        assert!(manager.activate("test"));
-        let mut world = mesh_world();
-        let editor_entity = manager.spawn_active(&mut world).unwrap()[0];
-
+        let existing = world.spawn((Transform::default(),)).id();
         let mut bad = scene_with_mesh_light_camera();
         bad.entities[1].parent = Some(99);
-        assert!(
-            !manager.enter_play(&mut world, bad),
-            "unspawnable snapshot must be rejected before any despawn"
-        );
-        assert!(!manager.is_playing());
-        assert!(
-            world.get::<Transform>(editor_entity).is_some(),
-            "editor entity must survive failed enter_play"
-        );
+        let error = spawn_scene_into_world(&bad, &mut world)
+            .expect_err("unspawnable scene must be rejected before spawning");
+        assert!(error.contains("parent"), "unexpected error: {error}");
+        assert!(world.get::<Transform>(existing).is_some());
         assert_eq!(
             count_with::<crate::core::components::MeshFilter>(&mut world),
-            1
+            0
         );
     }
 
@@ -1138,63 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_play_preserves_snapshot_when_active_missing() {
-        let mut manager = SceneManager::default();
-        manager.insert("test", scene_with_mesh_light_camera());
-        assert!(manager.activate("test"));
-        let mut world = mesh_world();
-        manager.spawn_active(&mut world).unwrap();
-        let snapshot = manager.active().unwrap().clone();
-        assert!(manager.enter_play(&mut world, snapshot));
-        let play_entity = manager.play_entities[0];
-
-        manager.active = None;
-        assert!(!manager.stop_play(&mut world));
-        assert!(
-            manager.is_playing(),
-            "snapshot must be preserved when active is missing"
-        );
-        assert!(
-            world.get::<Transform>(play_entity).is_some(),
-            "play entities must survive failed stop"
-        );
-    }
-
-    #[test]
-    fn stop_play_precheck_failure_preserves_snapshot() {
-        let mut manager = SceneManager::default();
-        manager.insert("test", scene_with_mesh_light_camera());
-        assert!(manager.activate("test"));
-        let mut world = mesh_world();
-        manager.spawn_active(&mut world).unwrap();
-        let snapshot = manager.active().unwrap().clone();
-        assert!(manager.enter_play(&mut world, snapshot));
-        let play_entity = manager.play_entities[0];
-        let uid = manager.play_snapshot.as_ref().unwrap().entities[0]
-            .uid
-            .unwrap();
-
-        // A dummy live entity now owns the snapshot's first UID, so the
-        // restored scene can no longer spawn.
-        let dummy = world.spawn((Transform::default(),)).id();
-        {
-            let mut registry = world
-                .get_resource_mut::<crate::core::resources::PersistentIdRegistry>()
-                .unwrap();
-            registry.unregister(uid);
-            registry.register(uid, dummy).unwrap();
-        }
-
-        assert!(!manager.stop_play(&mut world));
-        assert!(manager.is_playing(), "snapshot must survive failed stop");
-        assert!(
-            world.get::<Transform>(play_entity).is_some(),
-            "play entities must survive failed stop"
-        );
-    }
-
-    #[test]
-    fn register_loaded_scene_then_play_uses_it() {
+    fn register_loaded_scene_marks_it_active_without_respawning() {
         let mut manager = SceneManager::default();
         let mut world = mesh_world();
         let scene = scene_with_mesh_light_camera();
@@ -1223,17 +1034,10 @@ mod tests {
         manager.register_loaded_scene("loaded".into(), scene.clone(), entities.clone());
         assert_eq!(manager.active_entities(), entities.as_slice());
         assert!(manager.active().is_some());
-
-        assert!(manager.enter_play(&mut world, scene));
         assert_eq!(
             count_with::<crate::core::components::MeshFilter>(&mut world),
             1,
-            "play must run the registered loaded scene exactly once"
-        );
-        assert!(manager.stop_play(&mut world));
-        assert_eq!(
-            count_with::<crate::core::components::MeshFilter>(&mut world),
-            1
+            "registration must not spawn a duplicate"
         );
     }
 

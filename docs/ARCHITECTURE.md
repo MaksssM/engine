@@ -69,6 +69,12 @@ Main pass + UI pass
 - `GlobalTransform`, `Transform`, `Visible`, `CameraMarker`, `Light`.
 - `collect_render_snapshot` and `collect_visible_renderables` — gather renderable entities.
 
+### Runtime Scheduler (P6.2)
+
+- `src/runtime/schedules.rs` owns five native `bevy_ecs::Schedule` phases (`Startup`, `FixedUpdate`, `Update`, `PostUpdate`, `Shutdown`) with explicit labels, `ExecutorKind::SingleThreaded`, and a reusable `RuntimeRegistration` recipe. It owns no World and no Play/Stop lifecycle.
+- `GameLoop` runs `FixedUpdate`/`Update` only in `Playing`, runs native `PostUpdate` every frame, and delegates transform propagation to the single built-in system in `PostUpdate/TransformPropagationSet`. User PostUpdate systems are skipped in `Editor`; `Startup`/`Shutdown` remain explicit until P6.3.
+- `PostUpdate` order is `PreTransformSet -> TransformPropagationSet -> PostTransformSet`. The old `SystemScheduler`, `SystemStage`, `FnSystem`, `SystemTiming`, and duplicate schedules in `Ecs` were removed. See `docs/architecture/P6_GAMEPLAY_SCHEDULER.md`.
+
 ### Renderer (`src/renderer.rs`)
 
 - `Renderer` owns: device, queue, surface, pipelines, asset managers, textures.
